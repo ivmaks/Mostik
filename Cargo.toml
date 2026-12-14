@@ -49,3 +49,8 @@ opt-level = 3
 
 [profile.dev.package.wasmi_collections]
 opt-level = 3
+
+# The host beside them: on Windows, unoptimized host code calling into optimized wasmi crashes a debug build
+# (`STATUS_ACCESS_VIOLATION` in `Caller::get_export`) on any call a plugin makes into the host.
+[profile.dev.package.mostik-plugin-host]
+opt-level = 3
