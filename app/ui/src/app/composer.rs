@@ -500,6 +500,7 @@ fn MessageField(thread: bool) -> impl IntoView {
         let chat_for_draft = chat.clone();
         let thread_parent = parent();
         let sent_text = typed;
+        let field = sent_text.clone();
         let replying = reply.get_untracked();
         let options = bridge::SendOptions {
             silent: silent.get_untracked() && can_silent.get_untracked(),
@@ -515,7 +516,7 @@ fn MessageField(thread: bool) -> impl IntoView {
             // the field is free.
             let result = match (replying.clone(), with_files) {
                 (Some(r), true) if !text.is_empty() => {
-                    match ops::send(c, chat.clone(), text, thread_parent, Some(r), options).await {
+                    match ops::send(c, chat.clone(), text, &field, thread_parent, Some(r), options).await {
                         // The files go on from the reply: quietly, unmarked.
                         Ok(()) => ops::send_files(
                             c,
@@ -531,7 +532,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                     }
                 }
                 (_, true) => ops::send_files(c, chat, text, thread_parent, options),
-                (r, false) => ops::send(c, chat, text, thread_parent, r, options).await,
+                (r, false) => ops::send(c, chat, text, &field, thread_parent, r, options).await,
             };
             // The composer may be gone by now (the user left the chat view while files uploaded).
             sending.try_set(false);

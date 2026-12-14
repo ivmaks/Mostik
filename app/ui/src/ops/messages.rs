@@ -75,11 +75,13 @@ pub fn start_reply(c: Ctx, msg: Message, quote: Option<String>) {
 }
 
 /// Sends a text message, with `reply` a reply; a text longer than Telemost takes goes as several
-/// messages, the reply with the first of them.
+/// messages, the reply with the first of them. `field` is the text as the field held it (`//text`
+/// for a `/text` that goes as text).
 pub async fn send(
     c: Ctx,
     chat: ChatId,
     text: String,
+    field: &str,
     thread: Option<Timestamp>,
     reply: Option<ReplyTarget>,
     options: bridge::SendOptions,
@@ -124,7 +126,7 @@ pub async fn send(
     }
     match unsent {
         Some(rest) => {
-            keep_unsent(c, &chat, thread, &text, reply.as_ref(), &rest.text);
+            keep_unsent(c, &chat, thread, field, reply.as_ref(), &rest.text);
             Err(tr().partly_sent(&super::in_own_words(&rest.why)))
         }
         None => Ok(()),
@@ -133,14 +135,12 @@ pub async fn send(
 
 /// After a long text went only in part, its field keeps only the parts that did not go, and not the
 /// reply the first part carried: sending again does not repeat what went. Not if the user has
-/// changed the text meanwhile; a reply they picked meanwhile stays.
-fn keep_unsent(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, sent: &str, reply: Option<&ReplyTarget>, rest: &str) {
+/// changed the text meanwhile (the field no longer holds `field`, what it held when sent); a reply
+/// they picked meanwhile stays.
+fn keep_unsent(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, field: &str, reply: Option<&ReplyTarget>, rest: &str) {
     let key = crate::app::drafts::DraftKey::field(chat.clone(), thread);
     let draft = crate::app::drafts::get(c, &key);
-    let typed = with_mention_ids(c, draft.text.trim());
-    // `//text` in the field went as `/text` (where `/text` is a plugin's command).
-    let escaped = typed.strip_prefix('/').is_some_and(|t| t == sent) && super::plugins::slash_escapes(c, &typed);
-    if typed != sent && !escaped {
+    if with_mention_ids(c, draft.text.trim()) != with_mention_ids(c, field.trim()) {
         return;
     }
     let (rest, named) = c.snap.with_untracked(|s| {
