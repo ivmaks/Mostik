@@ -32,7 +32,7 @@ and publisher.
 ## What a plugin can do
 
 It runs when you call it: `/name args` at the start of a message, an item of a message's menu, a button of its
-message in its own chat (or a message you write there), or a tool an AI agent you let in calls. To send a `/word` as text, start it with `//`. One with `wake`
+message in its own chat (or a message you write there), or a tool an AI agent you let in calls. To send a `/word` that is a plugin's command as text, start it with `//`; any other `//text` goes as written. One with `wake`
 also runs at times it picks, while Mostik is open. It answers with effects that Mostik carries out: a draft above
 the message field (you insert it or not), a short notice, a link that opens only after you press *Open*, a
 message in its own chat, the next time to run.

@@ -493,7 +493,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                     None => typed.clone(),
                 }
             }
-            ops::Slash::Escaped(rest) if ops::slash_escapes(c) => rest.to_owned(),
+            ops::Slash::Escaped(rest) if ops::slash_escapes(c, &typed) => rest.to_owned(),
             ops::Slash::Escaped(_) | ops::Slash::Text => typed.clone(),
         };
         let chat = c.current.get_untracked();

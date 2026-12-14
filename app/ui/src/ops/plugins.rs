@@ -260,9 +260,9 @@ pub fn drop_offer(c: Ctx, offer: &Offer) {
 }
 
 /// What the field holds after `offer` goes in after its `field`: an offer that would make the
-/// field start with a `/command` gets a second `/`, so it goes as the text it shows instead of
-/// running a plugin (perhaps another one, with rights the offering plugin lacks); one that starts with
-/// more of them gets another, for the one taken off.
+/// field start with a `/word` gets a second `/`, so it never runs a plugin (perhaps another one,
+/// with rights the offering plugin lacks, or one installed after it went in); one that starts with
+/// more of them gets another. Where `word` is no plugin's command the field goes as it shows.
 pub fn with_offer(field: &str, offer: &str) -> String {
     let joined = crate::text_edit::append_text(field, offer);
     if matches!(slash(field), Slash::Text) && !matches!(slash(&joined), Slash::Text) {
@@ -272,19 +272,38 @@ pub fn with_offer(field: &str, offer: &str) -> String {
     joined
 }
 
-/// Whether a `/word` may be a plugin's command, and so `//word` stands for a text that starts with `/`: where
-/// there are no plugins every text goes as it is written.
-pub fn slash_escapes(c: Ctx) -> bool {
-    !c.plugins_known.get_untracked()
-        || c.plugins
-            .with_untracked(|p| !p.plugins.is_empty() || p.changed_outside || p.problem.is_some())
+/// The word after the `/` (or the `//`, `///` …) `text` starts with, when it is one a command may be
+/// named by.
+fn slash_word(text: &str) -> Option<&str> {
+    match slash(text) {
+        Slash::Command(name, _) => Some(name),
+        Slash::Escaped(rest) => rest.trim_start_matches('/').split(char::is_whitespace).next(),
+        Slash::Text => None,
+    }
 }
 
-/// `text` as a field holds it for it to go as it is.
-pub fn escaped(text: &str) -> String {
-    match slash(text) {
-        Slash::Text => text.to_owned(),
-        Slash::Command(..) | Slash::Escaped(_) => {
+/// Whether `/name` may be a plugin's command: one of an installed plugin (on or off), or any word
+/// while nobody knows which are (the plugins are not known yet, or their list did not read).
+pub fn is_command(c: Ctx, name: &str) -> bool {
+    !c.plugins_known.get_untracked()
+        || c.plugins
+            .with_untracked(|p| p.changed_outside || p.problem.is_some() || p.command_plugin(name).is_some())
+}
+
+/// Whether `text`, which starts with `//word` (or more slashes), stands for the text with one `/`
+/// less: only when `/word` would be a plugin's command. Any other text goes as it is written, so
+/// `//todo` stays `//todo` where no plugin has a `todo` command.
+pub fn slash_escapes(c: Ctx, text: &str) -> bool {
+    matches!(slash(text), Slash::Escaped(_)) && slash_word(text).is_some_and(|name| is_command(c, name))
+}
+
+/// `text` as a field holds it for it to go as it is, where the word after its `/` is a command
+/// (`command`).
+pub fn escaped(text: &str, command: impl Fn(&str) -> bool) -> String {
+    match slash_word(text) {
+        Some(name) if !command(name) => text.to_owned(),
+        None => text.to_owned(),
+        Some(_) => {
             let at = text.len() - text.trim_start().len();
             format!("{}/{}", &text[..at], &text[at..])
         }
@@ -385,11 +404,16 @@ mod tests {
             "",
             " ",
         ] {
-            match slash(&escaped(text)) {
+            match slash(&escaped(text, |_| true)) {
                 Slash::Escaped(rest) => assert_eq!(rest, text.trim_start()),
-                Slash::Text => assert_eq!(escaped(text), text),
+                Slash::Text => assert_eq!(escaped(text, |_| true), text),
                 Slash::Command(..) => panic!("{text}"),
             }
+            // Where the word is no plugin's command, the text is left as it is.
+            assert_eq!(escaped(text, |_| false), text);
         }
+        assert_eq!(escaped("/todo x", |n| n == "echo"), "/todo x");
+        assert_eq!(escaped("/echo x", |n| n == "echo"), "//echo x");
+        assert_eq!(escaped("//echo x", |n| n == "echo"), "///echo x");
     }
 }

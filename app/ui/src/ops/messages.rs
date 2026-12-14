@@ -138,8 +138,8 @@ fn keep_unsent(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, sent: &str, rep
     let key = crate::app::drafts::DraftKey::field(chat.clone(), thread);
     let draft = crate::app::drafts::get(c, &key);
     let typed = with_mention_ids(c, draft.text.trim());
-    // `//text` in the field went as `/text`.
-    let escaped = typed.strip_prefix('/').is_some_and(|t| t.starts_with('/') && t == sent);
+    // `//text` in the field went as `/text` (where `/text` is a plugin's command).
+    let escaped = typed.strip_prefix('/').is_some_and(|t| t == sent) && super::plugins::slash_escapes(c, &typed);
     if typed != sent && !escaped {
         return;
     }
@@ -148,10 +148,7 @@ fn keep_unsent(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, sent: &str, rep
             .with(|who| mostik_core::markup::ids_to_names(rest, who))
     });
     // The rest goes as a text too: a `/` it starts with would make it a plugin's command.
-    let rest = match super::plugins::slash_escapes(c) {
-        true => super::plugins::escaped(&rest),
-        false => rest,
-    };
+    let rest = super::plugins::escaped(&rest, |name| super::plugins::is_command(c, name));
     c.picked.update(|p| {
         for (name, id) in named {
             p.insert(name, UserId(id));
