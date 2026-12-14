@@ -378,13 +378,9 @@ pub async fn create_channel(
         .to_owned();
     // Known at once: the `StateSync` about the new chat does not fetch it again.
     if let Ok(mut sh) = live.shared.lock() {
-        sh.titles.entry(id.clone()).or_insert_with(|| {
-            let chat = Chat {
-                name: name.clone(),
-                ..Chat::new(ChatId(id.clone()), ChatKind::Group { public })
-            };
-            mostik_core::notification_title(&chat, None)
-        });
+        sh.titles
+            .entry(id.clone())
+            .or_insert_with(|| mostik_core::group_label(&name));
     }
     // Description and visibility go through `set_chat_info`, as in the web client (field `public`).
     if !description.trim().is_empty() || public {

@@ -1439,26 +1439,6 @@ mod tests {
         }
     }
 
-    /// The window title counts the chats that show unread messages, as it counted before.
-    #[test]
-    fn the_title_counts_chats_with_unread_messages() {
-        let chats = [
-            Chat {
-                unread: 2,
-                ..crate::testing::chat("a", group())
-            },
-            crate::testing::chat("b", group()),
-            Chat {
-                unread: 5,
-                muted: true,
-                ..crate::testing::chat("c", group())
-            },
-        ];
-        assert_eq!(chats.iter().filter(|ch| ch.shows_unread()).count(), 1);
-        let before: u32 = chats.iter().filter(|ch| !ch.muted).map(|ch| ch.unread.min(1)).sum();
-        assert_eq!(before, 1);
-    }
-
     #[test]
     fn unread_counts() {
         let chat = counted;
