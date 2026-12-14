@@ -1223,7 +1223,12 @@ fn Post(
                             <div class="answer-state" class:coming=coming>
                                 <span>{s}</span>
                                 {coming.then(|| view! {
-                                    <button class="msg-link plugin-chat-link answer-stop" on:click=move |_| stop.run(())>{tr().conv_stop}</button>
+                                    // On the press, not the click: the message is drawn anew as the answer grows, and
+                                    // a click whose press was on the one before is lost (#118).
+                                    // From the keyboard, a click with no press of the mouse.
+                                    <button class="msg-link plugin-chat-link answer-stop"
+                                        on:mousedown=move |e: leptos::ev::MouseEvent| if e.button() == 0 { stop.run(()) }
+                                        on:click=move |e: leptos::ev::MouseEvent| if e.detail() == 0 { stop.run(()) }>{tr().conv_stop}</button>
                                 })}
                             </div>
                         }
