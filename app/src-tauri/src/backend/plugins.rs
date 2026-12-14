@@ -74,6 +74,10 @@ pub const PLUGINS_EVENT: &str = "mostik://plugins";
 
 const DIR: &str = "plugins";
 const REGISTRY: &str = "registry.json";
+/// The registry being written, on the disk before the password store learns its signature and put
+/// in place of [`REGISTRY`] after: should Mostik stop between the two, the next start puts it in
+/// place (see [`finish_write`]).
+const NEXT: &str = "registry.next";
 /// The newest version of the registry's format this Mostik reads: a newer one is not taken for an empty
 /// registry (that would drop every plugin and the next write would make it so). It writes the oldest one that
 /// holds its records (see [`registry_version`]).
@@ -943,11 +947,14 @@ fn save_records(
         return Err("too many plugins: the list of them would grow too large".into());
     }
     // The password store first holds the file as it is now as committed (a commit that failed
-    // before is made now), then learns the new signature before the file has it (a crash between
-    // leaves the old file, which it knows), and keeps it as the only one once the file is written:
-    // then no older copy of the registry verifies. If it will not learn them, nothing is written.
-    // Not when another Mostik may have the plugins now (the lock file was replaced): checked
-    // before the password store is asked, and again after its answer, which may take long.
+    // before is made now), then learns the new signature before the file has it, and keeps it as
+    // the only one once the file is in place: then no older copy of the registry verifies. The new
+    // file is on the disk beside the old one ([`NEXT`]) before the store learns its signature: a
+    // crash before it is in place leaves it for the next start to put there, not an old file the
+    // store no longer takes (which would turn every plugin off). If the store will not learn the
+    // signature, nothing is put in place. Not when another Mostik may have the plugins now (the
+    // lock file was replaced): checked before the password store is asked, and again after its
+    // answer, which may take long.
     let held = || dir(app).is_ok_and(|d| plugins_still_held(&d));
     if !held() {
         return Err("another Mostik may be using this data directory: the plugins do not change here".into());
@@ -955,21 +962,28 @@ fn save_records(
     if let Some(current) = inner.current.as_ref().filter(|_| !inner.current_committed) {
         crate::store::set_plugins_mark(&inner.place, false, Some(current))?;
     }
+    let base = dir(app)?;
+    let next = base.join(NEXT);
+    write_atomic(&next, &json)?;
 
-    // A pending signature of a write given up on is forgotten (once the store gets to it): with
-    // no registry yet, it would make the next start take the missing file for one removed.
+    // A write given up on: its file beside goes first (if it is still this one: not another
+    // Mostik's), so no start puts it in place, then its pending signature (once the store gets
+    // to it): with no registry yet, it would make the next start take the missing file for one
+    // removed. (Stopped between the two, the next start finds the list changed outside Mostik.)
     let given_up = |e: String| {
+        if registry_mac_at(&next).as_deref() == Some(mac.as_str()) {
+            let _ = std::fs::remove_file(&next);
+        }
         crate::store::forget_pending_mark(&inner.place, &mac);
         e
     };
     crate::store::set_plugins_mark(&inner.place, true, Some(&mac)).map_err(given_up)?;
-    let base = dir(app).map_err(given_up)?;
     if !held() {
         return Err(given_up(
             "another Mostik may be using this data directory: the plugins do not change here".into(),
         ));
     }
-    write_atomic(&base.join(REGISTRY), &json).map_err(given_up)?;
+    put_in_place(&next, &base.join(REGISTRY)).map_err(given_up)?;
     inner.current = Some(mac.clone());
     inner.current_committed = false;
     // The registry now has every turning off of this session, the ones read from `OFF` at the
@@ -984,6 +998,51 @@ fn save_records(
         eprintln!("password store: the plugins' registry: {e}");
     }
     Ok(())
+}
+
+/// Puts the file at `from` (written and synced) in place of `to`, on the disk by the time it returns.
+fn put_in_place(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::rename(from, to).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if let Some(dir) = to.parent().and_then(|p| std::fs::File::open(p).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// The signature of the registry at `path`, when it reads.
+fn registry_mac_at(path: &Path) -> Option<String> {
+    read_bounded(path, MAX_REGISTRY_BYTES)
+        .ok()
+        .and_then(|bytes| parse_registry(&bytes).ok())
+        .map(|file| file.mac)
+}
+
+/// At the start, before the registry is read: the file a write left beside it ([`NEXT`]) is put in
+/// its place when it has the signature the password store learned last (`marks.pending`) and the
+/// registry has not: Mostik stopped after the store learned it, before the file was in place. One
+/// that is not that is removed: of a write given up on, or not Mostik's. One that does not read, or
+/// does not go in place now (a file held open), stays for the next start.
+fn finish_write(dir: &Path, marks: &crate::store::PluginsMarks) {
+    let next = dir.join(NEXT);
+    if missing(&next) {
+        return;
+    }
+    let Some(next_mac) = registry_mac_at(&next) else {
+        return;
+    };
+    match marks.pending.as_deref().filter(|p| !p.is_empty()) {
+        Some(pending) if next_mac == pending => {
+            if registry_mac_at(&dir.join(REGISTRY)).as_deref() == Some(pending) {
+                let _ = std::fs::remove_file(&next);
+            } else if let Err(e) = put_in_place(&next, &dir.join(REGISTRY)) {
+                eprintln!("plugins: the list written last is not in place yet: {e}");
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&next);
+        }
+    }
 }
 
 /// Notes plugins turned off (ID, or [`ALL_OFF`], and the approval number turning off gave) when
@@ -1104,8 +1163,8 @@ fn parse_registry(bytes: &[u8]) -> Result<RegistryFile, String> {
 fn verified_records(file: &RegistryFile, key: &str, marks: &crate::store::PluginsMarks) -> (bool, Vec<bool>) {
     // With a signature pending, only the file that has it: one written whose commit did not go
     // through leaves the one before committed, and a copy of that one put back must not verify.
-    // (A crash between noting the pending signature and the file leaves it pending too: taken for
-    // a list changed outside Mostik, the user accepts it; rarer than the copy put back.)
+    // (A crash between noting the pending signature and the file in place leaves that file beside
+    // the registry, put in place at the start: see `finish_write`.)
     let known = |mac: &str| match marks.pending.as_deref() {
         Some(pending) => pending == mac,
         None => marks.committed.as_deref() == Some(mac),
@@ -1129,7 +1188,7 @@ fn wrote_list(marks: &crate::store::PluginsMarks) -> bool {
 /// Whether there are no plugins at `dir` and nothing of any: nobody installed one here. Then there is nothing
 /// of an account's to keep or to let go, and the password store is not bothered with it.
 fn untouched(dir: &Path) -> bool {
-    let kept = [REGISTRY, OFF, FORGET, AUDIT];
+    let kept = [REGISTRY, NEXT, OFF, FORGET, AUDIT];
     if !kept.iter().all(|f| missing(&dir.join(f))) {
         return false;
     }
@@ -1204,6 +1263,16 @@ async fn read_plugins(app: &AppHandle) -> bool {
                 BTreeSet::new(),
             );
         }
+        // The key and the signatures from the password store, once: without them nothing of the
+        // registry can be told to be Mostik's, so no plugin loads and nothing is written. A write
+        // cut short is finished first.
+        let place = place(&dir);
+        let wait = crate::store::LOAD_WAIT;
+        let marks = crate::store::plugins_marks(&place, wait);
+        // Still this Mostik's after the wait for the store.
+        if let Some(marks) = marks.as_ref().filter(|_| plugins_still_held(&dir)) {
+            finish_write(&dir, marks);
+        }
         let (file, mut problem) = match read_bounded(&path, MAX_REGISTRY_BYTES) {
             Err(_) if missing(&path) => (empty(), None),
             Err(e) => (empty(), Some(format!("{}: {e}", path.display()))),
@@ -1212,13 +1281,8 @@ async fn read_plugins(app: &AppHandle) -> bool {
                 Err(e) => (empty(), Some(format!("{}: {e}", path.display()))),
             },
         };
-        // The key and the signatures from the password store, once: without them nothing of the
-        // registry can be told to be Mostik's, so no plugin loads and nothing is written.
-        let place = place(&dir);
         let mut current = None;
         let mut changed_outside = false;
-        let wait = crate::store::LOAD_WAIT;
-        let marks = crate::store::plugins_marks(&place, wait);
         // Where nobody has plugins there is nothing to tell: no list, and none Mostik wrote. What is typed is no
         // plugin's command, and the key is made with the first one installed (see `ensure_key`).
         let none = problem.is_none() && untouched(&dir) && !marks.as_ref().is_some_and(wrote_list);
@@ -7864,6 +7928,62 @@ mod tests {
             verified_records(&old, &key, &PluginsMarks::default()),
             (false, vec![false, false])
         );
+    }
+
+    /// A write cut short after the password store learned its signature is finished at the start
+    /// (#117); a file beside the registry of any other write goes.
+    #[test]
+    fn a_write_cut_short_is_finished_at_the_start() {
+        use crate::store::PluginsMarks;
+        let dir = std::env::temp_dir().join(format!("mostik-next-{}", new_chat_key()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |mac: &str| {
+            serde_json::to_vec(&RegistryFile {
+                version: REGISTRY_VERSION,
+                nonce: "n".into(),
+                mac: mac.into(),
+                plugins: vec![],
+            })
+            .unwrap()
+        };
+        let mac_at = |name: &str| parse_registry(&std::fs::read(dir.join(name)).unwrap()).unwrap().mac;
+        let marks = |pending: Option<&str>| PluginsMarks {
+            committed: Some("old".into()),
+            pending: pending.map(Into::into),
+        };
+        let lay = |registry: &str, next: &str| {
+            std::fs::write(dir.join(REGISTRY), file(registry)).unwrap();
+            std::fs::write(dir.join(NEXT), file(next)).unwrap();
+        };
+        // Stopped after the store learned `new`: the new list is put in place.
+        lay("old", "new");
+        finish_write(&dir, &marks(Some("new")));
+        assert_eq!(mac_at(REGISTRY), "new");
+        assert!(missing(&dir.join(NEXT)));
+        // Given up on (nothing pending), or not the one pending: it goes, the registry stays.
+        for pending in [None, Some("other")] {
+            lay("old", "new");
+            finish_write(&dir, &marks(pending));
+            assert_eq!(mac_at(REGISTRY), "old");
+            assert!(missing(&dir.join(NEXT)));
+        }
+        // In place already: the registry stays as it is (not the copy beside, another file).
+        std::fs::write(dir.join(REGISTRY), file("new")).unwrap();
+        std::fs::write(dir.join(NEXT), b"{}").unwrap();
+        finish_write(&dir, &marks(Some("new")));
+        assert_eq!(mac_at(REGISTRY), "new");
+        // One that does not read stays for a later start.
+        assert!(!missing(&dir.join(NEXT)));
+        lay("new", "new");
+        finish_write(&dir, &marks(Some("new")));
+        assert_eq!(mac_at(REGISTRY), "new");
+        assert!(missing(&dir.join(NEXT)));
+        // A first write: no registry before it.
+        std::fs::remove_file(dir.join(REGISTRY)).unwrap();
+        std::fs::write(dir.join(NEXT), file("new")).unwrap();
+        finish_write(&dir, &marks(Some("new")));
+        assert_eq!(mac_at(REGISTRY), "new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
