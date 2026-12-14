@@ -147,7 +147,8 @@ Mostik over a socket (a named pipe on Windows) open to your account alone.
   data, but watch what the agent does.
 - **Messages in your name** go only where you allowed writing, begin with the words you set on the plugin's
   page (`AI:` at first), mention nobody, and are limited in number (5 a minute, 30 an hour, 100 a day for all
-  plugins). With *asking each time* you see each one before it goes.
+  plugins). With *asking each time* you see each one before it goes; one that goes *without asking* has no link
+  or site name, which a client could fetch with what the agent put in it.
 - **Requests for access:** an agent says what it looks for and why; you pick the chats, or refuse. It learns
   only of what you gave.
 - **Waiting:** an agent may wait up to 45 seconds a call for new messages in the chats it may read.

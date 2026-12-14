@@ -5,7 +5,8 @@
 //! - where the right is to ask, it waits for the user's word, in a window of the app that shows all of
 //!   it as it would go;
 //! - the words the user set come before it, whatever the plugin and the agent write;
-//! - its text is held to what a draft is, and mentions nobody;
+//! - its text is held to what a draft is, and mentions nobody; one that goes without asking has no link
+//!   (a client or the server may fetch it, chat data in it);
 //! - the same message again is the same one: an agent that asks again learns what became of it. Nothing
 //!   is sent twice, and one whose sending was not answered is never sent again;
 //! - there are few of them, in one chat and in all.
@@ -369,6 +370,80 @@ fn message_problem(text: &str) -> Option<String> {
         .then(|| format!("over {} characters with the prefix", mostik_core::split::MESSAGE_LIMIT))
 }
 
+/// Whether `text` has what a client may show as a link, and so fetch a preview of: an address with
+/// `://`, `//` or `www.`, a link defined apart (`[a]: …`), or a site's name or an IP address
+/// (`example.com`, `data.evil.example`, `192.0.2.1`) but an e-mail's. In code too: another client may
+/// not read it as this one does. A file's name (`report.pdf`) counts too: a client cannot tell it.
+fn link_like(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let slashes = lower
+        .match_indices("//")
+        .any(|(at, _)| lower[at + 2..].chars().next().is_some_and(char::is_alphanumeric));
+    if slashes || lower.contains("://") || lower.contains("www.") || lower.contains("]:") {
+        return true;
+    }
+    let part = |c: char| {
+        c.is_alphanumeric()
+            || mostik_plugin_api::combining(c)
+            || mostik_plugin_api::delimiter_like(c)
+            || c == '.'
+            || c == '-'
+    };
+    // The runs of what a name is made of, with what stands before and after each.
+    let chars: Vec<char> = lower.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        if !part(chars[at]) {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        while at < chars.len() && part(chars[at]) {
+            at += 1;
+        }
+        let before = from.checked_sub(1).map(|i| chars[i]);
+        let after = chars.get(at).copied();
+        // An e-mail's own name, and the site after its `@`.
+        let mail = after == Some('@') || before == Some('@');
+        let run: String = chars[from..at].iter().collect();
+        if !mail && site_name(&run) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `run` (letters, digits, dots and hyphens) has a site's name or an IP address in it: two
+/// parts or more, the last of two letters or more or in the international form (`example.com`,
+/// `пример.рф`, `example.xn--p1ai`), or four numbers (`192.0.2.1`); not `т.е.`, `v2.0` or `e.g.`.
+/// The full stops of other scripts part it as `.` beside ASCII letters or digits (`example。com`).
+fn site_name(run: &str) -> bool {
+    let chars: Vec<char> = run.chars().collect();
+    let ascii_beside = |i: usize| {
+        let near = |j: Option<usize>| j.and_then(|j| chars.get(j)).is_some_and(|c| c.is_ascii_alphanumeric());
+        near(i.checked_sub(1)) || near(Some(i + 1))
+    };
+    let host: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| match c {
+            '\u{3002}' | '\u{FF61}' | '\u{FF0E}' if ascii_beside(i) => '.',
+            c => c,
+        })
+        .collect();
+    // Each part between two dots in a row on its own (`note..example.org`).
+    host.split("..").any(|piece| {
+        let labels: Vec<&str> = piece.trim_matches(['.', '-']).split('.').collect();
+        let top = labels.last().copied().unwrap_or_default();
+        let named = top.chars().count() >= 2 && (top.chars().all(char::is_alphabetic) || top.starts_with("xn--"));
+        let ip = labels.len() == 4
+            && labels
+                .iter()
+                .all(|l| !l.is_empty() && l.len() <= 3 && l.chars().all(|c| c.is_ascii_digit()));
+        labels.len() >= 2 && labels.iter().all(|l| !l.is_empty()) && (named || ip)
+    })
+}
+
 /// Why the message may not go now, when it may not.
 fn stops(app: &AppHandle, m: &Message) -> Option<&'static str> {
     let state = app.state::<AppState>();
@@ -572,6 +647,15 @@ async fn send(app: &AppHandle, caller: &Caller<'_>, wanted: Wanted, body: String
     };
     if let Some(problem) = message_problem(&message.text) {
         return denied(format!("the text: {problem}"));
+    }
+    // A link in a message no one sees before it goes would carry what the agent puts in it to whoever
+    // the link leads to, by the preview a client or the server fetches (#113).
+    if message.right != ChatRight::Ask && link_like(&message.body) {
+        return denied(
+            "the text: a link or a site's name; a message that goes without asking has none (write it where the \
+             user is asked first)"
+                .into(),
+        );
     }
     if let Err(why) = target_chat(&message.chat, message.thread) {
         return denied(why);
@@ -1121,6 +1205,46 @@ mod tests {
             long.as_str(),
         ] {
             assert!(prefix_problem(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    /// A message that goes without asking carries no link (#113).
+    #[test]
+    fn links_and_site_names_are_told() {
+        for link in [
+            "see https://example.com/a?b=1",
+            "HTTP://X",
+            "www.example",
+            "open example.com/?q=secret",
+            "data.evil.example",
+            "сайт пример.рф",
+            "**evil.example**",
+            "`evil.example`",
+            "example\u{3002}com",
+            "192.0.2.1:8080/report",
+            "example.xn--p1ai/report",
+            "note..example.org/report",
+            "//user@example.org/report",
+            "//example.org",
+            "[note]\n\n[note]: https&#58;//example&#46;org",
+            "report.pdf",
+        ] {
+            assert!(link_like(link), "{link}");
+        }
+        for text in [
+            "Hello, Anna.",
+            "т.е. всё, т.д.",
+            "Version 2.0 is out.",
+            "e.g. this",
+            "Mail a@b.com",
+            "Mail jane.doe@example.org",
+            "a.b",
+            "3.14",
+            "end. Next",
+            "你好\u{3002}世界",
+            "// a comment",
+        ] {
+            assert!(!link_like(text), "{text}");
         }
     }
 
