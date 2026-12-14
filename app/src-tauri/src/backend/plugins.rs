@@ -961,6 +961,10 @@ fn save_records(
     }
     if let Some(current) = inner.current.as_ref().filter(|_| !inner.current_committed) {
         crate::store::set_plugins_mark(&inner.place, false, Some(current))?;
+        // The store may have taken long: the file beside is not written over another Mostik's.
+        if !held() {
+            return Err("another Mostik may be using this data directory: the plugins do not change here".into());
+        }
     }
     let base = dir(app)?;
     let next = base.join(NEXT);
@@ -1018,28 +1022,37 @@ fn registry_mac_at(path: &Path) -> Option<String> {
         .map(|file| file.mac)
 }
 
+/// The signature of the registry at `path`, when it reads and is signed with `key` as a whole.
+fn signed_mac_at(path: &Path, key: &str) -> Option<String> {
+    read_bounded(path, MAX_REGISTRY_BYTES)
+        .ok()
+        .and_then(|bytes| parse_registry(&bytes).ok())
+        .filter(|file| !file.mac.is_empty() && file.mac == registry_mac(key, &file.nonce, &file.plugins))
+        .map(|file| file.mac)
+}
+
 /// At the start, before the registry is read: the file a write left beside it ([`NEXT`]) is put in
-/// its place when it has the signature the password store learned last (`marks.pending`) and the
-/// registry has not: Mostik stopped after the store learned it, before the file was in place. One
-/// that is not that is removed: of a write given up on, or not Mostik's. One that does not read, or
-/// does not go in place now (a file held open), stays for the next start.
-fn finish_write(dir: &Path, marks: &crate::store::PluginsMarks) {
+/// its place when it is signed with `key` and has the signature the password store learned last
+/// (`marks.pending`), and the registry is not that one: Mostik stopped after the store learned it,
+/// before the file was in place. One that reads and is not that is removed: of a write given up on,
+/// or not Mostik's. One that does not read, or does not go in place now (a file held open), stays
+/// for the next start.
+fn finish_write(dir: &Path, marks: &crate::store::PluginsMarks, key: &str) {
     let next = dir.join(NEXT);
-    if missing(&next) {
+    if missing(&next) || registry_mac_at(&next).is_none() {
         return;
     }
-    let Some(next_mac) = registry_mac_at(&next) else {
-        return;
-    };
-    match marks.pending.as_deref().filter(|p| !p.is_empty()) {
-        Some(pending) if next_mac == pending => {
-            if registry_mac_at(&dir.join(REGISTRY)).as_deref() == Some(pending) {
-                let _ = std::fs::remove_file(&next);
-            } else if let Err(e) = put_in_place(&next, &dir.join(REGISTRY)) {
+    let pending = marks.pending.as_deref().filter(|p| !p.is_empty());
+    match pending.filter(|&p| signed_mac_at(&next, key).as_deref() == Some(p)) {
+        Some(p) if signed_mac_at(&dir.join(REGISTRY), key).as_deref() == Some(p) => {
+            let _ = std::fs::remove_file(&next);
+        }
+        Some(_) => {
+            if let Err(e) = put_in_place(&next, &dir.join(REGISTRY)) {
                 eprintln!("plugins: the list written last is not in place yet: {e}");
             }
         }
-        _ => {
+        None => {
             let _ = std::fs::remove_file(&next);
         }
     }
@@ -1269,9 +1282,17 @@ async fn read_plugins(app: &AppHandle) -> bool {
         let place = place(&dir);
         let wait = crate::store::LOAD_WAIT;
         let marks = crate::store::plugins_marks(&place, wait);
-        // Still this Mostik's after the wait for the store.
-        if let Some(marks) = marks.as_ref().filter(|_| plugins_still_held(&dir)) {
-            finish_write(&dir, marks);
+        // Still this Mostik's after the wait for the store. The key is asked for here only when there
+        // is such a file (then it is needed below anyway).
+        let mut key_now = None;
+        if let Some(marks) = marks.as_ref()
+            && !missing(&dir.join(NEXT))
+            && plugins_still_held(&dir)
+        {
+            key_now = crate::store::plugins_key(&place, wait);
+            if let Some(key) = &key_now {
+                finish_write(&dir, marks, key);
+            }
         }
         let (file, mut problem) = match read_bounded(&path, MAX_REGISTRY_BYTES) {
             Err(_) if missing(&path) => (empty(), None),
@@ -1289,7 +1310,7 @@ async fn read_plugins(app: &AppHandle) -> bool {
         let key = if none {
             None
         } else {
-            crate::store::plugins_key(&place, wait)
+            key_now.or_else(|| crate::store::plugins_key(&place, wait))
         };
         let (key, fine) = match (key, marks) {
             _ if none => (None, vec![]),
@@ -7935,54 +7956,69 @@ mod tests {
     #[test]
     fn a_write_cut_short_is_finished_at_the_start() {
         use crate::store::PluginsMarks;
+        let key = new_chat_key();
         let dir = std::env::temp_dir().join(format!("mostik-next-{}", new_chat_key()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = |mac: &str| {
-            serde_json::to_vec(&RegistryFile {
-                version: REGISTRY_VERSION,
-                nonce: "n".into(),
-                mac: mac.into(),
-                plugins: vec![],
-            })
-            .unwrap()
+        // Signed lists told apart by their nonce.
+        let signed = |nonce: &str| RegistryFile {
+            version: REGISTRY_VERSION,
+            nonce: nonce.into(),
+            mac: registry_mac(&key, nonce, &[]),
+            plugins: vec![],
         };
-        let mac_at = |name: &str| parse_registry(&std::fs::read(dir.join(name)).unwrap()).unwrap().mac;
-        let marks = |pending: Option<&str>| PluginsMarks {
-            committed: Some("old".into()),
-            pending: pending.map(Into::into),
+        let (old, new) = (signed("old"), signed("new"));
+        let bytes = |f: &RegistryFile| serde_json::to_vec(f).unwrap();
+        let nonce_at = |name: &str| parse_registry(&std::fs::read(dir.join(name)).unwrap()).unwrap().nonce;
+        let marks = |pending: Option<&RegistryFile>| PluginsMarks {
+            committed: Some(old.mac.clone()),
+            pending: pending.map(|f| f.mac.clone()),
         };
-        let lay = |registry: &str, next: &str| {
-            std::fs::write(dir.join(REGISTRY), file(registry)).unwrap();
-            std::fs::write(dir.join(NEXT), file(next)).unwrap();
+        let lay = |registry: &[u8], next: &[u8]| {
+            std::fs::write(dir.join(REGISTRY), registry).unwrap();
+            std::fs::write(dir.join(NEXT), next).unwrap();
         };
         // Stopped after the store learned `new`: the new list is put in place.
-        lay("old", "new");
-        finish_write(&dir, &marks(Some("new")));
-        assert_eq!(mac_at(REGISTRY), "new");
+        lay(&bytes(&old), &bytes(&new));
+        finish_write(&dir, &marks(Some(&new)), &key);
+        assert_eq!(nonce_at(REGISTRY), "new");
         assert!(missing(&dir.join(NEXT)));
         // Given up on (nothing pending), or not the one pending: it goes, the registry stays.
-        for pending in [None, Some("other")] {
-            lay("old", "new");
-            finish_write(&dir, &marks(pending));
-            assert_eq!(mac_at(REGISTRY), "old");
+        for pending in [None, Some(&signed("other"))] {
+            lay(&bytes(&old), &bytes(&new));
+            finish_write(&dir, &marks(pending), &key);
+            assert_eq!(nonce_at(REGISTRY), "old");
             assert!(missing(&dir.join(NEXT)));
         }
-        // In place already: the registry stays as it is (not the copy beside, another file).
-        std::fs::write(dir.join(REGISTRY), file("new")).unwrap();
-        std::fs::write(dir.join(NEXT), b"{}").unwrap();
-        finish_write(&dir, &marks(Some("new")));
-        assert_eq!(mac_at(REGISTRY), "new");
-        // One that does not read stays for a later start.
-        assert!(!missing(&dir.join(NEXT)));
-        lay("new", "new");
-        finish_write(&dir, &marks(Some("new")));
-        assert_eq!(mac_at(REGISTRY), "new");
+        // With the pending signature but not signed so: not Mostik's, it goes.
+        let mut forged = signed("new");
+        forged.nonce = "forged".into();
+        lay(&bytes(&old), &bytes(&forged));
+        finish_write(&dir, &marks(Some(&new)), &key);
+        assert_eq!(nonce_at(REGISTRY), "old");
         assert!(missing(&dir.join(NEXT)));
-        // A first write: no registry before it.
+        // A registry with the pending signature that does not verify does not make the right one go.
+        lay(&bytes(&forged), &bytes(&new));
+        finish_write(&dir, &marks(Some(&new)), &key);
+        assert_eq!(nonce_at(REGISTRY), "new");
+        // In place already: the registry stays, the copy beside goes.
+        let copy = signed("new");
+        lay(&bytes(&new), &serde_json::to_vec_pretty(&copy).unwrap());
+        finish_write(&dir, &marks(Some(&new)), &key);
+        assert_eq!(std::fs::read(dir.join(REGISTRY)).unwrap(), bytes(&new));
+        assert!(missing(&dir.join(NEXT)));
+        // One that does not read stays for a later start.
+        lay(&bytes(&new), b"{}");
+        finish_write(&dir, &marks(Some(&new)), &key);
+        assert!(!missing(&dir.join(NEXT)));
+        // A first write: no registry and nothing committed before it.
         std::fs::remove_file(dir.join(REGISTRY)).unwrap();
-        std::fs::write(dir.join(NEXT), file("new")).unwrap();
-        finish_write(&dir, &marks(Some("new")));
-        assert_eq!(mac_at(REGISTRY), "new");
+        std::fs::write(dir.join(NEXT), bytes(&new)).unwrap();
+        let first = PluginsMarks {
+            committed: None,
+            pending: Some(new.mac.clone()),
+        };
+        finish_write(&dir, &first, &key);
+        assert_eq!(nonce_at(REGISTRY), "new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
