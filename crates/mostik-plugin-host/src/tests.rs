@@ -554,6 +554,31 @@ fn a_site_name_in_letters_that_read_as_latin_is_refused() {
     }
     // A draft's link is held to the same.
     assert!(draft_link_problem("https://ꓮꓑꓑꓡꓰ.com/").is_some());
+    // A sign, or a letter that reads as one, beside letters names are imitated in reads as a path:
+    // not `yandex.ru` (#114), nor `example.co`, nor `пример.рф`.
+    for bad in [
+        "https://yandex.ru\u{30CE}login.evil.example/",
+        "https://yandex.ru\u{4E3F}login.evil.example/",
+        "https://yandex.ru\u{3033}login.evil.example/",
+        "https://yandex.ru\u{097D}login.evil.example/",
+        "https://yandex.xn--rulogin-u04f.evil.example/",
+        "https://example.со\u{30CE}рау.evil.example/",
+        "https://пример.рф\u{30CE}вход.evil.example/",
+        "https://ru\u{0294}login.example/",
+        "https://ru\u{A78F}login.example/",
+        "https://yande\u{00D7}.ru/",
+        "https://例子\u{1D16D}公司.example/",
+    ] {
+        assert!(checked_link(bad).is_err(), "{bad}");
+        assert!(draft_link_problem(bad).is_some(), "{bad}");
+    }
+    for ok in [
+        "https://ノート.jp/",
+        "https://東京-shop.example/",
+        "https://col\u{00B7}legi.example/",
+    ] {
+        assert!(checked_link(ok).is_ok() && draft_link_problem(ok).is_none(), "{ok}");
+    }
     // A Greek name of twin letters under the Greek top level reads as Greek; a word with a letter of
     // its own reads as itself.
     for ok in ["https://ορο.ελ/", "https://пример.com/", "https://例え.jp/"] {

@@ -227,6 +227,88 @@ pub fn mixed_scripts(s: &str) -> bool {
         .any(|sc| *seen.get_or_insert(sc) != sc)
 }
 
+/// Whether `c` reads as a sign that ends a site's name in an address or parts it (`/`, `.`, `?`,
+/// `#`, `:`, `@`, `\\`): the characters Unicode's confusables take for one of them (but digits, and
+/// the marks of scripts that write words with them), the middle dots, and the ideographic full
+/// stops an address reads as `.`.
+pub fn delimiter_like(c: char) -> bool {
+    matches!(
+        c,
+        // `/`
+        '\u{1735}' | '\u{FF0F}' | '\u{2041}' | '\u{2215}' | '\u{2044}' | '\u{2571}' | '\u{27CB}' | '\u{29F8}'
+            | '\u{1D23A}' | '\u{31D2}' | '\u{31D3}' | '\u{3033}' | '\u{2CC7}' | '\u{2CC6}' | '\u{30CE}'
+            | '\u{FF89}' | '\u{4E3F}' | '\u{2F03}' | '\u{2AFD}' | '\u{2AFB}'
+            // `.` and the middle dots
+            | '\u{1D16D}' | '\u{FF0E}' | '\u{2024}' | '\u{FE52}' | '\u{0701}' | '\u{0702}' | '\u{A60E}'
+            | '\u{10A50}' | '\u{1ECAE}' | '\u{A4F8}' | '\u{3002}' | '\u{FF61}' | '\u{00B7}' | '\u{0387}'
+            | '\u{2027}' | '\u{30FB}' | '\u{FF65}' | '\u{A78F}'
+            // `?`
+            | '\u{FF1F}' | '\u{FE56}' | '\u{FE16}' | '\u{0294}' | '\u{0241}' | '\u{0242}' | '\u{097D}' | '\u{13AE}' | '\u{A6EB}'
+            // `#` and `@`
+            | '\u{FF03}' | '\u{FE5F}' | '\u{FF20}' | '\u{FE6B}'
+            // `:`
+            | '\u{FF1A}' | '\u{FE55}' | '\u{FE13}' | '\u{0589}' | '\u{0703}' | '\u{0704}' | '\u{0831}'
+            | '\u{1361}' | '\u{16EC}' | '\u{FE30}' | '\u{1803}' | '\u{1809}' | '\u{205A}' | '\u{05C3}'
+            | '\u{10AF5}' | '\u{1123A}' | '\u{02F8}' | '\u{1393}' | '\u{A789}' | '\u{2236}' | '\u{1D108}'
+            | '\u{02D0}' | '\u{1015B}' | '\u{A4FD}' | '\u{11DD9}'
+            // `\\`
+            | '\u{FF3C}' | '\u{FE68}' | '\u{2216}' | '\u{2572}' | '\u{27CD}' | '\u{29F5}' | '\u{29F9}'
+            | '\u{1D20F}' | '\u{1D23B}' | '\u{31D4}' | '\u{4E36}' | '\u{2F02}'
+    )
+}
+
+/// Of [`delimiter_like`], the letters and dots of scripts that write words with them (Japanese `ノ`
+/// and `・`, Chinese `丿`, Hindi `ॽ`): a sign only next to a letter of the scripts names are imitated
+/// in, or an ASCII digit.
+fn word_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3033}'
+            | '\u{30CE}'
+            | '\u{FF89}'
+            | '\u{4E3F}'
+            | '\u{4E36}'
+            | '\u{097D}'
+            | '\u{A6EB}'
+            | '\u{30FB}'
+            | '\u{FF65}'
+    )
+}
+
+/// A sign a name may have where the rules of international names let it be (RFC 5892): the Catalan
+/// `l·l`, the Tibetan `་`, the Hebrew `׳` and `״` after a Hebrew letter.
+fn allowed_sign(c: char, before: Option<char>, after: Option<char>) -> bool {
+    match c {
+        '\u{00B7}' => before == Some('l') && after == Some('l'),
+        '\u{0F0B}' => true,
+        '\u{05F3}' | '\u{05F4}' => before.is_some_and(|b| ('\u{05D0}'..='\u{05EA}').contains(&b)),
+        _ => false,
+    }
+}
+
+/// Whether `label` (a part of a site's name, in its international form) has a sign in it, or a
+/// character that reads as one that ends or parts a name in an address ([`delimiter_like`]): then
+/// `yandex.ruノlogin.example` passes for `yandex.ru/login`, `соノрау` for `co/pay`, `yande×` for
+/// `yandex`. A letter of Japanese, Chinese or Hindi that reads so is one only next to a letter of the
+/// scripts names are imitated in (Latin, Cyrillic, Greek…) or an ASCII digit: `ノートPC` is a name.
+/// Nor are the signs the rules of international names let be (`col·legi`, see [`allowed_sign`]).
+pub fn sign_in_label(label: &str) -> bool {
+    let chars: Vec<char> = label.chars().collect();
+    let imitating =
+        |c: Option<&char>| c.is_some_and(|&c| c.is_ascii_alphanumeric() || (c.is_alphabetic() && script(c).is_some()));
+    chars.iter().enumerate().any(|(i, &c)| {
+        let before = i.checked_sub(1).map(|j| chars[j]);
+        let after = chars.get(i + 1).copied();
+        if allowed_sign(c, before, after) {
+            return false;
+        }
+        if word_letter(c) {
+            return imitating(before.as_ref()) || imitating(after.as_ref());
+        }
+        delimiter_like(c) || (!c.is_ascii() && !c.is_alphanumeric() && !combining(c))
+    })
+}
+
 /// Whether `a` and `b` both have letters, and every one of them is of one and the same of the
 /// scripts that look alike (`орех` and `рф` are; `аррӏе` and `中国`, or `१२३` with no letter, are
 /// not).
@@ -1098,6 +1180,52 @@ mod tests {
             assert!(!reads_as_latin(label), "{label}");
         }
         assert!(text_problem("yandeꭓ", false).is_some());
+    }
+
+    #[test]
+    fn signs_in_a_site_name_are_told() {
+        for bad in [
+            "ru\u{30CE}login",
+            "ru\u{4E3F}login",
+            "ru\u{3033}login",
+            "ru\u{097D}login",
+            "со\u{30CE}рау",
+            "рф\u{30CE}вход",
+            "ru\u{0294}login",
+            "com\u{0242}login",
+            "ru\u{A78F}login",
+            "ru\u{31D3}login",
+            "com\u{2AFD}login",
+            "yande\u{00D7}",
+            "例子\u{1D16D}公司",
+            "例子\u{3002}公司",
+            "a\u{00B7}b",
+            "ru\u{30FB}login",
+            "中国\u{30CE}123",
+        ] {
+            assert!(sign_in_label(bad), "{bad}");
+        }
+        for ok in [
+            "münchen",
+            "españa",
+            "пример-24",
+            "例え",
+            "yandex",
+            "xn--80ak6aa92e",
+            "café",
+            "ノート",
+            "ノートpc",
+            "ノート-shop",
+            "東京-shop",
+            "col\u{00B7}legi",
+            "ジャン\u{30FB}ピエール",
+            "བོད\u{0F0B}ཡིག",
+            "ג\u{05F3}אז",
+            "दुःख",
+            "my_host",
+        ] {
+            assert!(!sign_in_label(ok), "{ok}");
+        }
     }
 
     #[test]

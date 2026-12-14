@@ -7043,10 +7043,16 @@ fn draft_links_problem(text: &str) -> Option<String> {
                     return Some("an address the message would not show as a link".into());
                 }
                 // Each run of what a site's name is made of (letters with their marks, digits, `.`
-                // and `-`): what stands around it (`Сайт:`, `,`, a port, the name before an `@`) is
-                // no part of it.
+                // and `-`), and what reads as a sign in an address (`ノ`, `。`): what stands around
+                // it (`Сайт:`, `,`, a port, the name before an `@`) is no part of it.
                 plain
-                    .split(|c: char| !(c.is_alphanumeric() || mostik_plugin_api::combining(c) || c == '.' || c == '-'))
+                    .split(|c: char| {
+                        !(c.is_alphanumeric()
+                            || mostik_plugin_api::combining(c)
+                            || mostik_plugin_api::delimiter_like(c)
+                            || c == '.'
+                            || c == '-')
+                    })
                     .find_map(bare_site_problem)
             }
             _ => None,
@@ -7055,12 +7061,17 @@ fn draft_links_problem(text: &str) -> Option<String> {
 
 /// Why a word that reads as a site's name with no `http(s)://` (`аррӏе.com/login`) is not to go
 /// out: its name passes for another. Only a word with a letter outside ASCII and a Latin top level:
-/// Russian text with dots (`т.е.`) is no address.
+/// Russian text with dots (`т.е.`) is no address. Under any top level one with what reads as a sign
+/// in an address (`example.ruノlogin.evil.рф`).
 fn bare_site_problem(name: &str) -> Option<String> {
-    let host = name.trim_matches(['.', '-']);
-    let top = host.rsplit('.').next().unwrap_or_default();
+    // The full stops an address reads as `.` part it as `.` does; at its edges they end a sentence.
+    let dots = ['.', '\u{3002}', '\u{FF61}', '\u{FF0E}'];
+    let host = name.trim_matches(|c| dots.contains(&c) || c == '-' || mostik_plugin_api::delimiter_like(c));
+    let top = host.rsplit(dots).next().unwrap_or_default();
     let latin_top = top.len() >= 2 && top.chars().all(|c| c.is_ascii_alphabetic());
-    if !host.contains('.') || !latin_top || host.is_ascii() {
+    // A sign inside a name with letters (not in `2.5·10`).
+    let signed = host.chars().any(mostik_plugin_api::delimiter_like) && host.chars().any(char::is_alphabetic);
+    if !host.contains(dots) || !(latin_top || signed) || host.is_ascii() {
         return None;
     }
     mostik_plugin_host::draft_link_problem(&format!("https://{host}/"))
@@ -7975,6 +7986,29 @@ mod tests {
         assert!(draft_links_problem("**https://раураӏ.com/**").is_some());
         assert!(draft_links_problem("https://кино.рф/ и https://example.org/").is_none());
         assert!(draft_links_problem("`https://аррӏе.com/` в коде").is_none());
+        // Reads as `yandex.ru/login` (#114), also with no `https://`, a sign of its own between, a
+        // `。` for a dot or another top level.
+        for bad in [
+            "Войдите: https://yandex.ru\u{30CE}login.evil.example/",
+            "Войдите: yandex.ru\u{4E3F}login.evil.example",
+            "example.ru\u{31D3}login.evil.example",
+            "example.ru\u{30CE}login\u{3002}evil.example",
+            "example.ru\u{30CE}login.evil.рф",
+            "example\u{3002}com\u{30CE}login\u{3002}sub\u{3002}example",
+            "example.com\u{2AFD}login.sub.example",
+        ] {
+            assert!(draft_links_problem(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "请访问example.com",
+            "Москва\u{FF0F}Питер",
+            "сайт ノート.jp",
+            "東京-shop.example",
+            "バージョン1.2\u{3002}",
+            "2.5\u{00B7}10",
+        ] {
+            assert!(draft_links_problem(ok).is_none(), "{ok}");
+        }
         for bad in [
             "Войдите: https://аррӏе.com:x/login",
             "Войдите: https://telemost.yandex.ru@evil.example:x/",
