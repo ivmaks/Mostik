@@ -27,12 +27,37 @@ pub struct Offer {
     /// The parent of the thread whose field it is for; `None` for the chat's own field.
     pub thread: Option<Timestamp>,
     pub text: String,
+    /// Of an agent's answer: the turn, the agent, what became of it so far, and why it failed.
+    pub answer: Option<OfferAnswer>,
+}
+
+/// An agent's answer above a field, as it comes (`PluginEvent::Answer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferAnswer {
+    pub turn: u64,
+    pub agent: String,
+    pub state: bridge::AnswerState,
+    pub why: Option<String>,
+}
+
+/// A piece of an agent's answer in a plugin's chat (`PluginEvent::Stream`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub plugin_id: String,
+    pub conversation: String,
+    pub n: u64,
+    pub from: u32,
+    pub text: String,
 }
 
 thread_local! {
     /// How many changes of the plugins came as events: a list asked for before one of them is
     /// older than it.
     static CHANGES: Cell<u64> = const { Cell::new(0) };
+    /// The answers for fields that ended or were dismissed: a late piece of one brings no card back.
+    static ENDED: std::cell::RefCell<std::collections::BTreeSet<u64>> = const {
+        std::cell::RefCell::new(std::collections::BTreeSet::new())
+    };
 }
 
 /// Asks the backend for the plugins; an event that comes meanwhile is newer than the answer.
@@ -75,6 +100,9 @@ pub fn plugin_event(c: Ctx, ev: PluginEvent) {
         }
         | PluginEvent::Notice {
             ref plugin_id, install, ..
+        }
+        | PluginEvent::Answer {
+            ref plugin_id, install, ..
         } if !c.plugins.with_untracked(|s| current(s, plugin_id, install))
             || c.phase.get_untracked() != crate::app::Phase::Ready => {}
         PluginEvent::Draft {
@@ -94,10 +122,87 @@ pub fn plugin_event(c: Ctx, ev: PluginEvent) {
                     chat: chat_id,
                     thread,
                     text,
+                    answer: None,
                 },
             )
         }),
+        PluginEvent::Answer {
+            plugin_id,
+            install,
+            plugin,
+            agent,
+            chat_id,
+            thread,
+            turn,
+            text,
+            state,
+            why,
+        } => {
+            let coming = matches!(state, bridge::AnswerState::Going | bridge::AnswerState::Waiting);
+            // Events come as they were sent: a piece sent before the end may come after it.
+            if ENDED.with(|e| e.borrow().contains(&turn)) {
+                return;
+            }
+            if !coming {
+                ENDED.with(|e| e.borrow_mut().insert(turn));
+            }
+            let new = Offer {
+                plugin,
+                plugin_id,
+                install,
+                chat: chat_id,
+                thread,
+                text,
+                answer: Some(OfferAnswer {
+                    turn,
+                    agent,
+                    state,
+                    why,
+                }),
+            };
+            c.offers.update(|list| {
+                // The same answer in its place.
+                match list
+                    .iter_mut()
+                    .find(|o| o.answer.as_ref().is_some_and(|a| a.turn == turn))
+                {
+                    Some(o) => *o = new,
+                    None if coming => offer(list, new),
+                    None => {}
+                }
+            });
+        }
+        // Only for the chat that is open: another one is read again when it opens.
+        PluginEvent::Stream {
+            plugin_id,
+            conversation,
+            n,
+            from,
+            text,
+        } => {
+            if c.plugin_chat.get_untracked().as_deref() == Some(plugin_id.as_str()) {
+                let piece = Piece {
+                    plugin_id,
+                    conversation,
+                    n,
+                    from,
+                    text,
+                };
+                c.plugin_stream.update(|q| q.push(piece));
+            }
+        }
         PluginEvent::Notice { plugin, text, .. } => c.notice.set(Some(tr().plugin_notice(&plugin, &text))),
+        // Only the chat open is read again: of another plugin's, nothing is shown.
+        PluginEvent::Chat { plugin_id } => {
+            if c.plugin_chat.get_untracked().as_deref() == Some(plugin_id.as_str()) {
+                c.plugin_chat_news.update(|n| *n += 1);
+            }
+        }
+        PluginEvent::OpenChat { plugin_id } => crate::app::open_plugin_chat(c, plugin_id),
+        PluginEvent::Sent { .. } if c.phase.get_untracked() != crate::app::Phase::Ready => {}
+        PluginEvent::Sent { plugin, client, title } => {
+            c.notice.set(Some(tr().agent_wrote(&client, &plugin, &title)));
+        }
     }
 }
 
@@ -125,8 +230,32 @@ fn keep_current(list: &mut Vec<Offer>, state: &bridge::PluginsState) {
     list.retain(|o| current(state, &o.plugin_id, o.install));
 }
 
-/// Takes away `offer`.
+/// The user takes the message an agent wrote into the field of its chat or thread, to change it and send
+/// it themselves: what they send is theirs, so without the words put before an agent's.
+pub fn take_outgoing(c: Ctx, m: bridge::Outgoing) {
+    // The field is under them.
+    c.prefs.set(false);
+    crate::ops::open_chat(c, m.chat_id.clone());
+    if let Some(parent) = m.thread {
+        crate::ops::open_thread(c, parent);
+    }
+    let new = Offer {
+        plugin: m.plugin,
+        plugin_id: m.plugin_id,
+        install: m.install,
+        chat: m.chat_id,
+        thread: m.thread,
+        text: m.body,
+        answer: None,
+    };
+    c.offers.update(|list| offer(list, new));
+}
+
+/// Takes away `offer`: of an answer, for good.
 pub fn drop_offer(c: Ctx, offer: &Offer) {
+    if let Some(a) = &offer.answer {
+        ENDED.with(|e| e.borrow_mut().insert(a.turn));
+    }
     c.offers.update(|list| list.retain(|o| o != offer));
 }
 
@@ -184,6 +313,7 @@ mod tests {
             chat: ChatId(chat.into()),
             thread,
             text: text.into(),
+            answer: None,
         }
     }
 

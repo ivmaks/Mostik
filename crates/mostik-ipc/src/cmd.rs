@@ -27,7 +27,7 @@ use mostik_core::{
     Chat, ChatFolder, ChatId, ChatMember, Message, NotifyLevel, PresenceInfo, Timestamp, UnreadBadge, UserId,
 };
 
-use crate::plugins::{ChatRight, SectionRef};
+use crate::plugins::{ChatRight, OutgoingAnswer, SectionRef};
 use crate::{Boot, CallInfo, FoundMessages, HistoryPage, PendingFile, Ring, Sent, Threads};
 
 /// The name of the one parameter of every command that takes arguments.
@@ -537,6 +537,30 @@ pub struct CatalogArgs {
     pub refresh: bool,
 }
 
+/// Refuses a request of an agent for access ([`crate::plugins::AccessAsk::number`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NumberArgs {
+    pub number: u64,
+}
+
+/// The user puts away hint `number` of plugin `id`, having seen that it is about `chats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HintArgs {
+    pub id: String,
+    pub number: u64,
+    pub chats: Vec<ChatId>,
+}
+
+/// The user's word on the agent that waits to be let in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LetInArgs {
+    pub number: u64,
+    pub allow: bool,
+}
+
 /// Turns a plugin on (the backend asks the user first) or off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -563,6 +587,15 @@ pub struct PluginChoiceArgs {
     pub choice: String,
 }
 
+/// Turns the tools and prompts `keys` of a plugin (see `PluginTool::key`) on or off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolsArgs {
+    pub id: String,
+    pub keys: Vec<String>,
+    pub on: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestsLimitArgs {
@@ -576,6 +609,9 @@ pub struct PluginGrantArgs {
     pub id: String,
     /// Each chat and section has one of reading and one of writing at most.
     pub gives: Vec<PluginGive>,
+    /// The request of an agent it answers ([`crate::plugins::AccessAsk::number`]).
+    #[serde(default)]
+    pub ask: Option<u64>,
 }
 
 /// A right given in `chats` and in the chats of `sections`.
@@ -613,6 +649,123 @@ pub struct PluginSectionArgs {
     pub id: String,
     pub section: SectionRef,
     pub allow: bool,
+}
+
+/// What Mostik is to put before each message a plugin sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPrefixArgs {
+    pub id: String,
+    pub prefix: String,
+}
+
+/// What the user does with the message an agent wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingArgs {
+    pub number: u64,
+    pub answer: OutgoingAnswer,
+}
+
+/// What the user writes in a plugin's own chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginChatSendArgs {
+    pub id: String,
+    pub text: String,
+    /// In this conversation of the chat; of a plugin that asks agents, a new one for none.
+    #[serde(default)]
+    pub conversation: Option<String>,
+}
+
+/// A conversation of a plugin's chat: to stop its answer, to close it, to set its model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationArgs {
+    pub id: String,
+    pub conversation: String,
+}
+
+/// A new conversation that goes on from answer `n` of `conversation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkArgs {
+    pub id: String,
+    pub conversation: String,
+    pub n: u64,
+    /// The answer's thread, the one it has already when there is: else a conversation of its own, a tab.
+    #[serde(default)]
+    pub thread: bool,
+}
+
+/// The model of a conversation from its next message: none for the agent's default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelArgs {
+    pub id: String,
+    pub conversation: String,
+    pub model: Option<String>,
+}
+
+/// An agent's answer for a chat's field ([`crate::plugins::PluginEvent::Answer`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnArgs {
+    pub turn: u64,
+}
+
+/// A program let in as a runner of agents once for all, to forget: it asks again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerArgs {
+    pub program: String,
+}
+
+/// The user pressed the button of `action` in the plugin's message `n` of its own chat written at `ts`, as
+/// it was at revision `rev` ([`crate::plugins::PluginPost::rev`]). The time tells the message from one of the
+/// same number in a chat that replaced that one (an update without the plugin's data).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginChatPressArgs {
+    pub id: String,
+    pub n: u64,
+    pub ts: u64,
+    pub rev: u64,
+    pub action: String,
+}
+
+/// The user saw a plugin's own chat up to message `n`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginChatReadArgs {
+    pub id: String,
+    /// Of this conversation; the messages of none for none.
+    #[serde(default)]
+    pub conversation: Option<String>,
+    pub n: u64,
+}
+
+/// Whether new messages of a plugin's own chat notify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginChatMuteArgs {
+    pub id: String,
+    pub muted: bool,
+}
+
+/// The profile and the model of the agent a new conversation of a plugin's chat has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginChatAgentArgs {
+    pub id: String,
+    pub profile: Option<String>,
+    pub model: Option<String>,
+}
+
+/// How many days the conversations of a plugin's chat stay: one of [`crate::plugins::KEEP_DAYS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginChatKeepArgs {
+    pub id: String,
+    pub days: u8,
 }
 
 /// A slash command typed in a chat or thread: `/name args`.
@@ -820,12 +973,34 @@ commands! {
     GrantPluginChats = "grant_plugin_chats", PluginGrantArgs => crate::plugins::PluginsState;
     RevokePluginChats = "revoke_plugin_chats", PluginRevokeArgs => crate::plugins::PluginsState;
     AnswerPluginSection = "answer_plugin_section", PluginSectionArgs => crate::plugins::PluginsState;
+    SetPluginPrefix = "set_plugin_prefix", PluginPrefixArgs => crate::plugins::PluginsState;
+    AnswerOutgoing = "answer_outgoing", OutgoingArgs => crate::plugins::PluginsState;
+    RefuseAccess = "refuse_access", NumberArgs => crate::plugins::PluginsState;
+    AnswerAgent = "answer_agent", LetInArgs => crate::plugins::PluginsState;
+    DismissHint = "dismiss_hint", HintArgs => crate::plugins::PluginsState;
+    SetPluginTools = "set_plugin_tools", PluginToolsArgs => crate::plugins::PluginsState;
+    DisconnectAgents = "disconnect_agents", PluginIdArgs => crate::plugins::PluginsState;
+    AllowAgents = "allow_agents", PluginIdArgs => crate::plugins::PluginsState;
     SetRequestsLimit = "set_requests_limit", RequestsLimitArgs => crate::plugins::PluginsState;
     DisableAllPlugins = "disable_all_plugins", () => crate::plugins::PluginsState;
     AcceptPluginsList = "accept_plugins_list", () => crate::plugins::PluginsState;
     PluginAudit = "plugin_audit", () => Vec<crate::plugins::AuditEntry>;
     RunPluginCommand = "run_plugin_command", PluginCommandArgs => ();
     RunPluginAction = "run_plugin_action", PluginActionArgs => ();
+    PluginChat = "plugin_chat", PluginIdArgs => crate::plugins::PluginChat;
+    PluginChatSend = "plugin_chat_send", PluginChatSendArgs => crate::plugins::PluginChat;
+    PluginChatPress = "plugin_chat_press", PluginChatPressArgs => crate::plugins::PluginChat;
+    PluginChatRead = "plugin_chat_read", PluginChatReadArgs => crate::plugins::PluginsState;
+    PluginChatMute = "plugin_chat_mute", PluginChatMuteArgs => crate::plugins::PluginsState;
+    PluginChatKeep = "plugin_chat_keep", PluginChatKeepArgs => crate::plugins::PluginsState;
+    PluginChatAgent = "plugin_chat_agent", PluginChatAgentArgs => crate::plugins::PluginsState;
+    PluginChatStop = "plugin_chat_stop", ConversationArgs => crate::plugins::PluginChat;
+    PluginChatClose = "plugin_chat_close", ConversationArgs => crate::plugins::PluginChat;
+    /// The key of the new conversation.
+    PluginChatFork = "plugin_chat_fork", ForkArgs => String;
+    PluginChatModel = "plugin_chat_model", ModelArgs => crate::plugins::PluginChat;
+    StopAnswer = "stop_answer", TurnArgs => ();
+    ForgetRunner = "forget_runner", RunnerArgs => crate::plugins::PluginsState;
 
     // Updates.
     UpdateStatus = "update_status", () => crate::UpdateStatus;

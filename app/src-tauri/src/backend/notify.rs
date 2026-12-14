@@ -223,6 +223,58 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
     }
 }
 
+/// Notifies of a new message `said` of plugin `plugin`'s own chat (the plugin named `name`), unless
+/// notifications are off or paused, or the window is in focus, or `still` gives nothing as it is shown: what it
+/// gives holds the account while the notification shows (it may have changed while this waited). A click opens
+/// that chat.
+pub(super) fn notify_plugin<Held>(
+    app: &AppHandle,
+    shared: &StdMutex<Shared>,
+    (plugin, name, said): (&str, &str, &str),
+    still: impl FnOnce() -> Option<Held>,
+) {
+    let Ok(sh) = shared.lock() else { return };
+    if !sh.ready || paused(&sh) {
+        return;
+    }
+    drop(sh);
+    let prefs = app
+        .state::<AppState>()
+        .prefs
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+    if prefs.notify == NotifyMode::Nothing {
+        return;
+    }
+    let focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if focused {
+        return;
+    }
+    let body: String = match prefs.preview {
+        true => said.chars().take(200).collect(),
+        false => text(app, "Новое сообщение", "New message").to_owned(),
+    };
+    let mut builder = app
+        .notification()
+        .builder()
+        .title(name)
+        .body(as_text(body))
+        .extra("plugin", plugin);
+    if let Some(icon) = notification_icon(app) {
+        builder = builder.icon(icon);
+    }
+    let Some(held) = still() else { return };
+    if let Err(e) = builder.show() {
+        eprintln!("notification not shown: {e}");
+    }
+    drop(held);
+    crate::sound::play(&prefs.sound);
+}
+
 /// `body` shown as written. A Linux notification server reads a body as markup: KDE draws `<a href>` in a message as
 /// a link that opens the browser at once, past the address shown and past a plugin's right to open links.
 fn as_text(body: String) -> String {

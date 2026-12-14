@@ -1,6 +1,6 @@
 //! What plugins read of Telemost: pages of a chat and of a thread, a search in some chats, and the
 //! text of a file of a message. Every request goes through the [`Gate`](super::gate::Gate); what came
-//! is kept for a short while, so the same page asked for again (by runs one after another, say) costs no
+//! is kept for a short while, so the same page asked for again (by tools called at once, say) costs no
 //! request. The grants are checked by the caller, before and after: nothing here decides who may read
 //! what.
 
@@ -28,8 +28,8 @@ const KEPT_PAGES: usize = 64;
 const CHANGES: usize = 256;
 /// The most of it, in bytes of its texts.
 const KEPT_BYTES: usize = 4 * 1024 * 1024;
-/// How long the text of a file read is kept, and the most of such texts, in bytes: a plugin reads a
-/// long one part by part, a run after another.
+/// How long the text of a file read is kept, and the most of such texts, in bytes: an agent reads a
+/// long one part by part, a call after another.
 const FILE_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 const FILE_KEPT_BYTES: usize = 8 * 1024 * 1024;
 const FILES_KEPT: usize = 64;
@@ -37,7 +37,9 @@ const FILES_KEPT: usize = 64;
 /// The least time a run has left for a request to be made: one cut short is spent for nothing.
 const LEAST_LEFT: Duration = Duration::from_millis(1500);
 
-/// The most messages one search request asks for in one chat.
+/// The most messages one search request asks for in an organization (for the user's hints alone), and in
+/// one chat.
+const ORG_FOUND: u32 = 100;
 const CHAT_FOUND: u32 = 20;
 /// The most messages forwarded in one that are read, and the longest of them.
 const MAX_FORWARDED: usize = 10;
@@ -57,8 +59,21 @@ pub(super) enum Page {
 /// What is asked of Telemost: one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
-    Page { chat: String, page: Page, limit: u16 },
-    InChat { chat: String, query: String },
+    Page {
+        chat: String,
+        page: Page,
+        limit: u16,
+    },
+    InChat {
+        chat: String,
+        query: String,
+    },
+    /// Only what is of `chats` is taken.
+    InOrg {
+        org: u64,
+        chats: BTreeSet<String>,
+        query: String,
+    },
 }
 
 impl Asked {
@@ -66,6 +81,7 @@ impl Asked {
     fn chats(&self) -> Vec<&str> {
         match self {
             Asked::Page { chat, .. } | Asked::InChat { chat, .. } => vec![chat],
+            Asked::InOrg { chats, .. } => chats.iter().map(String::as_str).collect(),
         }
     }
 }
@@ -76,6 +92,8 @@ impl Asked {
 struct Got {
     messages: Vec<Read>,
     more: Option<u64>,
+    /// Of a search of an organization, how many matches it gave in chats not searched. Never the plugin's.
+    elsewhere: BTreeMap<String, u32>,
 }
 
 impl Got {
@@ -381,6 +399,9 @@ pub(super) struct Found {
     pub(super) messages: Vec<Read>,
     pub(super) failed: Vec<String>,
     pub(super) partial: bool,
+    /// The group chats searched, by their organization: where Mostik may look itself, for the user alone
+    /// (see [`super::hints`]).
+    pub(super) orgs: BTreeMap<u64, BTreeSet<String>>,
 }
 
 /// How a read is made: in which session, how long it may wait, and how many requests are left to
@@ -457,7 +478,14 @@ pub(super) async fn search(
     for chat in chats {
         own_chat(&live, chat)?;
     }
-    let mut found = Found::default();
+    let orgs = {
+        let sh = live.shared.lock().map_err(|e| e.to_string())?;
+        by_organization(chats, &sh.orgs, &sh.chat_orgs)
+    };
+    let mut found = Found {
+        orgs,
+        ..Found::default()
+    };
     let mut refused = None;
     for chat in chats {
         let asked = Asked::InChat {
@@ -489,6 +517,40 @@ pub(super) async fn search(
     Ok(found)
 }
 
+/// How many matches of `query` the search of organization `org` gives in chats other than `chats`.
+pub(super) async fn elsewhere(
+    app: &AppHandle,
+    budget: &mut Budget,
+    org: u64,
+    chats: BTreeSet<String>,
+    query: &str,
+) -> Result<BTreeMap<String, u32>, String> {
+    let live = live(&app.state::<AppState>()).await?;
+    let asked = Asked::InOrg {
+        org,
+        chats,
+        query: query.to_owned(),
+    };
+    let got = ask(app, &live, app.state::<AppState>().plugins.kept.mark(), budget, asked).await?;
+    Ok(got.elsewhere.clone())
+}
+
+/// The group chats of `chats`, by the organization of the user's they are of.
+fn by_organization(
+    chats: &[String],
+    mine: &[u64],
+    orgs: &BTreeMap<String, Vec<u64>>,
+) -> BTreeMap<u64, BTreeSet<String>> {
+    let mut by: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    for chat in chats {
+        let org = orgs.get(chat).into_iter().flatten().find(|o| mine.contains(o));
+        if let Some(org) = org.filter(|_| !mostik_core::ChatId(chat.clone()).is_personal()) {
+            by.entry(*org).or_default().insert(chat.clone());
+        }
+    }
+    by
+}
+
 /// Only a chat that is still the user's (not one left since the grant), and never the service one.
 pub(super) fn own_chat(live: &Live, chat: &str) -> Result<(), String> {
     let sh = live.shared.lock().map_err(|e| e.to_string())?;
@@ -508,22 +570,29 @@ async fn ask(
 ) -> Result<Arc<Got>, String> {
     let state = app.state::<AppState>();
     let generation = budget.generation;
-    if let Some(kept) = state
-        .plugins
-        .kept
-        .get(&budget.id, budget.install, generation, &live.me.0, &asked)
+    // An organization's answer, for the user's hints alone, is never kept: by what it would push out
+    // of the plugin's own, it would tell of chats not granted.
+    let keep = !matches!(asked, Asked::InOrg { .. });
+    if keep
+        && let Some(kept) = state
+            .plugins
+            .kept
+            .get(&budget.id, budget.install, generation, &live.me.0, &asked)
     {
         return Ok(kept);
     }
     let chats = asked.chats();
     let got = match &asked {
         Asked::Page { .. } => through(app, budget, &chats, request(live, &asked)).await?,
-        Asked::InChat { .. } => with_token(app, live, budget, &chats, || request(live, &asked)).await?,
+        Asked::InChat { .. } | Asked::InOrg { .. } => {
+            with_token(app, live, budget, &chats, || request(live, &asked)).await?
+        }
     };
     let got = Arc::new(got);
     // Kept for this session and account only: ones that ended meanwhile keep nothing for the next.
     let kept = &state.plugins.kept;
-    if state.session.is_current(generation)
+    if keep
+        && state.session.is_current(generation)
         && kept.put(
             mark,
             &budget.id,
@@ -923,6 +992,10 @@ async fn request(live: &Live, asked: &Asked) -> Answer {
     match asked {
         Asked::Page { chat, page, limit } => history(live, chat, *page, *limit).await,
         Asked::InChat { chat, query } => found(live, query, ("chat_id", json!(chat)), CHAT_FOUND, |c| c == chat).await,
+        Asked::InOrg { org, chats, query } => {
+            let wanted = |c: &str| chats.contains(c);
+            found(live, query, ("organization_id", json!(org)), ORG_FOUND, wanted).await
+        }
     }
 }
 
@@ -978,7 +1051,15 @@ async fn history(live: &Live, chat: &str, page: Page, limit: u16) -> Answer {
     }
     messages.truncate(usize::from(limit));
     let messages = read(live, &messages, &data.users);
-    (Ended::Answered, Ok(Got { messages, more }))
+    let elsewhere = BTreeMap::new();
+    (
+        Ended::Answered,
+        Ok(Got {
+            messages,
+            more,
+            elsewhere,
+        }),
+    )
 }
 
 /// The time to read on from after a page of records at `times` (deleted ones and notes are among
@@ -994,8 +1075,8 @@ fn read_on(times: &[u64], page: Page, limit: u32) -> Option<u64> {
     }
 }
 
-/// The newest matches of `query`, at most `limit`, in the chat `scope` names; those of chats not `wanted`
-/// are left out. `more` when there are more matches than it gave.
+/// The newest matches of `query`, at most `limit`, in the chat or the organization `scope` names; those of
+/// chats not `wanted` are only counted. `more` when there are more matches than it gave.
 async fn found(live: &Live, query: &str, scope: (&str, Value), limit: u32, wanted: impl Fn(&str) -> bool) -> Answer {
     let mut params = json!({ "query": query, "entities": ["messages"], "limit": limit });
     params[scope.0] = scope.1;
@@ -1017,9 +1098,20 @@ async fn found(live: &Live, query: &str, scope: (&str, Value), limit: u32, wante
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     let more = total.map_or(given >= limit as usize, |t| t > given as u64).then_some(0);
+    let mut elsewhere: BTreeMap<String, u32> = BTreeMap::new();
+    for m in messages.iter().filter(|m| !wanted(&m.chat_id.0)) {
+        *elsewhere.entry(m.chat_id.0.clone()).or_default() += 1;
+    }
     messages.retain(|m| wanted(&m.chat_id.0));
     let messages = read(live, &messages, &users);
-    (Ended::Answered, Ok(Got { messages, more }))
+    (
+        Ended::Answered,
+        Ok(Got {
+            messages,
+            more,
+            elsewhere,
+        }),
+    )
 }
 
 /// What an error `code` of a search says of Telemost. Only one that can be of this search alone (its
@@ -1265,6 +1357,7 @@ mod tests {
         };
         let got = || {
             Arc::new(Got {
+                elsewhere: BTreeMap::new(),
                 messages: vec![message()],
                 more: Some(3),
             })
@@ -1297,6 +1390,7 @@ mod tests {
             m.view.ts = n;
             m.view.text = "x".repeat(KEPT_BYTES / 3);
             Arc::new(Got {
+                elsewhere: BTreeMap::new(),
                 messages: vec![m],
                 more: None,
             })
@@ -1430,6 +1524,28 @@ mod tests {
     }
 
     #[test]
+    fn group_chats_go_by_their_organization() {
+        let chats: Vec<String> = ["0/0/a", "0/0/b", "0/0/c", "0/0/d", "0/0/guest", "u1_u2"]
+            .map(str::to_owned)
+            .to_vec();
+        let orgs = BTreeMap::from([
+            ("0/0/a".to_owned(), vec![7]),
+            ("0/0/b".to_owned(), vec![5, 7]),
+            ("0/0/c".to_owned(), vec![7]),
+            ("0/0/d".to_owned(), vec![8]),
+            ("0/0/guest".to_owned(), vec![9]),
+        ]);
+        let of_seven: BTreeSet<String> = chats[..3].iter().cloned().collect();
+        let of_eight = BTreeSet::from(["0/0/d".to_owned()]);
+        // Not one of another's organization, nor a direct one.
+        assert_eq!(
+            by_organization(&chats, &[7, 8], &orgs),
+            BTreeMap::from([(7, of_seven), (8, of_eight)])
+        );
+        assert!(by_organization(&chats, &[], &orgs).is_empty());
+    }
+
+    #[test]
     fn a_quote_is_what_the_original_says() {
         let f = |text: &str, quote: Option<&str>| mostik_core::Forwarded {
             author: mostik_core::UserId("u".into()),
@@ -1489,16 +1605,17 @@ mod tests {
             page: Page::Before(None),
             limit: 50,
         };
-        let search = Asked::InChat {
-            chat: "a".into(),
+        let both = Asked::InOrg {
+            org: 1,
+            chats: BTreeSet::from(["a".to_owned(), "b".to_owned()]),
             query: "q".into(),
         };
         let mark = cache.mark();
-        for asked in [page("a"), page("b"), search.clone()] {
+        for asked in [page("a"), page("b"), both.clone()] {
             assert!(cache.put(mark, "p", 1, 1, "me", asked, Arc::default()));
         }
         cache.changed("a");
-        assert!(cache.get("p", 1, 1, "me", &page("a")).is_none() && cache.get("p", 1, 1, "me", &search).is_none());
+        assert!(cache.get("p", 1, 1, "me", &page("a")).is_none() && cache.get("p", 1, 1, "me", &both).is_none());
         assert!(cache.get("p", 1, 1, "me", &page("b")).is_some());
         // What was on its way then is not kept, of other chats it is.
         assert!(!cache.put(mark, "p", 1, 1, "me", page("a"), Arc::default()));
