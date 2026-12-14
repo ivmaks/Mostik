@@ -68,12 +68,7 @@ pub enum Response {
     Changed,
 }
 
-/// `message` as a line.
-pub fn line(message: &impl Serialize) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(message).unwrap_or_default();
-    bytes.push(b'\n');
-    bytes
-}
+pub use mostik_plugin_api::runner::line;
 
 /// The next line, `None` at the end; an error for one longer than `most`. Not to be dropped half-way:
 /// what it read of a line goes with it.

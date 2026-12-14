@@ -59,21 +59,8 @@ pub(super) enum Page {
 /// What is asked of Telemost: one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
-    Page {
-        chat: String,
-        page: Page,
-        limit: u16,
-    },
-    InChat {
-        chat: String,
-        query: String,
-    },
-    /// Only what is of `chats` is taken.
-    InOrg {
-        org: u64,
-        chats: BTreeSet<String>,
-        query: String,
-    },
+    Page { chat: String, page: Page, limit: u16 },
+    InChat { chat: String, query: String },
 }
 
 impl Asked {
@@ -81,7 +68,6 @@ impl Asked {
     fn chats(&self) -> Vec<&str> {
         match self {
             Asked::Page { chat, .. } | Asked::InChat { chat, .. } => vec![chat],
-            Asked::InOrg { chats, .. } => chats.iter().map(String::as_str).collect(),
         }
     }
 }
@@ -526,13 +512,12 @@ pub(super) async fn elsewhere(
     query: &str,
 ) -> Result<BTreeMap<String, u32>, String> {
     let live = live(&app.state::<AppState>()).await?;
-    let asked = Asked::InOrg {
-        org,
-        chats,
-        query: query.to_owned(),
-    };
-    let got = ask(app, &live, app.state::<AppState>().plugins.kept.mark(), budget, asked).await?;
-    Ok(got.elsewhere.clone())
+    // Not through what is kept: by what it would push out of the plugin's own, an organization's answer, for the
+    // user's hints alone, would tell of chats not granted.
+    let of: Vec<&str> = chats.iter().map(String::as_str).collect();
+    let wanted = |c: &str| chats.contains(c);
+    let search = || found(&live, query, ("organization_id", json!(org)), ORG_FOUND, wanted);
+    Ok(with_token(app, &live, budget, &of, search).await?.elsewhere)
 }
 
 /// The group chats of `chats`, by the organization of the user's they are of.
@@ -570,29 +555,22 @@ async fn ask(
 ) -> Result<Arc<Got>, String> {
     let state = app.state::<AppState>();
     let generation = budget.generation;
-    // An organization's answer, for the user's hints alone, is never kept: by what it would push out
-    // of the plugin's own, it would tell of chats not granted.
-    let keep = !matches!(asked, Asked::InOrg { .. });
-    if keep
-        && let Some(kept) = state
-            .plugins
-            .kept
-            .get(&budget.id, budget.install, generation, &live.me.0, &asked)
+    if let Some(kept) = state
+        .plugins
+        .kept
+        .get(&budget.id, budget.install, generation, &live.me.0, &asked)
     {
         return Ok(kept);
     }
     let chats = asked.chats();
     let got = match &asked {
         Asked::Page { .. } => through(app, budget, &chats, request(live, &asked)).await?,
-        Asked::InChat { .. } | Asked::InOrg { .. } => {
-            with_token(app, live, budget, &chats, || request(live, &asked)).await?
-        }
+        Asked::InChat { .. } => with_token(app, live, budget, &chats, || request(live, &asked)).await?,
     };
     let got = Arc::new(got);
     // Kept for this session and account only: ones that ended meanwhile keep nothing for the next.
     let kept = &state.plugins.kept;
-    if keep
-        && state.session.is_current(generation)
+    if state.session.is_current(generation)
         && kept.put(
             mark,
             &budget.id,
@@ -992,10 +970,6 @@ async fn request(live: &Live, asked: &Asked) -> Answer {
     match asked {
         Asked::Page { chat, page, limit } => history(live, chat, *page, *limit).await,
         Asked::InChat { chat, query } => found(live, query, ("chat_id", json!(chat)), CHAT_FOUND, |c| c == chat).await,
-        Asked::InOrg { org, chats, query } => {
-            let wanted = |c: &str| chats.contains(c);
-            found(live, query, ("organization_id", json!(org)), ORG_FOUND, wanted).await
-        }
     }
 }
 
@@ -1051,15 +1025,12 @@ async fn history(live: &Live, chat: &str, page: Page, limit: u16) -> Answer {
     }
     messages.truncate(usize::from(limit));
     let messages = read(live, &messages, &data.users);
-    let elsewhere = BTreeMap::new();
-    (
-        Ended::Answered,
-        Ok(Got {
-            messages,
-            more,
-            elsewhere,
-        }),
-    )
+    let got = Got {
+        messages,
+        more,
+        ..Got::default()
+    };
+    (Ended::Answered, Ok(got))
 }
 
 /// The time to read on from after a page of records at `times` (deleted ones and notes are among
@@ -1605,17 +1576,16 @@ mod tests {
             page: Page::Before(None),
             limit: 50,
         };
-        let both = Asked::InOrg {
-            org: 1,
-            chats: BTreeSet::from(["a".to_owned(), "b".to_owned()]),
+        let search = Asked::InChat {
+            chat: "a".into(),
             query: "q".into(),
         };
         let mark = cache.mark();
-        for asked in [page("a"), page("b"), both.clone()] {
+        for asked in [page("a"), page("b"), search.clone()] {
             assert!(cache.put(mark, "p", 1, 1, "me", asked, Arc::default()));
         }
         cache.changed("a");
-        assert!(cache.get("p", 1, 1, "me", &page("a")).is_none() && cache.get("p", 1, 1, "me", &both).is_none());
+        assert!(cache.get("p", 1, 1, "me", &page("a")).is_none() && cache.get("p", 1, 1, "me", &search).is_none());
         assert!(cache.get("p", 1, 1, "me", &page("b")).is_some());
         // What was on its way then is not kept, of other chats it is.
         assert!(!cache.put(mark, "p", 1, 1, "me", page("a"), Arc::default()));

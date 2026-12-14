@@ -346,7 +346,7 @@ pub fn test_notification(app: AppHandle) -> Result<Out<cmd::TestNotification>, S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mostik_core::ChatKind;
 
@@ -368,7 +368,7 @@ mod tests {
         }
     }
 
-    fn msg(chat: &str, ts: Timestamp, author: &str) -> Message {
+    pub(crate) fn msg(chat: &str, ts: Timestamp, author: &str) -> Message {
         Message {
             chat_id: ChatId(chat.into()),
             ts,

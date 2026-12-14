@@ -28,6 +28,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 
 use super::gate::{Ended, Refused};
+use super::pending::{self, Pause, WAITS, admit, not_answered};
 use super::{
     ForAgent, PLUGINS_EVENT, Record, audit_in, changed, dir, ensure_loaded, lock, own_words_problem, records_with,
     refuse_in_safe_mode, save_records, sha256_hex, snapshot, t, without_code,
@@ -37,9 +38,6 @@ use crate::backend::{AppState, live, rejection, target_chat};
 
 /// What goes before a message until the user sets something else.
 const PREFIX: &str = "AI:";
-/// How long a message waits for the user's word, and the agent's call for what becomes of it.
-const WAITS: Duration = Duration::from_secs(600);
-const CALL_WAITS: Duration = Duration::from_secs(35);
 /// The most that wait at once, of one plugin and of all.
 const MOST_OF_ONE: usize = 3;
 const MOST_WAITING: usize = 5;
@@ -196,19 +194,10 @@ impl Inner {
         if of_one >= MOST_OF_ONE || self.waiting.len() >= MOST_WAITING {
             return Err(Pause::Full);
         }
-        while self
-            .asks
-            .front()
-            .is_some_and(|(t, _)| now.duration_since(*t) > ASKS_TIME)
-        {
-            self.asks.pop_front();
+        match admit(&mut self.asks, id.to_owned(), now, ASKS_TIME, ASKS_OF_ONE, ASKS) {
+            true => Ok(()),
+            false => Err(Pause::Often),
         }
-        let of_one = self.asks.iter().filter(|(_, of)| of == id).count();
-        if of_one >= ASKS_OF_ONE || self.asks.len() >= ASKS {
-            return Err(Pause::Often);
-        }
-        self.asks.push_back((now, id.to_owned()));
-        Ok(())
     }
 
     /// The user refused one of plugin `id`, or did not.
@@ -245,32 +234,15 @@ impl Inner {
     /// Takes a place among the messages of `chat` for one of plugin `id`: how long to wait for it, or `None`
     /// when there were too many in an hour.
     fn room_in(&mut self, id: &str, chat: &str, now: Instant) -> Option<Duration> {
+        let wait = self.wait_in(id, chat, now)?;
         self.chats.retain(|_, times| {
-            while times
-                .front()
-                .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_secs(3600))
-            {
-                times.pop_front();
-            }
+            times.retain(|(t, _)| now.saturating_duration_since(*t) < Duration::from_secs(3600));
             !times.is_empty()
         });
         let times = self.chats.entry(chat.to_owned()).or_default();
-        let of_one = times.iter().filter(|(_, of)| of == id).count();
-        if of_one >= CHAT_HOUR_OF_ONE || times.len() >= CHAT_HOUR {
-            return None;
-        }
-        let at = times.back().map_or(now, |(t, _)| (*t + CHAT_GAP).max(now));
-        times.push_back((at, id.to_owned()));
-        Some(at.saturating_duration_since(now))
+        times.push_back((now + wait, id.to_owned()));
+        Some(wait)
     }
-}
-
-/// Why the user is not asked now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pause {
-    Refused,
-    Full,
-    Often,
 }
 
 /// See the module.
@@ -507,14 +479,6 @@ pub(super) fn waiting(app: &AppHandle) -> Vec<Outgoing> {
         .collect()
 }
 
-fn not_answered(app: &AppHandle) -> String {
-    t(
-        app,
-        "пользователь не ответил за 10 минут".into(),
-        "the user did not answer within 10 minutes".into(),
-    )
-}
-
 /// What a plugin's tool answered with.
 pub(super) struct Wanted {
     pub chat: String,
@@ -572,16 +536,8 @@ fn draft(app: &AppHandle, caller: &Caller<'_>, wanted: Wanted, text: String) -> 
     if let Some(problem) = own_words_problem(&text) {
         return Err(format!("the text: {problem}"));
     }
-    let state = app.state::<AppState>();
-    let chat = {
-        let inner = lock(&state.plugins.inner);
-        let mut held = inner.held(caller.id, caller.generation, caller.install);
-        held.find(|g| !wanted.chat.is_empty() && g.seen_as == wanted.chat)
-            .map(|g| g.chat.clone())
-    };
-    let Some(chat) = chat else {
-        return Err("the chat is not granted".into());
-    };
+    let chat = super::agents::granted_chat(app, caller.id, caller.install, caller.generation, &wanted.chat);
+    let chat = chat.ok_or("the chat is not granted")?;
     target_chat(&chat, wanted.thread)?;
     let event = PluginEvent::Draft {
         plugin_id: caller.id.to_owned(),
@@ -719,31 +675,14 @@ async fn send(app: &AppHandle, caller: &Caller<'_>, wanted: Wanted, body: String
         }
     };
     if asked {
-        changed(app);
-        // The window is the app's, which may be hidden.
-        let shown = app.clone();
-        let _ = app.run_on_main_thread(move || crate::show_main(&shown));
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(WAITS + Duration::from_secs(1)).await;
-            changed(&app);
-        });
+        pending::asked(app, false);
     }
-    let gave_up = async {
-        while !caller.agent.cancelled.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    let what = pending::answer(&mut became, caller.agent, caller.until, Became::settled, || {
+        if asked {
+            withdraw(app, &message.key());
         }
-    };
-    let wait = CALL_WAITS.min(caller.until.saturating_duration_since(Instant::now()));
-    tokio::select! {
-        _ = tokio::time::timeout(wait, became.wait_for(Became::settled)) => {}
-        () = gave_up => {
-            if asked {
-                withdraw(app, &message.key());
-            }
-        }
-    }
-    let what = became.borrow().clone();
+    })
+    .await;
     said(app, &message, what)
 }
 

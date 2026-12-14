@@ -5,23 +5,19 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use mostik_ipc::cmd::{self, Args, NumberArgs, Out};
 use mostik_ipc::plugins::{AccessAsk, ChatRight};
 use mostik_plugin_api::AccessRequest;
-use mostik_yandex::clock;
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 
+use super::pending::{self, Pause, Refusal, WAITS, admit, not_answered};
 use super::sends::Caller;
 use super::{ForAgent, audit_in, changed, lock, seen_as, short, stopped, t};
 use crate::backend::AppState;
 
-/// How long a request waits for the user's word, and the agent's call for what becomes of it.
-const WAITS: Duration = Duration::from_secs(600);
-const CALL_WAITS: Duration = Duration::from_secs(35);
 /// The most that wait at once, of all plugins.
 const MOST_WAITING: usize = 3;
 /// How many are put to the user in [`ASKS_TIME`], of one plugin and of all.
@@ -61,17 +57,7 @@ struct Ask {
 impl Ask {
     /// The same request again of the same agent has the same key.
     fn key(&self) -> String {
-        let r = &self.request;
-        serde_json::json!([
-            self.agent.number,
-            self.id,
-            self.install,
-            r.looking_for,
-            r.why,
-            r.read,
-            r.write
-        ])
-        .to_string()
+        serde_json::json!([self.agent.number, self.id, self.install, self.request]).to_string()
     }
 
     fn is_of(&self, id: &str, install: u64) -> bool {
@@ -101,22 +87,6 @@ struct Inner {
     /// When requests were put to the user, with their plugins.
     asked: VecDeque<(Instant, String)>,
     refusals: BTreeMap<String, Refusal>,
-}
-
-/// The user refused requests of a plugin: how many one after another, and until when none is put.
-#[derive(Debug, Clone, Copy)]
-struct Refusal {
-    times: u32,
-    until: Instant,
-    until_ms: u64,
-}
-
-/// Why the user is not asked now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pause {
-    Refused,
-    Full,
-    Often,
 }
 
 impl Inner {
@@ -153,32 +123,15 @@ impl Inner {
         if self.waiting.len() >= MOST_WAITING || self.waiting.iter().any(its) {
             return Err(Pause::Full);
         }
-        while self
-            .asked
-            .front()
-            .is_some_and(|(t, _)| now.duration_since(*t) > ASKS_TIME)
-        {
-            self.asked.pop_front();
+        match admit(&mut self.asked, id.to_owned(), now, ASKS_TIME, ASKS_OF_ONE, ASKS) {
+            true => Ok(()),
+            false => Err(Pause::Often),
         }
-        let of_one = self.asked.iter().filter(|(_, of)| of == id).count();
-        if of_one >= ASKS_OF_ONE || self.asked.len() >= ASKS {
-            return Err(Pause::Often);
-        }
-        self.asked.push_back((now, id.to_owned()));
-        Ok(())
     }
 
     fn refused(&mut self, id: &str, now: Instant) {
-        let times = self.refusals.get(id).map_or(0, |r| r.times);
-        let pause = (PAUSE * 2u32.saturating_pow(times.min(8))).min(LONGEST_PAUSE);
-        self.refusals.insert(
-            id.to_owned(),
-            Refusal {
-                times: times.saturating_add(1),
-                until: now + pause,
-                until_ms: clock::now_ms() + pause.as_millis() as u64,
-            },
-        );
+        let refusal = Refusal::after(self.refusals.get(id), now, PAUSE, LONGEST_PAUSE);
+        self.refusals.insert(id.to_owned(), refusal);
     }
 
     /// What was answered about plugin `id` as `gone` says is asked anew.
@@ -238,14 +191,6 @@ impl Asks {
         let left = inner.refusals.iter().filter(|(_, r)| r.until > now);
         left.map(|(id, r)| (id.clone(), r.until_ms)).collect()
     }
-}
-
-fn not_answered(app: &AppHandle) -> String {
-    t(
-        app,
-        "пользователь не ответил за 10 минут".into(),
-        "the user did not answer within 10 minutes".into(),
-    )
 }
 
 /// Why nothing comes of `ask` any more, when nothing does.
@@ -338,34 +283,16 @@ pub(super) async fn ask(app: &AppHandle, caller: Caller<'_>, request: AccessRequ
         }
     };
     if new {
-        changed(app);
-        // The window is the app's, which may be hidden. After a refusal it is not brought up over what the
-        // user does.
-        if !again {
-            let shown = app.clone();
-            let _ = app.run_on_main_thread(move || crate::show_main(&shown));
-        }
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(WAITS + Duration::from_secs(1)).await;
-            changed(&app);
-        });
+        // After a refusal the window is not brought up over what the user does.
+        pending::asked(app, again);
     }
-    let gave_up = async {
-        while !caller.agent.cancelled.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    let settled = |b: &Became| *b != Became::Waits;
+    let what = pending::answer(&mut became, caller.agent, caller.until, settled, || {
+        if new {
+            withdraw(app, &key);
         }
-    };
-    let wait = CALL_WAITS.min(caller.until.saturating_duration_since(Instant::now()));
-    tokio::select! {
-        _ = tokio::time::timeout(wait, became.wait_for(|b| *b != Became::Waits)) => {}
-        () = gave_up => {
-            if new {
-                withdraw(app, &key);
-            }
-        }
-    }
-    let what = became.borrow().clone();
+    })
+    .await;
     said(app, what)
 }
 
@@ -450,23 +377,17 @@ fn said(app: &AppHandle, became: Became) -> Result<String, String> {
 }
 
 /// The rights request `number` is for, when it waits and is of plugin `id` under approval `install`: what
-/// may be given by it.
-pub(super) fn rights_of(state: &AppState, number: u64, id: &str, install: u64) -> Option<Vec<ChatRight>> {
+/// may be given by it; and who asks, for the window that gives it.
+pub(super) fn rights_of(state: &AppState, number: u64, id: &str, install: u64) -> Option<(Vec<ChatRight>, String)> {
     let inner = lock(&state.plugins.asks.0);
     let w = inner.waiting.iter().find(|w| w.number == number)?;
     let r = &w.ask.request;
     w.ask.is_of(id, install).then(|| {
         let read = r.read.then_some(ChatRight::Read);
         // Writing only with each message shown to the user: an agent asks for no more.
-        read.into_iter().chain(r.write.then_some(ChatRight::Ask)).collect()
+        let rights = read.into_iter().chain(r.write.then_some(ChatRight::Ask)).collect();
+        (rights, w.ask.client.clone())
     })
-}
-
-/// Who asks, for the window that gives it.
-pub(super) fn client_of(state: &AppState, number: u64) -> Option<String> {
-    let inner = lock(&state.plugins.asks.0);
-    let w = inner.waiting.iter().find(|w| w.number == number)?;
-    Some(w.ask.client.clone())
 }
 
 /// A request taken to be given: it waits no more, whatever its agent does.

@@ -37,6 +37,7 @@ mod heard;
 pub mod hints;
 mod icon;
 mod peer;
+mod pending;
 mod reads;
 pub mod sends;
 pub mod talk;
@@ -52,7 +53,7 @@ use mostik_ipc::plugins::{
     PluginSetting, PluginTool, PluginToolParam, PluginsState, Slash, may_read_all, slash,
 };
 use mostik_plugin_api::{
-    ChatView, CommandDecl, Effect, HostCall, HostReply, Lang, Manifest, MemberView, MessageView, Permission,
+    ChatView, Clock, CommandDecl, Effect, HostCall, HostReply, Lang, Manifest, MemberView, MessageView, Permission,
     PluginCall, PluginReply, Writes, limits,
 };
 use mostik_plugin_host::{Plugin, PluginStorage, Runtime, checked_effects};
@@ -4434,7 +4435,7 @@ pub async fn set_plugin_enabled(
         // Its wake-ups end with it; turned on again, it starts anew.
         if let Ok(base) = dir(&app) {
             let _files = lock(&state.plugins.files);
-            chat::forget(&app, &base, &id, false);
+            chat::forget_wakes(&base, &id);
         }
         if was_on {
             audit(&app, &id, "disable", None, "ok");
@@ -5087,7 +5088,7 @@ pub async fn disable_all_plugins(app: AppHandle) -> Result<Out<cmd::DisableAllPl
             .collect();
         let _files = lock(&state.plugins.files);
         for id in ids {
-            chat::forget(&app, &base, &id, false);
+            chat::forget_wakes(&base, &id);
         }
     }
     if any {
@@ -5538,24 +5539,28 @@ impl Place<'_> {
         }
     }
 
-    /// How long a run waits for the plugin's run before it: the user's command only a moment, a message
-    /// or a button in its chat as long as a run takes, a wake run and a welcome longer (nobody waits for
-    /// them).
-    fn turn(&self) -> Duration {
-        match self {
-            Place::Chat(..) => COMMAND_TURN,
-            Place::Own(..) | Place::Press(..) => RUN_WAIT,
-            Place::Hello | Place::Wake => RUN_WAIT * 4,
-        }
-    }
-
-    /// How many requests to Telemost the run may make: fewer where the user waits in a chat for it, none
-    /// for a welcome.
-    fn reads(&self) -> u32 {
-        match self {
-            Place::Chat(..) => limits::MAX_READS,
-            Place::Own(..) | Place::Press(..) | Place::Wake => limits::MAX_OWN_READS,
-            Place::Hello => 0,
+    /// What a run waits for and may do: the plugin's run before it the user's command waits only a moment, a
+    /// message or a button in its chat as long as a run takes, a wake run and a welcome longer (nobody waits for
+    /// them); fewer requests to Telemost where the user waits in a chat for it, none for a welcome.
+    fn patience(&self) -> Patience {
+        let (turn, reads) = match self {
+            Place::Chat(..) => (COMMAND_TURN, limits::MAX_READS),
+            Place::Own(..) | Place::Press(..) => (RUN_WAIT, limits::MAX_OWN_READS),
+            Place::Wake => (RUN_WAIT * 4, limits::MAX_OWN_READS),
+            Place::Hello => (RUN_WAIT * 4, 0),
+        };
+        Patience {
+            reads,
+            until: Instant::now() + turn + RUN_WAIT,
+            turn,
+            own_upto: match *self {
+                Place::Own(n, _) => Some(n),
+                _ => None,
+            },
+            pressed: match *self {
+                Place::Press(n, ts, rev) => Some((n, ts, rev)),
+                _ => None,
+            },
         }
     }
 
@@ -5661,37 +5666,13 @@ async fn run(
         | PluginCall::Press { .. }
         | PluginCall::Hello { .. } => {}
     }
-    let own_upto = match place {
-        Place::Own(n, _) => Some(n),
-        Place::Chat(..) | Place::Press(..) | Place::Hello | Place::Wake => None,
-    };
-    let pressed = match place {
-        Place::Press(n, ts, rev) => Some((n, ts, rev)),
-        _ => None,
-    };
     let Ran {
         reply,
         manifest,
         storage: changed_storage,
         turn,
         ..
-    } = execute_here(
-        app,
-        id,
-        install,
-        generation,
-        call,
-        Patience {
-            reads: place.reads(),
-            until: Instant::now() + place.turn() + RUN_WAIT,
-            turn: place.turn(),
-            own_upto,
-            pressed,
-        },
-        None,
-        here,
-    )
-    .await?;
+    } = execute(app, id, install, generation, call, place.patience(), None, here).await?;
     let effects = match reply {
         Ok(PluginReply::Effects { effects }) => checked_effects(&manifest, effects).and_then(|effects| {
             if let Some(why) = effects.iter().find_map(|e| place.refuses(e)) {
@@ -5981,14 +5962,9 @@ fn stopped_by(
 }
 
 /// What the reads of a run of plugin `id` ask before each request (see [`reads::Budget::goes_on`]):
-/// whether the run goes on (see [`stopped`]) and, of a chat, whether the plugin may read it now.
-fn goes_on(app: &AppHandle, id: &str, install: u64, generation: u64, agent: Option<ForAgent>) -> reads::GoesOn {
-    here_goes_on(app, id, install, generation, agent, None)
-}
-
-/// [`goes_on`] of a command's run that may read the chat it was typed in, `here` (Telemost's ID): that one needs
-/// no grant ([`Permission::Here`]).
-fn here_goes_on(
+/// whether the run goes on (see [`stopped`]) and, of a chat, whether the plugin may read it now: the
+/// chat its command was typed in, `here` (Telemost's ID), needs no grant ([`Permission::Here`]).
+fn goes_on(
     app: &AppHandle,
     id: &str,
     install: u64,
@@ -6007,23 +5983,11 @@ fn here_goes_on(
 }
 
 /// Runs `call` of plugin `id` under approval `install` and session `generation`, for `agent` when it
-/// is a tool's; an error when they ended while it ran: its answer then means nothing. A tool's run
-/// waits for its turn; a command's, which the user sees, only a moment.
-async fn execute(
-    app: &AppHandle,
-    id: &str,
-    install: u64,
-    generation: u64,
-    call: PluginCall,
-    patience: Patience,
-    agent: Option<ForAgent>,
-) -> Result<Ran, String> {
-    execute_here(app, id, install, generation, call, patience, agent, None).await
-}
-
-/// [`execute`] of a command typed in the chat and thread `here`.
+/// is a tool's, of a command typed in the chat and thread `here`; an error when they ended while it ran:
+/// its answer then means nothing. A tool's run waits for its turn; a command's, which the user sees, only
+/// a moment.
 #[allow(clippy::too_many_arguments)]
-async fn execute_here(
+async fn execute(
     app: &AppHandle,
     id: &str,
     install: u64,
@@ -6097,7 +6061,7 @@ async fn execute_here(
         | PluginCall::Message { now, .. }
         | PluginCall::Wake { now, .. }
         | PluginCall::Press { now, .. }
-        | PluginCall::Hello { now, .. } => *now = agents::now(),
+        | PluginCall::Hello { now, .. } => *now = now_clock(),
         PluginCall::Manifest { .. } => {}
     }
     let kept = Arc::new(StdMutex::new(None));
@@ -6121,7 +6085,7 @@ async fn execute_here(
                 .until
                 .min(Instant::now() + mostik_plugin_host::MAX_HOST_WAIT.saturating_sub(READ_TIMEOUT)),
             requests: patience.reads,
-            goes_on: here_goes_on(
+            goes_on: goes_on(
                 app,
                 id,
                 install,
@@ -6171,6 +6135,43 @@ async fn execute_here(
         reads: left.load(Ordering::Relaxed),
         read: std::mem::take(&mut *lock(&read)),
     })
+}
+
+/// The time of a call: now, and how far the user's clock is ahead of UTC.
+fn now_clock() -> Clock {
+    Clock {
+        ts: clock::now_mcs(),
+        utc_offset_min: utc_offset_min(),
+    }
+}
+
+/// How far the user's clock is ahead of UTC now.
+#[cfg(unix)]
+fn utc_offset_min() -> i32 {
+    let now = (clock::now_ms() / 1000) as libc::time_t;
+    // SAFETY: `localtime_r` reads the time and fills the struct, both this function's own.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        (tm.tm_gmtoff / 60) as i32
+    }
+}
+
+#[cfg(windows)]
+fn utc_offset_min() -> i32 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    // SAFETY: the call fills the struct, this function's own.
+    let now = unsafe { GetTimeZoneInformation(&raw mut zone) };
+    // 1: standard time, 2: daylight time. Minutes to add to the local time for UTC.
+    let more = match now {
+        1 => zone.StandardBias,
+        2 => zone.DaylightBias,
+        _ => 0,
+    };
+    -(zone.Bias + more)
 }
 
 /// Opens a plugin's link in the browser once the user agrees in a window that shows all of it; a

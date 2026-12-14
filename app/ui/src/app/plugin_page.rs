@@ -260,28 +260,10 @@ fn runner(page: Page) -> impl IntoView {
     // The command copied last, and whether it was.
     let copied: RwSignal<Option<(String, bool)>> = RwSignal::new(None);
     let command = move |line: String| {
-        let text = line.clone();
-        let label = {
-            let line = line.clone();
-            move || match copied.get() {
-                Some((l, true)) if l == line => tr().command_copied,
-                Some((l, false)) if l == line => tr().copy_failed,
-                _ => tr().copy_command,
-            }
-        };
-        let copy = move |_| {
-            let text = text.clone();
-            let write = window().navigator().clipboard().write_text(&text);
-            spawn_local(async move {
-                let done = wasm_bindgen_futures::JsFuture::from(write).await.is_ok();
-                copied.try_set(Some((text, done)));
-            });
-        };
-        let whole = line.clone();
         view! {
             <div class="runner-program">
-                <code title=whole><bdi>{line}</bdi></code>
-                <button class="btn small" on:click=copy>{label}</button>
+                <code title=line.clone()><bdi>{line.clone()}</bdi></code>
+                {copy_button(copied, line.clone(), line)}
             </div>
         }
     };
@@ -430,7 +412,7 @@ fn agent_defaults(page: Page) -> impl IntoView {
     move || {
         let (profiles, models) = rows.get();
         let profile_row =
-            (!profiles.0.is_empty()).then(|| select(tr().agent_profile, profiles, |c| &c.0, |c, p| (p, c.1.clone())));
+            (!profiles.0.is_empty()).then(|| select(tr().profile, profiles, |c| &c.0, |c, p| (p, c.1.clone())));
         let model_row =
             (!models.0.is_empty()).then(|| select(tr().agent_model, models, |c| &c.1, |c, m| (c.0.clone(), m)));
         let later = (profile_row.is_none() && model_row.is_none() && !lists.with(|l| l.0))
@@ -585,7 +567,7 @@ fn tool_list(page: Page, title: &'static str, hint: &'static str, list: Vec<Plug
                 {tr().tools_all_on}
             </button>
             <button class="btn small" disabled=move || page.busy.get() || on.get() == 0 on:click=all(false)>
-                {tr().tools_all_off}
+                {tr().disable_all_plugins}
             </button>
         </div>
         {list.into_iter().map(|t| tool_row(page, t)).collect_view()}
@@ -734,31 +716,42 @@ fn agents_now(page: Page) -> impl IntoView {
     }
 }
 
+/// A button that copies `text`, and says whether it did while it is the one `copied` last, by `key`.
+fn copy_button<K: Clone + PartialEq + Send + Sync + 'static>(
+    copied: RwSignal<Option<(K, bool)>>,
+    key: K,
+    text: String,
+) -> impl IntoView {
+    let label = {
+        let key = key.clone();
+        move || match copied.get() {
+            Some((k, true)) if k == key => tr().command_copied,
+            Some((k, false)) if k == key => tr().copy_failed,
+            _ => tr().copy_menu,
+        }
+    };
+    let copy = move |_| {
+        let (key, write) = (key.clone(), window().navigator().clipboard().write_text(&text));
+        spawn_local(async move {
+            let done = wasm_bindgen_futures::JsFuture::from(write).await.is_ok();
+            copied.try_set(Some((key, done)));
+        });
+    };
+    view! { <button class="btn small" on:click=copy>{label}</button> }
+}
+
 /// How to connect an agent: a line for each client, copied with a button.
 fn connecting(page: Page) -> impl IntoView {
     let c = page.c;
     let program = Memo::new(move |_| c.plugins.with(|s| s.agent_command.clone()));
     // The line copied last, and whether it was.
     let copied: RwSignal<Option<(Way, bool)>> = RwSignal::new(None);
-    let copy = move |way: Way, text: String| {
-        let write = window().navigator().clipboard().write_text(&text);
-        spawn_local(async move {
-            let done = wasm_bindgen_futures::JsFuture::from(write).await.is_ok();
-            copied.try_set(Some((way, done)));
-        });
-    };
     let row = move |windows: bool, (way, line): (Way, String)| {
-        let text = line.clone();
-        let label = move || match copied.get() {
-            Some((w, true)) if w == way => tr().command_copied,
-            Some((w, false)) if w == way => tr().copy_failed,
-            _ => tr().copy_command,
-        };
         view! {
             <div class="plugin-connect">
                 <span><b>{way.name()}</b>{format!(" ({})", way.what(windows))}</span>
-                <code>{line}</code>
-                <button class="btn small" on:click=move |_| copy(way, text.clone())>{label}</button>
+                <code>{line.clone()}</code>
+                {copy_button(copied, way, line)}
             </div>
         }
     };

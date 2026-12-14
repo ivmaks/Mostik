@@ -9,6 +9,8 @@
 use mostik_ipc::cmd::{ConversationArgs, ForkArgs, ModelArgs};
 use mostik_plugin_api::runner::Fork;
 
+use super::super::talk::{Halt, Question};
+
 use super::*;
 
 /// The longest a title made of a message is, in characters.
@@ -252,24 +254,20 @@ pub(in crate::backend::plugins) fn start(
     })
 }
 
-/// Puts a turn of conversation `key` of plugin `id`'s chat: the conversation made with `title` and `agent` when
-/// there is none, `shown` as the user's message, and the agent's answer, empty, `waiting` for its place or
-/// coming. Of a `draft`, the answer counts as seen: the user reads it above the field. A question that has a
-/// `whole` makes up for those the agent missed.
-#[allow(clippy::too_many_arguments)]
+/// Puts a turn of question `q` of plugin `id`'s chat in its conversation: the conversation made with its title
+/// and `agent` when there is none, what it shows as the user's message, and the agent's answer, empty, `waiting`
+/// for its place or coming. Of a draft, the answer counts as seen: the user reads it above the field. A question
+/// that has a whole conversation makes up for those the agent missed.
 pub(in crate::backend::plugins) fn begin(
     app: &AppHandle,
     id: &str,
     generation: u64,
-    key: &str,
-    title: Option<String>,
+    q: &mut Question,
     agent: &str,
-    shown: Option<String>,
     waiting: bool,
-    draft: bool,
-    whole: bool,
-    own: bool,
 ) -> Result<Begun, String> {
+    let (key, own, title, shown) = (q.conversation.as_str(), q.own, q.title.take(), q.shown.take());
+    let (draft, whole) = (q.draft.is_some(), q.whole.is_some());
     let busy = super::super::talk::busy_keys(app, id);
     let begun = change(app, id, generation, By::User, |chat, _| {
         let chat = chat.get()?;
@@ -324,7 +322,7 @@ pub(in crate::backend::plugins) fn begin(
     chat_changed(app, id);
     changed(app);
     // Written, the chat may have been trimmed to its size, a thread with its answer: its turn, held, is
-    // cancelled then (see `talk::stop`), and not asked.
+    // cancelled then (see `talk::halt`), and not asked.
     Ok(begun)
 }
 
@@ -429,21 +427,16 @@ pub(in crate::backend::plugins) fn missed(app: &AppHandle, id: &str, generation:
     });
 }
 
-/// Mostik's line `text` in conversation `key`: what became of an answer.
-pub(in crate::backend::plugins) fn say(app: &AppHandle, id: &str, generation: u64, key: &str, text: &str) {
+/// Mostik's line `text` in conversation `key`, or among the chat's own messages: what became of an answer or a
+/// run. Not in a conversation closed meanwhile: it would stay there, of none.
+pub(in crate::backend::plugins) fn say(app: &AppHandle, id: &str, generation: u64, key: Option<&str>, text: &str) {
     let text = mostik_plugin_api::cleaned(text, false, limits::MAX_NOTICE);
     let done = change(app, id, generation, By::User, |chat, _| {
         let chat = chat.get()?;
-        if chat.conv(key).is_none() {
+        if key.is_some_and(|k| chat.conv(k).is_none()) {
             return Ok(());
         }
-        chat.push_in(
-            Some(key),
-            now_us(),
-            PostAuthor::Mostik,
-            None,
-            vec![Piece::Text { text }],
-        );
+        chat.push_in(key, now_us(), PostAuthor::Mostik, None, vec![Piece::Text { text }]);
         Ok(())
     });
     if done.is_ok() {
@@ -460,7 +453,7 @@ pub async fn plugin_chat_stop(
 ) -> Result<Out<cmd::PluginChatStop>, String> {
     let ConversationArgs { id, conversation } = args;
     with_chat(&app, &id)?;
-    super::super::talk::stop(&app, &id, &conversation);
+    super::super::talk::halt(&app, &id, &conversation, Halt::Stop);
     shown_now(&app, &id)
 }
 
@@ -474,7 +467,7 @@ pub async fn plugin_chat_close(
     with_chat(&app, &id)?;
     let generation = ours(&app).ok_or("plugins do not run until Mostik knows your account")?;
     // Also a turn being put, made again for it or not: closed is closed.
-    super::super::talk::stop_closed(&app, &id, &conversation);
+    super::super::talk::halt(&app, &id, &conversation, Halt::Closed);
     // Its threads go with it, and so do the answers coming in them (see `change`).
     change(&app, &id, generation, By::User, |chat, _| {
         chat.get()?.close(&conversation);
@@ -511,65 +504,51 @@ pub async fn plugin_chat_model(
     shown_now(&app, &id)
 }
 
-/// The user goes on from answer `n` of a conversation in a new one, next to it: the agent remembers what came
-/// up to that answer, and nothing after. The new conversation's key.
+/// The user opens the thread of answer `n` of a conversation: a conversation of its own that goes on from that
+/// answer, made with its first message; the agent remembers what came up to that answer, and nothing after. The
+/// thread's key.
 #[tauri::command]
 pub async fn plugin_chat_fork(
     app: AppHandle,
     args: Args<cmd::PluginChatFork>,
 ) -> Result<Out<cmd::PluginChatFork>, String> {
-    let ForkArgs {
-        id,
-        conversation,
-        n,
-        thread,
-    } = args;
+    let ForkArgs { id, conversation, n } = args;
     let plugin = with_chat(&app, &id)?;
     if !plugin.agents {
         return Err("the plugin asks no agents".into());
     }
     let generation = ours(&app).ok_or("plugins do not run until Mostik knows your account")?;
     let busy = super::super::talk::busy_keys(&app, &id);
-    let cannot = match thread {
-        true => t(
-            &app,
-            "У этого ответа треда быть не может".into(),
-            "This answer cannot have a thread".into(),
-        ),
-        false => t(
-            &app,
-            "От этого ответа ответвиться нельзя".into(),
-            "This answer cannot be branched from".into(),
-        ),
-    };
+    let cannot = t(
+        &app,
+        "У этого ответа треда быть не может".into(),
+        "This answer cannot have a thread".into(),
+    );
     let key = change(&app, &id, generation, By::User, |chat, _| {
         let chat = chat.get()?;
         // Not a thread that stayed its time: it is not shown, and a new one begins in its place.
         chat.close_stale(now_us(), &busy);
         // Its thread, when it has one already.
         let origin = Some((conversation.clone(), n));
-        if thread && let Some(had) = chat.conversations.iter().find(|c| c.thread && c.origin == origin) {
+        if let Some(had) = chat.conversations.iter().find(|c| c.thread && c.origin == origin) {
             return Ok(had.key.clone());
         }
-        let (from, quote) = {
-            let post = chat
-                .posts
-                .iter()
-                .find(|p| p.n == n && p.conversation.as_deref() == Some(conversation.as_str()))
-                .filter(|p| p.author == PostAuthor::Agent)
-                .ok_or(cannot.clone())?;
-            let at = post.answer.as_ref().and_then(|a| a.at.clone()).ok_or(cannot.clone())?;
-            (at, post.text())
-        };
+        let from = chat
+            .posts
+            .iter()
+            .find(|p| p.n == n && p.conversation.as_deref() == Some(conversation.as_str()))
+            .filter(|p| p.author == PostAuthor::Agent)
+            .and_then(|p| p.answer.as_ref()?.at.clone())
+            .ok_or(cannot.clone())?;
         let source = chat.conv(&conversation).ok_or(cannot.clone())?.clone();
         // One level: a thread's answers have none.
         if source.thread {
             return Err(cannot.clone());
         }
         let session = source.session.clone().ok_or(cannot.clone())?;
-        // Next to the one it comes from, which stays.
+        // Beside the one it comes from, which stays.
         let keep: Vec<String> = busy.iter().cloned().chain([conversation.clone()]).collect();
-        chat.make_room(&keep, thread)?;
+        chat.make_room(&keep, true)?;
         let key = chat.new_key();
         let title: String = format!("↳ {}", source.title.trim_start_matches("↳ "))
             .chars()
@@ -584,31 +563,7 @@ pub async fn plugin_chat_fork(
             at: Some(from),
         });
         c.origin = origin;
-        c.thread = thread;
-        // A thread shows the answer it goes on from by itself.
-        if thread {
-            return Ok(key);
-        }
-        let added = chat.conversations.pop().ok_or("no conversation")?;
-        let at = chat
-            .conversations
-            .iter()
-            .position(|c| c.key == conversation)
-            .map_or(chat.conversations.len(), |i| i + 1);
-        chat.conversations.insert(at, added);
-        // Its first line: the answer it goes on from.
-        let quote: String = quote.chars().take(300).collect();
-        let line = format!("↳ {}", quote.trim());
-        let n = chat.push_in(
-            Some(&key),
-            now_us(),
-            PostAuthor::Mostik,
-            None,
-            vec![Piece::Text { text: line }],
-        );
-        if let Some(c) = chat.conv(&key) {
-            c.read = n;
-        }
+        c.thread = true;
         Ok(key)
     })?;
     chat_changed(&app, &id);

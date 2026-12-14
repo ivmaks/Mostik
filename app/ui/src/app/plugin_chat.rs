@@ -168,16 +168,10 @@ pub(super) fn PluginChatView() -> impl IntoView {
             (shown().next_back().map(|p| p.n), read, size)
         });
         let shown = Some((id.get_untracked(), last.unwrap_or(0)));
-        let near = list
-            .get_untracked()
-            .is_some_and(|el| el.scroll_height() - el.scroll_top() - el.client_height() < 80);
+        let near = list.get_untracked().is_some_and(|el| near_bottom(&el));
         if newest.get_value() != shown || (size > 0 && near) {
             newest.set_value(shown);
-            request_animation_frame(move || {
-                if let Some(el) = list.try_get_untracked().flatten() {
-                    el.set_scroll_top(el.scroll_height());
-                }
-            });
+            to_bottom(list);
         }
         let id_now = id.get_untracked();
         let mark = (id_now.clone(), key.clone(), last.unwrap_or(0));
@@ -205,17 +199,7 @@ pub(super) fn PluginChatView() -> impl IntoView {
                     if let Some(k) = key
                         && id.try_get_untracked().as_ref() == Some(&id_now)
                     {
-                        chat.try_update(|ch| {
-                            let newer = ch
-                                .posts
-                                .iter()
-                                .any(|p| p.conversation.as_ref() == Some(&k) && p.n > last);
-                            if let Some(conv) = ch.conversations.iter_mut().find(|cv| cv.key == k && !cv.going)
-                                && !newer
-                            {
-                                conv.unread = false;
-                            }
-                        });
+                        read_upto(chat, &k, last);
                     }
                 }
             });
@@ -457,14 +441,6 @@ pub(super) fn PluginChatView() -> impl IntoView {
                 let empty = if agents.get() { tr().conv_empty } else { tr().plugin_chat_empty };
                 view! { <div class="empty-state"><h3>{empty}</h3></div> }
             })}
-            {move || conversation.get().and_then(|c| c.origin).filter(|(key, _)| {
-                chat.with(|ch| ch.conversations.iter().any(|c| &c.key == key))
-            }).map(|(key, n)| view! {
-                <button class="msg-link plugin-chat-link conv-origin" on:click=move |_| {
-                    tab.set(Some(key.clone()));
-                    request_animation_frame(move || reveal(list, n));
-                }>{format!("↳ {}", tr().conv_to_answer)}</button>
-            })}
             <For
                 each=move || lines(shown())
                 key=|l| (l.post.n, l.post.ts, l.post.rev, l.post.edited, l.together, l.new_day, l.post.answer, l.size)
@@ -503,6 +479,36 @@ pub(super) fn PluginChatView() -> impl IntoView {
         })}
         </div>
     }
+}
+
+/// Whether list `el` is at its bottom, or near it.
+fn near_bottom(el: &web_sys::Element) -> bool {
+    el.scroll_height() - el.scroll_top() - el.client_height() < 80
+}
+
+/// Scrolls `list` to its bottom once it is laid out.
+fn to_bottom(list: NodeRef<Div>) {
+    request_animation_frame(move || {
+        if let Some(el) = list.try_get_untracked().flatten() {
+            el.set_scroll_top(el.scroll_height());
+        }
+    });
+}
+
+/// Conversation `key` was read up to message `last`: its tab loses the dot of what was unread, when nothing came
+/// after it and its answer does not go on.
+fn read_upto(chat: RwSignal<PluginChat>, key: &str, last: u64) {
+    chat.try_update(|ch| {
+        let newer = ch
+            .posts
+            .iter()
+            .any(|p| p.conversation.as_deref() == Some(key) && p.n > last);
+        if let Some(conv) = ch.conversations.iter_mut().find(|cv| cv.key == key && !cv.going)
+            && !newer
+        {
+            conv.unread = false;
+        }
+    });
 }
 
 /// Takes the chat as the backend gave it: the conversation shown stays where it still is, the last one otherwise.
@@ -624,17 +630,6 @@ fn grow(post: &mut PluginPost, from: u32, piece: &str) -> bool {
     }
     post.parts = vec![PostPart::Text { text: text + piece }];
     true
-}
-
-/// Brings message `n` of `list` into view.
-fn reveal(list: NodeRef<Div>, n: u64) {
-    // In the next frame: the chat may be closed by then.
-    let Some(el) = list.try_get_untracked().flatten() else {
-        return;
-    };
-    if let Ok(Some(post)) = el.query_selector(&format!("[data-post=\"{n}\"]")) {
-        post.scroll_into_view();
-    }
 }
 
 /// The tabs of the conversations of a plugin's chat with agents: a dot where an answer comes or one is unread,
@@ -836,7 +831,7 @@ fn Thread(
         spawn_local(async move {
             let made = match had {
                 Some(key) => Ok(key),
-                None => bridge::plugin_chat_fork(&id, &parent, n, true).await,
+                None => bridge::plugin_chat_fork(&id, &parent, n).await,
             };
             let ticket = order.ask();
             let got = match made {
@@ -880,21 +875,14 @@ fn Thread(
     Effect::new(move |_| {
         // Read only while shown: a pane of Telemost over a narrow window hides it.
         let seen = body_seen.get();
-        // Of its newest message also the length: the list follows an answer as it grows, while the user is at its
-        // bottom, and goes down to a new message.
-        let newest = replies().last().map(|p| (p.n, text_of(p).len()));
+        // Run again as the replies change: the list follows an answer as it grows, while the user is at its bottom,
+        // and goes down to a new message.
+        let last = replies().last().map(|p| p.n);
         let unread = thread.with(|t| t.as_ref().is_some_and(|t| t.unread));
-        let last = newest.map(|(n, _)| n);
-        let near = body
-            .get_untracked()
-            .is_none_or(|el| el.scroll_height() - el.scroll_top() - el.client_height() < 80);
+        let near = body.get_untracked().is_none_or(|el| near_bottom(&el));
         if near || shown_last.get_value() != last {
             shown_last.set_value(last);
-            request_animation_frame(move || {
-                if let Some(el) = body.try_get_untracked().flatten() {
-                    el.set_scroll_top(el.scroll_height());
-                }
-            });
+            to_bottom(body);
         }
         let (Some(key), Some(last)) = (key(), last) else { return };
         if !seen || !unread || acked.get_value() == Some((key.clone(), last)) {
@@ -916,20 +904,9 @@ fn Thread(
             spawn_local(async move {
                 if let Ok(state) = bridge::plugin_chat_read(&id, Some(&key), last).await {
                     ops::set_plugins(c, state);
-                    if c.plugin_chat.get_untracked().as_deref() != Some(id.as_str()) {
-                        return;
+                    if c.plugin_chat.get_untracked().as_deref() == Some(id.as_str()) {
+                        read_upto(chat, &key, last);
                     }
-                    chat.try_update(|ch| {
-                        let newer = ch
-                            .posts
-                            .iter()
-                            .any(|p| p.conversation.as_ref() == Some(&key) && p.n > last);
-                        if let Some(t) = ch.conversations.iter_mut().find(|t| t.key == key && !t.going)
-                            && !newer
-                        {
-                            t.unread = false;
-                        }
-                    });
                 }
             });
         });
@@ -1105,10 +1082,8 @@ fn Post(
     let me = Memo::new(move |_| c.snap.with(|s| s.user(&s.me).map(face)));
     let author = move || match post.author {
         PostAuthor::Plugin => name.get(),
-        PostAuthor::User => me
-            .get()
-            .map_or_else(|| tr().plugin_chat_you.to_owned(), |u| u.display_name),
-        PostAuthor::Mostik | PostAuthor::Other => tr().plugin_chat_mostik.to_owned(),
+        PostAuthor::User => me.get().map_or_else(|| tr().you_label.to_owned(), |u| u.display_name),
+        PostAuthor::Mostik | PostAuthor::Other => tr().app_name.to_owned(),
         PostAuthor::Agent => agent.get(),
     };
     let (ts, n, rev) = (post.ts, post.n, post.rev);

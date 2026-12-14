@@ -1059,11 +1059,11 @@ pub async fn grant_plugin_chats(
     };
     let by = match ask {
         Some(number) => {
-            let may = super::asks::rights_of(&state, number, &id, install).ok_or_else(no_ask)?;
+            let (may, client) = super::asks::rights_of(&state, number, &id, install).ok_or_else(no_ask)?;
             if gives.iter().any(|g| !g.sections.is_empty()) || !rights.iter().all(|r| may.contains(r)) {
                 return Err("not what was asked for".into());
             }
-            super::asks::client_of(&state, number)
+            Some(client)
         }
         None => None,
     };

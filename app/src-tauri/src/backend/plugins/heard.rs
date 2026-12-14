@@ -193,7 +193,7 @@ pub(in crate::backend) fn note_message(
     m: &Message,
     author: Option<&User>,
 ) {
-    if m.system.is_some() || m.call.is_some() {
+    if m.is_note() {
         return;
     }
     let state = app.state::<AppState>();
@@ -210,9 +210,7 @@ pub(in crate::backend) fn note_message(
         return;
     }
     let Ok(sh) = shared.lock() else { return };
-    let Some(me) = sh.me.clone().filter(|_| readable) else {
-        return;
-    };
+    let Some(me) = sh.me.clone() else { return };
     let follows = m
         .thread_parent
         .is_some_and(|parent| sh.follows(&(m.chat_id.0.clone(), parent)));
@@ -406,8 +404,7 @@ async fn fits(app: &AppHandle, who: Who<'_>, wanted: &Wanted, from: u64) -> Resu
     };
     let mut fits = vec![];
     for (one, seen, grant) in list {
-        let users: Vec<User> = one.user.clone().into_iter().collect();
-        let Some(read) = reads::read(&live, std::slice::from_ref(&one.message), &users).pop() else {
+        let Some(read) = reads::read(&live, std::slice::from_ref(&one.message), one.user.as_slice()).pop() else {
             continue;
         };
         let inside = RefCell::new(BTreeSet::new());
@@ -615,22 +612,8 @@ mod tests {
             n,
             generation: 1,
             message: Message {
-                chat_id: mostik_core::ChatId(chat.into()),
-                ts: n,
-                author: mostik_core::UserId("u".into()),
                 text: "The Release is Ready".into(),
-                thread_parent: None,
-                edited: false,
-                important: false,
-                reactions: vec![],
-                thread: None,
-                seq_no: 0,
-                attachments: vec![],
-                forwarded: vec![],
-                call: None,
-                system: None,
-                media: None,
-                reads: None,
+                ..crate::backend::notify::tests::msg(chat, n, "u")
             },
             user: None,
             to_me: false,

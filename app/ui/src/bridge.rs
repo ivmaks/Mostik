@@ -892,14 +892,12 @@ pub async fn plugin_chat_close(id: &str, conversation: &str) -> Result<PluginCha
     call::<cmd::PluginChatClose>(args).await
 }
 
-/// A conversation that goes on from answer `n` of `conversation`: the answer's thread (the one it has, when
-/// there is), or a tab of its own. Its key.
-pub async fn plugin_chat_fork(id: &str, conversation: &str, n: u64, thread: bool) -> Result<String, String> {
+/// The thread of answer `n` of `conversation`, the one it has when there is: its key.
+pub async fn plugin_chat_fork(id: &str, conversation: &str, n: u64) -> Result<String, String> {
     let args = cmd::ForkArgs {
         id: id.into(),
         conversation: conversation.into(),
         n,
-        thread,
     };
     call::<cmd::PluginChatFork>(args).await
 }

@@ -686,16 +686,13 @@ pub struct ConversationArgs {
     pub conversation: String,
 }
 
-/// A new conversation that goes on from answer `n` of `conversation`.
+/// The thread of answer `n` of `conversation`: the one it has already when there is, else a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkArgs {
     pub id: String,
     pub conversation: String,
     pub n: u64,
-    /// The answer's thread, the one it has already when there is: else a conversation of its own, a tab.
-    #[serde(default)]
-    pub thread: bool,
 }
 
 /// The model of a conversation from its next message: none for the agent's default.
@@ -996,7 +993,7 @@ commands! {
     PluginChatAgent = "plugin_chat_agent", PluginChatAgentArgs => crate::plugins::PluginsState;
     PluginChatStop = "plugin_chat_stop", ConversationArgs => crate::plugins::PluginChat;
     PluginChatClose = "plugin_chat_close", ConversationArgs => crate::plugins::PluginChat;
-    /// The key of the new conversation.
+    /// The key of the thread.
     PluginChatFork = "plugin_chat_fork", ForkArgs => String;
     PluginChatModel = "plugin_chat_model", ModelArgs => crate::plugins::PluginChat;
     StopAnswer = "stop_answer", TurnArgs => ();

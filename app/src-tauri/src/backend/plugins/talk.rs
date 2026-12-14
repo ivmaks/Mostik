@@ -391,7 +391,7 @@ pub(super) fn ask(
     app: &AppHandle,
     (id, install, generation): (&str, u64, u64),
     name: &str,
-    q: Question,
+    mut q: Question,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let lang = lang(app);
@@ -442,19 +442,7 @@ pub(super) fn ask(
             return Err(why.unwrap_or_else(|| not_running(app)));
         }
     };
-    let begun = conversations::begin(
-        app,
-        id,
-        generation,
-        &q.conversation,
-        q.title,
-        &agent,
-        q.shown,
-        waiting,
-        q.draft.is_some(),
-        q.whole.is_some(),
-        q.own,
-    );
+    let begun = conversations::begin(app, id, generation, &mut q, &agent, waiting);
     let begun = match begun {
         Ok(begun) => begun,
         Err(why) => {
@@ -499,11 +487,7 @@ pub(super) fn ask(
     } else if !ready {
         // The runner's words, said as its own: Mostik's line would carry them otherwise.
         Some(match why {
-            Some(why) => t(
-                app,
-                format!("Исполнитель сообщает: {why}"),
-                format!("The runner says: {why}"),
-            ),
+            Some(why) => runner_says(app, &why),
             None => t(
                 app,
                 format!("У исполнителя нет агента {agent_title}"),
@@ -808,7 +792,7 @@ fn end(app: &AppHandle, id: u64, how: End) {
         state_now == AnswerState::Lost || turn.sent.is_none() || (state_now == AnswerState::Stopped && !began),
     );
     if let Some(why) = &why {
-        conversations::say(app, &turn.plugin, turn.generation, &turn.conversation, why);
+        conversations::say(app, &turn.plugin, turn.generation, Some(&turn.conversation), why);
     }
     release(app, &turn.plugin, &turn.conversation);
     if written.is_err() {
@@ -857,8 +841,17 @@ fn end(app: &AppHandle, id: u64, how: End) {
     next(app);
 }
 
+/// The runner's words `why`, said as its own.
+fn runner_says(app: &AppHandle, why: &str) -> String {
+    t(
+        app,
+        format!("Исполнитель сообщает: {why}"),
+        format!("The runner says: {why}"),
+    )
+}
+
 /// Why an answer stops.
-enum Halt {
+pub(super) enum Halt {
     /// The user stops it: one being put is not stopped, it was not shown coming.
     Stop,
     /// The user closes its conversation: also one being put, made again for it or not.
@@ -868,22 +861,8 @@ enum Halt {
     Gone(u64),
 }
 
-/// Stops the answer of conversation `key` of plugin `id`, coming or waiting.
-pub(super) fn stop(app: &AppHandle, id: &str, key: &str) {
-    halt(app, id, key, Halt::Stop);
-}
-
-/// The same as the user closes conversation `key`, and of one being put in it.
-pub(super) fn stop_closed(app: &AppHandle, id: &str, key: &str) {
-    halt(app, id, key, Halt::Closed);
-}
-
-/// The same of conversation `key` gone with a write of its chat, after which the chat gives number `upto`.
-pub(super) fn stop_gone(app: &AppHandle, id: &str, key: &str, upto: u64) {
-    halt(app, id, key, Halt::Gone(upto));
-}
-
-fn halt(app: &AppHandle, id: &str, key: &str, why: Halt) {
+/// Stops the answer of conversation `key` of plugin `id`, coming or waiting: what else stops with it says `why`.
+pub(super) fn halt(app: &AppHandle, id: &str, key: &str, why: Halt) {
     let state = app.state::<AppState>();
     let upto = match why {
         Halt::Gone(upto) => Some(upto),
@@ -920,8 +899,7 @@ fn stop_turn(app: &AppHandle, id: u64) {
         }
         match (turn.sent, out) {
             (Some(sent), Some((number, out))) if sent == number => {
-                let _ = out.try_send(runner::line(&ToRunner::Stop { id }));
-                stop_grace(app, id, sent);
+                tell_stop(app, &out, id, sent);
                 false
             }
             _ => true,
@@ -964,9 +942,10 @@ pub(super) fn sweep(app: &AppHandle) {
     }
 }
 
-/// A runner that does not end turn `id`, sent to it as `sent`, in [`STOP_GRACE`] after it was told to stop
-/// loses it: it holds a place of the few that may go.
-fn stop_grace(app: &AppHandle, id: u64, sent: u64) {
+/// Tells the runner to stop turn `id`, sent to it as `sent`. One that does not end it in [`STOP_GRACE`] loses
+/// it: it holds a place of the few that may go.
+fn tell_stop(app: &AppHandle, out: &mpsc::Sender<Vec<u8>>, id: u64, sent: u64) {
+    let _ = out.try_send(runner::line(&ToRunner::Stop { id }));
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(STOP_GRACE).await;
@@ -1021,10 +1000,7 @@ fn heard(app: &AppHandle, number: u64, said: FromRunner) {
             turn.tail.push_str(runner::answer_cut(&text));
             let full = turn.settle(false);
             if full && let Some(out) = out {
-                let _ = out.try_send(runner::line(&ToRunner::Stop { id }));
-                if let Some(sent) = turn.sent {
-                    stop_grace(app, id, sent);
-                }
+                tell_stop(app, &out, id, number);
             }
         }
         FromRunner::Done {
@@ -1047,11 +1023,7 @@ fn heard(app: &AppHandle, number: u64, said: FromRunner) {
         FromRunner::Failed { id, why, session } if sent_on(app, id, number) => {
             // Mostik's line says whose words these are: the runner's, not Mostik's own.
             let why = mostik_plugin_api::cleaned(&why, false, runner::MAX_WHY);
-            let why = t(
-                app,
-                format!("Исполнитель сообщает: {why}"),
-                format!("The runner says: {why}"),
-            );
+            let why = runner_says(app, &why);
             let session = session.filter(|s| runner::session_ok(s));
             end(app, id, End::Failed { why, session });
         }
@@ -1059,38 +1031,7 @@ fn heard(app: &AppHandle, number: u64, said: FromRunner) {
             // The page is told only of a change: a runner saying the same again and again costs nothing.
             // Checked before the lock is taken; taken in at most AGENTS_PER_MINUTE a minute: each change has
             // the pictures drawn again. One past them is kept, and taken in once the minute allows.
-            let agents = cleaned_agents(agents);
-            let (new, wait) = {
-                let mut inner = lock(&state.plugins.talk.0);
-                match inner.runner.as_mut().filter(|r| r.number == number) {
-                    Some(r) if r.agents != agents => match r.take(agents) {
-                        Ok(()) => {
-                            inner.draw_faces();
-                            inner.know();
-                            (true, None)
-                        }
-                        Err(wait) => (false, wait),
-                    },
-                    // The same as those it has: what was kept for later is older.
-                    Some(r) => {
-                        r.later = None;
-                        (false, None)
-                    }
-                    None => (false, None),
-                }
-            };
-            if new {
-                save_known(app);
-                changed(app);
-                agent_chats_changed(app);
-            }
-            if let Some(wait) = wait {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(wait).await;
-                    take_later(&app, number);
-                });
-            }
+            take_agents(app, number, Some(cleaned_agents(agents)));
         }
         _ => {}
     }
@@ -1120,39 +1061,49 @@ impl Runner {
     }
 }
 
-/// Takes in what runner `number` told of its agents past the minute's, when it is still connected.
-fn take_later(app: &AppHandle, number: u64) {
+/// Takes in `agents` runner `number` told of, or with `None` those kept past the minute's, when it is still
+/// connected.
+fn take_agents(app: &AppHandle, number: u64, agents: Option<Vec<AgentInfo>>) {
     let state = app.state::<AppState>();
-    let (new, wait) = {
+    let took = {
         let mut inner = lock(&state.plugins.talk.0);
         let Some(r) = inner.runner.as_mut().filter(|r| r.number == number) else {
             return;
         };
-        r.waits = false;
-        let Some(agents) = r.later.take() else { return };
-        match r.agents != agents {
-            true => match r.take(agents) {
-                Ok(()) => {
-                    inner.draw_faces();
-                    inner.know();
-                    (true, None)
-                }
-                Err(wait) => (false, wait),
-            },
-            false => (false, None),
+        let agents = match agents {
+            Some(agents) => agents,
+            None => {
+                r.waits = false;
+                let Some(agents) = r.later.take() else { return };
+                agents
+            }
+        };
+        if r.agents == agents {
+            // The same as those it has: what was kept for later is older.
+            r.later = None;
+            return;
         }
+        let took = r.take(agents);
+        if took.is_ok() {
+            inner.draw_faces();
+            inner.know();
+        }
+        took
     };
-    if new {
-        save_known(app);
-        changed(app);
-        agent_chats_changed(app);
-    }
-    if let Some(wait) = wait {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(wait).await;
-            take_later(&app, number);
-        });
+    match took {
+        Ok(()) => {
+            save_known(app);
+            changed(app);
+            agent_chats_changed(app);
+        }
+        Err(Some(wait)) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(wait).await;
+                take_agents(&app, number, None);
+            });
+        }
+        Err(None) => {}
     }
 }
 
@@ -1398,27 +1349,19 @@ pub(super) fn info(app: &AppHandle, any: bool) -> Option<RunnerInfo> {
 pub async fn forget_runner(app: AppHandle, args: Args<cmd::ForgetRunner>) -> Result<Out<cmd::ForgetRunner>, String> {
     let RunnerArgs { program } = args;
     remember(&app, |list| list.retain(|p| *p != program))?;
-    let gone = {
-        let state = app.state::<AppState>();
-        let mut inner = lock(&state.plugins.talk.0);
-        match inner
-            .runner
-            .as_ref()
-            .is_some_and(|r| r.program.as_deref() == Some(program.as_str()))
-        {
-            true => inner.runner.take(),
-            false => None,
-        }
-    };
-    if let Some(r) = gone {
-        runner_gone(&app, r.number);
-    }
+    disconnect_if(&app, |r| r.program.as_deref() == Some(program.as_str()));
     Ok(changed(&app))
 }
 
 /// No plugin asks agents any more: the runner goes.
 pub(super) fn disconnect(app: &AppHandle) {
-    let gone = lock(&app.state::<AppState>().plugins.talk.0).runner.take();
+    disconnect_if(app, |_| true);
+}
+
+/// The runner connected now goes, when it is `which`.
+fn disconnect_if(app: &AppHandle, which: impl FnOnce(&Runner) -> bool) {
+    let state = app.state::<AppState>();
+    let gone = lock(&state.plugins.talk.0).runner.take_if(|r| which(r));
     if let Some(r) = gone {
         runner_gone(app, r.number);
     }
@@ -1568,17 +1511,7 @@ where
     }
     reader.abort();
     writer.abort();
-    let gone = {
-        let state = app.state::<AppState>();
-        let mut inner = lock(&state.plugins.talk.0);
-        match inner.runner.as_ref().is_some_and(|r| r.number == number) {
-            true => inner.runner.take(),
-            false => None,
-        }
-    };
-    if gone.is_some() {
-        runner_gone(app, number);
-    }
+    disconnect_if(app, |r| r.number == number);
 }
 
 /// Why a runner may not connect now: no plugin that is on asks agents, or another runner is connected.

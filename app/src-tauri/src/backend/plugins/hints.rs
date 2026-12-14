@@ -185,7 +185,7 @@ async fn look(app: &AppHandle, by: &Searched, query: &str, org: u64, chats: BTre
         generation: by.generation,
         until: Instant::now() + LOOK_TIME,
         requests: 2,
-        goes_on: goes_on(app, &by.id, by.install, by.generation, Some(by.agent.clone())),
+        goes_on: goes_on(app, &by.id, by.install, by.generation, Some(by.agent.clone()), None),
     };
     reads::elsewhere(app, &mut budget, org, chats, query)
         .await

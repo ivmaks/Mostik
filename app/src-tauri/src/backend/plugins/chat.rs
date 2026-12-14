@@ -493,7 +493,7 @@ fn change<R>(
     drop(inner);
     drop(files);
     for key in gone {
-        super::talk::stop_gone(app, id, &key, upto);
+        super::talk::halt(app, id, &key, super::talk::Halt::Gone(upto));
     }
     Ok(out)
 }
@@ -532,16 +532,11 @@ pub(super) fn info(app: &AppHandle, id: &str, generation: Option<u64>) -> Plugin
     }
 }
 
-/// Removes plugin `id`'s wake-ups, and with `chat` its chat too: the plugin was turned off or updated, or its
-/// data go. The caller holds the lock of the files. Whether they are gone.
-pub(super) fn forget(app: &AppHandle, base: &std::path::Path, id: &str, chat: bool) -> bool {
-    let Ok(d) = real_plugin_dir(base, id) else { return true };
-    let mut gone = super::removed(&d.join(WAKES));
-    if chat {
-        gone &= super::removed(&d.join(CHAT));
-        lock(&app.state::<AppState>().plugins.inner).chats.remove(id);
+/// Removes plugin `id`'s wake-ups: the plugin was turned off. The caller holds the lock of the files.
+pub(super) fn forget_wakes(base: &std::path::Path, id: &str) {
+    if let Ok(d) = real_plugin_dir(base, id) {
+        super::removed(&d.join(WAKES));
     }
-    gone
 }
 
 /// `text` as kept: its marks `{link:<chat>:<ts>}` and `{link:<chat>:<ts>:<thread>}` of chats `seen` knows (by
@@ -1197,20 +1192,7 @@ pub async fn plugin_chat_send(
     };
     let place = Place::Own(n, conversation.as_deref());
     if let Err(e) = run(&app, &id, install, call, "message", place, generation).await {
-        let line = mostik_plugin_api::cleaned(&e, false, limits::MAX_NOTICE);
-        let pieces = vec![Piece::Text { text: line }];
-        let _ = change(&app, &id, generation, By::User, |chat, _| {
-            let chat = chat.get()?;
-            // Not in a conversation closed meanwhile: it would stay there, of none.
-            if conversation
-                .as_deref()
-                .is_none_or(|k| chat.conversations.iter().any(|c| c.key == k))
-            {
-                chat.push_in(conversation.as_deref(), now_us(), PostAuthor::Mostik, None, pieces);
-            }
-            Ok(())
-        });
-        let _ = app.emit(PLUGINS_EVENT, PluginEvent::Chat { plugin_id: id.clone() });
+        conversations::say(&app, &id, generation, conversation.as_deref(), &e);
     }
     changed(&app);
     shown_now(&app, &id)
@@ -1356,7 +1338,7 @@ struct On {
 /// its earliest wake-up due; one run of each.
 async fn tick(app: &AppHandle, schedule: &mut Schedule) {
     let state = app.state::<AppState>();
-    if state.plugins.safe_mode || refuse_in_safe_mode(app).is_err() {
+    if state.plugins.safe_mode {
         return;
     }
     let Some(generation) = ours(app) else { return };

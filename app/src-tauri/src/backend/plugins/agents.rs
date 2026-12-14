@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 
 use mostik_ipc::cmd::{self, Args, LetInArgs, Out};
 use mostik_ipc::plugins::{AgentAsk, AgentInfo};
-use mostik_plugin_api::{Clock, Permission, PluginCall, PluginReply};
+use mostik_plugin_api::{Permission, PluginCall, PluginReply};
 use mostik_yandex::clock;
 use serde_json::{Map, Value, json};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use super::pending::Refusal;
 use super::{
     ForAgent, MAX_GRANT_HOURS, Patience, READS_PER_TOOL, Ran, TOOLS_PER_MINUTE, account_known, audit_in, changed,
     ensure_loaded, execute, lock, prompts_of, refuse_in_safe_mode, run_error, save_storage, still_held, t, tools_of,
@@ -95,8 +96,6 @@ struct Connection {
     refused: BTreeMap<String, u64>,
     /// The plugins the user ended its access to, under this approval: not asked again on this connection.
     ended: BTreeMap<String, u64>,
-    /// The plugins the user is asked about now, and how the question goes.
-    asking: BTreeMap<String, watch::Receiver<Asking>>,
     /// Its calls going on, those made before it was let in, and its lists and prompts.
     calls: Arc<Semaphore>,
     /// Its one wait for messages.
@@ -118,14 +117,6 @@ struct Question {
     generation: u64,
     until: Instant,
     tell: watch::Sender<Asking>,
-}
-
-/// The user refused agents access to a plugin: how often, and until when none may ask.
-#[derive(Debug, Clone, Copy)]
-struct Refusal {
-    times: u32,
-    until: Instant,
-    until_ms: u64,
 }
 
 #[derive(Default)]
@@ -160,24 +151,13 @@ impl Inner {
 
     /// The user refused an agent plugin `id`.
     fn refuse(&mut self, id: &str) {
-        let times = self.kept(id).map_or(0, |r| r.times);
-        let pause = REFUSED_FOR.saturating_mul(1 << times.min(8)).min(MOST_REFUSED);
-        self.refusals.insert(
-            id.to_owned(),
-            Refusal {
-                times: times.saturating_add(1),
-                until: Instant::now() + pause,
-                until_ms: clock::now_ms() + pause.as_millis() as u64,
-            },
-        );
+        let refusal = Refusal::after(self.kept(id), Instant::now(), REFUSED_FOR, MOST_REFUSED);
+        self.refusals.insert(id.to_owned(), refusal);
     }
 
     /// Nothing is asked any more: `how` it ended, for the calls that wait for it.
     fn close(&mut self, how: Asking) -> Option<Question> {
         let q = self.question.take()?;
-        if let Some(c) = self.connections.get_mut(&q.connection) {
-            c.asking.remove(&q.id);
-        }
         q.tell.send_replace(how);
         Some(q)
     }
@@ -222,20 +202,8 @@ impl Inner {
 
     /// Whether an agent of `programs` may put one more question to the user; counted when it may.
     fn window(&mut self, programs: &[String]) -> bool {
-        let now = Instant::now();
-        while self
-            .windows
-            .front()
-            .is_some_and(|(w, _)| now.duration_since(*w) > WINDOWS_TIME)
-        {
-            self.windows.pop_front();
-        }
-        let of_one = self.windows.iter().filter(|(_, p)| p == programs).count();
-        let may = of_one < WINDOWS_OF_ONE && self.windows.len() < WINDOWS;
-        if may {
-            self.windows.push_back((now, programs.to_vec()));
-        }
-        may
+        let (now, programs) = (Instant::now(), programs.to_vec());
+        super::pending::admit(&mut self.windows, programs, now, WINDOWS_TIME, WINDOWS_OF_ONE, WINDOWS)
     }
 }
 
@@ -631,7 +599,7 @@ async fn call(
     let call = PluginCall::Tool {
         name: tool.to_owned(),
         arguments,
-        now: now(),
+        now: Default::default(),
         lang: super::lang(app),
     };
     let patience = Patience {
@@ -656,7 +624,7 @@ async fn call(
         mut turn,
         reads,
         read,
-    } = execute(app, &id, install, generation, call, patience, Some(agent.clone())).await?;
+    } = execute(app, &id, install, generation, call, patience, Some(agent.clone()), None).await?;
     agent.read.extend(read);
     let failed = |why: String| {
         audit_in(app, generation, &id, "tool", None, "failed");
@@ -693,7 +661,7 @@ async fn call(
             name: tool.to_owned(),
             arguments: given,
             heard,
-            now: now(),
+            now: Default::default(),
             lang: super::lang(app),
         };
         let read;
@@ -704,7 +672,7 @@ async fn call(
             turn,
             read,
             ..
-        } = execute(app, &id, install, generation, call, patience, Some(agent.clone())).await?;
+        } = execute(app, &id, install, generation, call, patience, Some(agent.clone()), None).await?;
         agent.read.extend(read);
     }
     // What the plugin says, an error too, goes only to an agent still let in, of a tool still on, in the
@@ -825,13 +793,6 @@ fn as_data(manifest: &mostik_plugin_api::Manifest, text: &str) -> String {
     }
 }
 
-pub(super) fn now() -> Clock {
-    Clock {
-        ts: clock::now_mcs(),
-        utc_offset_min: utc_offset_min(),
-    }
-}
-
 fn not_let_in(app: &AppHandle) -> String {
     t(
         app,
@@ -884,8 +845,9 @@ async fn let_in(
         if [&c.refused, &c.ended].iter().any(|of| of.get(id) == Some(&install)) {
             return Err(not_let_in(app));
         }
-        let asking = c.asking.get(id).cloned();
         let programs = c.programs.clone();
+        let asking = inner.question.as_ref().filter(|q| q.connection == number && q.id == id);
+        let asking = asking.map(|q| q.tell.subscribe());
         match asking {
             Some(answered) => (answered, None),
             None if !signed_in => return Err(not_answered(app)),
@@ -920,9 +882,6 @@ async fn let_in(
             }
             None => {
                 let (tell, answered) = watch::channel(Asking::Open);
-                if let Some(c) = inner.connections.get_mut(&number) {
-                    c.asking.insert(id.to_owned(), answered.clone());
-                }
                 inner.last_question += 1;
                 let question = inner.last_question;
                 inner.question = Some(Question {
@@ -960,17 +919,12 @@ async fn let_in(
             }
         });
     }
-    let gave_up = async {
-        while !cancelled.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
     let how = tokio::select! {
         how = tokio::time::timeout(ANSWER_WAIT, answered.wait_for(|how| *how != Asking::Open)) => {
             how.map_or(Asking::Open, |how| how.map_or(Asking::Busy, |how| *how))
         }
         // The call's place is free for another; the question stays.
-        () = gave_up => return Err("cancelled".into()),
+        () = super::pending::gives_up(cancelled) => return Err("cancelled".into()),
     };
     if agents.allowed(number, id, install, generation) {
         return Ok(());
@@ -1101,7 +1055,7 @@ pub async fn answer_agent(app: AppHandle, args: Args<cmd::AnswerAgent>) -> Resul
 }
 
 /// Telemost's ID of the granted chat plugin `id` knows as `seen`.
-fn granted_chat(app: &AppHandle, id: &str, install: u64, generation: u64, seen: &str) -> Option<String> {
+pub(super) fn granted_chat(app: &AppHandle, id: &str, install: u64, generation: u64, seen: &str) -> Option<String> {
     let state = app.state::<AppState>();
     let inner = lock(&state.plugins.inner);
     inner
@@ -1183,35 +1137,6 @@ fn without_marks(text: &str) -> String {
         out.push(if c == '<' && opens(&text[i + 1..]) { '‹' } else { c });
     }
     out
-}
-
-/// How far the user's clock is ahead of UTC now.
-#[cfg(unix)]
-fn utc_offset_min() -> i32 {
-    let now = (clock::now_ms() / 1000) as libc::time_t;
-    // SAFETY: `localtime_r` reads the time and fills the struct, both this function's own.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return 0;
-        }
-        (tm.tm_gmtoff / 60) as i32
-    }
-}
-
-#[cfg(windows)]
-fn utc_offset_min() -> i32 {
-    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    let mut zone = TIME_ZONE_INFORMATION::default();
-    // SAFETY: the call fills the struct, this function's own.
-    let now = unsafe { GetTimeZoneInformation(&raw mut zone) };
-    // 1: standard time, 2: daylight time. Minutes to add to the local time for UTC.
-    let more = match now {
-        1 => zone.StandardBias,
-        2 => zone.DaylightBias,
-        _ => 0,
-    };
-    -(zone.Bias + more)
 }
 
 #[cfg(unix)]
@@ -1357,7 +1282,6 @@ mod socket {
                 approved: BTreeMap::new(),
                 refused: BTreeMap::new(),
                 ended: BTreeMap::new(),
-                asking: BTreeMap::new(),
                 calls: Arc::new(Semaphore::new(MAX_CALLS)),
                 waits: Arc::new(Semaphore::new(1)),
                 knocks: VecDeque::new(),
@@ -1579,7 +1503,6 @@ mod tests {
             approved: BTreeMap::new(),
             refused: BTreeMap::new(),
             ended: BTreeMap::new(),
-            asking: BTreeMap::new(),
             calls: Arc::new(Semaphore::new(MAX_CALLS)),
             waits: Arc::new(Semaphore::new(1)),
             knocks: VecDeque::new(),
@@ -1731,9 +1654,6 @@ mod tests {
         let mut inner = lock(&agents.0);
         inner.last_question += 1;
         let number = inner.last_question;
-        if let Some(c) = inner.connections.get_mut(&connection) {
-            c.asking.insert(id.into(), answered.clone());
-        }
         inner.question = Some(Question {
             number,
             connection,
@@ -1757,7 +1677,7 @@ mod tests {
         assert!(lock(&agents.0).answered(1, true, true).is_some() && allowed());
         assert_eq!(*answered.borrow(), Asking::Answered);
         assert!(lock(&agents.0).answered(1, false, true).is_none() && allowed());
-        assert!(lock(&agents.0).connections[&1].asking.is_empty());
+        assert!(lock(&agents.0).question.is_none());
         agents.end_all();
         // What is over lets nobody in, and is no refusal.
         let answered = asked(&agents, 1, "p");

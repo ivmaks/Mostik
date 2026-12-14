@@ -132,7 +132,7 @@ pub(super) fn AgentDialog(number: u64) -> impl IntoView {
             {move || error.get().map(|e| view! { <p class="access-warn">{e}</p> })}
             <div class="modal-actions" on:keydown=|e: ev::KeyboardEvent| if e.key() == "Enter" { e.prevent_default() }>
                 <button class="btn" disabled=off on:click=answer(false)>{tr().let_in_refuse}</button>
-                <button class="btn primary" disabled=off on:click=answer(true)>{tr().let_in_allow}</button>
+                <button class="btn primary" disabled=off on:click=answer(true)>{tr().grant_allow}</button>
             </div>
         </Modal>
     }

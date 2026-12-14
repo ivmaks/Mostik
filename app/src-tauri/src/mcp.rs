@@ -127,7 +127,7 @@ mod imp {
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct Bridge {
         link: Arc<Mutex<Option<Arc<Link>>>>,
         /// No connection is made before then.
@@ -464,13 +464,7 @@ mod imp {
     }
 
     pub async fn run() -> Result<(), String> {
-        let bridge = Bridge {
-            link: Arc::default(),
-            not_before: Arc::default(),
-            refused: Arc::default(),
-            client: Arc::default(),
-            changes: watch::Sender::new(0),
-        };
+        let bridge = Bridge::default();
         let service = bridge
             .clone()
             .serve(rmcp::transport::stdio())
