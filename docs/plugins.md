@@ -123,7 +123,8 @@ for your approval.
 A plugin with `read_chats` and none of `tools`, `send_messages`, `open_links`, `ask_access` and `agents` reads all your
 chats while it is on, those you join later too: nothing it reads can leave Mostik, and what it shows you see.
 The window that installs or turns it on says so, and its page has no *Chat access*: there is nothing to pick.
-To make it stop reading, turn it off or remove it. An update that adds any of those permissions ends this, and
+To make it stop reading, turn it off or remove it. It is turned off when you sign out, or when another account
+signs in: whoever signs in next turns it on again, in the same window (not while nobody is signed in). An update that adds any of those permissions ends this, and
 its window says so: such a version gets chats as any other plugin.
 
 Access ends when its term runs out, when you take it away, sign out, leave the chat, or remove the plugin.

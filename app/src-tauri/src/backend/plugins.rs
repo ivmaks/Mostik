@@ -2492,7 +2492,27 @@ async fn forget_account_data(app: &AppHandle, generation: Option<u64>) -> bool {
                 e.record.end_lasting();
                 e.record.prefix = None;
             }
-            return gone && save_registry(app, &mut inner).is_ok();
+            // A plugin that reads all chats does so by the word of the account that turned it on:
+            // the next one turns it on itself, seeing what it reads (#115). A new approval number,
+            // so no window open now turns it on again.
+            let mut off = false;
+            for i in 0..inner.plugins.len() {
+                let e = &inner.plugins[i];
+                if e.record.enabled && may_read_all(&e.record.permissions) {
+                    let install = inner.next_install();
+                    let e = &mut inner.plugins[i];
+                    e.record.enabled = false;
+                    e.record.install = install;
+                    e.plugin = None;
+                    off = true;
+                }
+            }
+            let saved = save_registry(app, &mut inner).is_ok();
+            drop(inner);
+            if off {
+                changed(app);
+            }
+            return gone && saved;
         }
     }
     // Off the async threads: the password store may take its time (still under `loading`).
@@ -2541,6 +2561,8 @@ fn renew_unloaded(app: &AppHandle, dir: &Path, gone: bool) -> bool {
             for (r, fine) in records.iter_mut().zip(fine) {
                 r.end_lasting();
                 r.prefix = None;
+                // Nor does one that reads all chats stay on for the next account (see above).
+                r.enabled &= !may_read_all(&r.permissions);
                 if fine {
                     r.chat_key = new_chat_key();
                 } else {
@@ -2729,6 +2751,20 @@ async fn ensure_key(app: &AppHandle) -> Result<(), String> {
         changed(app);
     }
     refused
+}
+
+/// A plugin that reads all chats is turned on (installed, updated) only in a session whose account is
+/// known to have the plugins' data: by the account whose chats it reads, not while nobody is signed in
+/// for whoever signs in next (#115).
+fn read_all_needs_account(app: &AppHandle, inner: &Inner, permissions: &[Permission]) -> Result<(), String> {
+    if may_read_all(permissions) && inner.account != Some(app.state::<AppState>().session.current()) {
+        return Err(t(
+            app,
+            "Войдите в аккаунт: плагин, который читает все чаты, включает тот, чьи это чаты".into(),
+            "Sign in first: a plugin that reads all chats is turned on by the account whose chats they are".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the plugins' data are known to be of the account of session `generation`; if not yet
@@ -3802,6 +3838,7 @@ async fn install_module(
             "Plugins changed while the window was open: try again".into(),
         ));
     }
+    read_all_needs_account(app, &inner, &m.permissions)?;
     // Nor did the catalog withdraw it meanwhile; one from the catalog is in the catalog known now, which is
     // not out of date (a newer one may have dropped it without withdrawing it).
     if let Some(why) = catalog::withdrawn(app, &plugin.sha256, m.publisher.as_deref()) {
@@ -4112,6 +4149,12 @@ fn update_parts(
     // It read chats before: whether it reads all of them is what changes.
     let read = old.permissions.contains(&Permission::ReadChats) && m.permissions.contains(&Permission::ReadChats);
     let of_all = match (may_read_all(&old.permissions), all) {
+        // Off now (after a sign-out, say): the update turns it on, and it reads all chats again.
+        (true, true) if !old.enabled => Some(tl(
+            lang,
+            "⚠ Обновление включит плагин, и он будет читать все ваши чаты, и те, куда вас добавят позже.".into(),
+            "⚠ The update turns it on, and it reads all your chats, those you are added to later too.".into(),
+        )),
         (false, true) if read => Some(tl(
             lang,
             "⚠ Новая версия будет читать все ваши чаты, и те, куда вас добавят позже.".into(),
@@ -4400,11 +4443,14 @@ pub async fn set_plugin_enabled(
         return kept.map(|()| state).map_err(|e| off_unsaved(&app, &e));
     }
     refuse_in_safe_mode(&app)?;
+    // Before the window: one that reads all chats waits for the account (checked again at the end).
+    account_known(&app, state.session.current()).await;
     let _one = one_at_a_time(&app, &state)?;
     let (loaded, problem, before) = {
         let inner = lock(&state.plugins.inner);
         inner.problem_refuses(&app)?;
         let e = inner.entry(&id).ok_or("no such plugin")?;
+        read_all_needs_account(&app, &inner, &e.record.permissions)?;
         (e.plugin.clone(), e.problem.clone(), e.record.clone())
     };
     // A record that did not verify is approved again here, from its module; any other problem
@@ -4559,6 +4605,7 @@ pub async fn set_plugin_enabled(
         ));
     }
     let mut record = e.record.clone();
+    read_all_needs_account(&app, &inner, &plugin.manifest.permissions)?;
     approve(&mut record, &plugin);
     record.enabled = true;
     record.install = install;
