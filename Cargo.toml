@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Ivan Tsarev"]
@@ -48,4 +48,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.wasmi_collections]
+opt-level = 3
+
+# The host beside them: on Windows, unoptimized host code calling into optimized wasmi crashes a debug build
+# (`STATUS_ACCESS_VIOLATION` in `Caller::get_export`) on any call a plugin makes into the host.
+[profile.dev.package.mostik-plugin-host]
 opt-level = 3

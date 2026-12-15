@@ -153,6 +153,9 @@ pub(super) fn PrefPlugins(open: Callback<String>) -> impl IntoView {
             </button>
         </div>
         {move || error.get().map(|e| view! { <p class="pref-error">{e}</p> })}
+        {move || c.plugins.with(|s| s.agent_problem.clone()).map(|why| view! {
+            <p class="plugin-banner">{tr().agents_problem(&why)}</p>
+        })}
         {move || ids.with(Vec::is_empty).then(|| view! { <p class="pref-hint flush">{tr().no_plugins}</p> })}
         <For each=move || ids.get() key=|id| id.clone() children=move |id| view! { <PluginCard id busy error open/> }/>
         <PluginCatalog busy error/>
@@ -433,7 +436,7 @@ fn PluginRequests(busy: RwSignal<bool>, error: RwSignal<Option<String>>) -> impl
 }
 
 /// An installed plugin: what it is and what it may do (see [`PluginFacts`]), the switch, in a line
-/// the chats it may read, an update from the catalog, its own page and "Remove".
+/// each what it has for AI agents and the chats it may read, its own page and "Remove".
 #[component]
 fn PluginCard(
     id: String,
@@ -469,6 +472,17 @@ fn PluginCard(
             Some(tr().chats_summary(count(|r| !r.writes()), count(ChatRight::writes), pending))
         })
     };
+    let agents = move || {
+        let now = c.now.get();
+        info.with(|p| {
+            let p = p.as_ref().filter(|p| p.enabled && !p.tools.is_empty())?;
+            // Its tools, as its page counts them: the prompts are a list of their own there.
+            let tools = || p.tools.iter().filter(|t| !t.is_prompt());
+            let on = tools().filter(|t| t.there()).count();
+            let agents = p.agents.iter().filter(|a| a.until_ms as f64 > now).count();
+            Some(tr().agents_summary(on, tools().count(), agents))
+        })
+    };
     let paged = Memo::new(move |_| info.with(|p| p.as_ref().is_some_and(has_page)));
     let update = move || info.with(|p| p.as_ref().and_then(|p| p.update.clone()));
     let adds = move || {
@@ -487,8 +501,11 @@ fn PluginCard(
     view! {
         <div class="plugin-card" class:off=move || !enabled()>
             {move || info.get().map(|p| plugin_about(c, p, info, busy, error))}
-            // What it has in chats, in one line.
-            {move || access().map(|line| view! { <p class="plugin-line">{line}</p> })}
+            // What it has for agents and in chats, in one line.
+            {move || {
+                let line: Vec<String> = agents().into_iter().chain(access()).collect();
+                (!line.is_empty()).then(|| view! { <p class="plugin-line">{line.join(" · ")}</p> })
+            }}
             {adds}
             <div class="pref-actions">
                 // A newer version of the same publisher in Mostik's catalog.
@@ -520,9 +537,11 @@ fn PluginCard(
     }
 }
 
-/// Whether a plugin has a page of its own in Preferences: it is on, and has switches or chats to read.
+/// Whether a plugin has a page of its own in Preferences: it is on, and has switches, something for
+/// AI agents, or chats to read.
 pub(super) fn has_page(p: &PluginInfo) -> bool {
-    p.enabled && (!p.settings.is_empty() || has_chats(p))
+    let asks = p.permissions.contains(&Permission::Agents);
+    p.enabled && (!p.settings.is_empty() || !p.tools.is_empty() || has_chats(p) || asks)
 }
 
 /// Whether plugin `p` is on and may read or write in the chats the user lets it. One that reads all chats has

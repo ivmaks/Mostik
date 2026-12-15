@@ -118,6 +118,7 @@ async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live)
         }
         *slot = Some(live.clone());
     }
+    super::plugins::note_connected(app);
     super::chats::learn_folders(app, generation, &live);
     // Another account than the one the plugins' data are of: they go first, as at a sign-out (an
     // expired session keeps them for the same account signing in again). Apart from connecting:
@@ -702,6 +703,9 @@ async fn connect_inner(
             };
             let title = mostik_core::notification_title(ch, peer_name.as_deref());
             sh.titles.insert(ch.id.0.clone(), title);
+            if !ch.organizations.is_empty() {
+                sh.chat_orgs.insert(ch.id.0.clone(), ch.organizations.clone());
+            }
         }
         sh.learn_names(&snapshot.users);
         sh.channels = snapshot.mention_channels();

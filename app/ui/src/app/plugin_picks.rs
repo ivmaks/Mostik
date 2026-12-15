@@ -147,10 +147,12 @@ pub(super) struct Part {
     pub chats: Vec<ChatId>,
 }
 
-/// What the boxes may give, the first side first.
+/// What the boxes do: what they may give, the first side first, and whether they take away what is given.
+/// Where an agent asks for more they do not, and what it has already is no matter of theirs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Boxes {
     pub sides: Vec<Side>,
+    pub take: bool,
 }
 
 /// A right picked, and for how many hours; none for no end.
@@ -523,6 +525,16 @@ impl Picks {
         stands.any(Stand::pressed)
     }
 
+    /// Whether a chat's box is checked: it is chosen, or where an agent asks, picked or with nothing left to pick.
+    pub(super) fn chat_checked(&self, held: &Held, sections: &Sections, id: &ChatId, boxes: &Boxes) -> bool {
+        if boxes.take {
+            return self.chosen(held, sections, id);
+        }
+        let stands = boxes.sides.iter().map(|s| self.chat_stand(held, sections, id, *s));
+        let lacks: Vec<Stand> = stands.filter(|s| *s != Stand::On).collect();
+        lacks.is_empty() || lacks.contains(&Stand::Picked)
+    }
+
     /// A press of a chat's box: what is picked is picked no more, else all it has goes, or the first that it
     /// has not is picked.
     pub(super) fn check_chat(&mut self, held: &Held, sections: &Sections, id: &ChatId, boxes: &Boxes) -> Press {
@@ -536,7 +548,7 @@ impl Picks {
         if let Some(what) = dropped {
             return what;
         }
-        if held.any(id) {
+        if boxes.take && held.any(id) {
             return Press::Take(Take {
                 chats: vec![id.clone()],
                 ..Take::default()
@@ -549,7 +561,17 @@ impl Picks {
     }
 
     /// Whether a section's box is checked, `None` for in part.
-    pub(super) fn part_checked(&self, held: &Held, sections: &Sections, part: &Part) -> Option<bool> {
+    pub(super) fn part_checked(&self, held: &Held, sections: &Sections, part: &Part, boxes: &Boxes) -> Option<bool> {
+        if !boxes.take {
+            let lacks = |id: &&ChatId| boxes.sides.iter().any(|s| held.chat(id, *s).is_none());
+            let open: Vec<&ChatId> = part.chats.iter().filter(lacks).collect();
+            let picked = open.iter().filter(|id| self.chat_checked(held, sections, id, boxes));
+            return match picked.count() {
+                n if n == open.len() => Some(!part.chats.is_empty()),
+                0 => Some(false),
+                _ => None,
+            };
+        }
         let stands = Side::BOTH.map(|s| self.part_stand(held, sections, part, s));
         if stands.iter().any(|s| s.pressed()) {
             Some(true)
@@ -573,9 +595,20 @@ impl Picks {
     /// A press of a section's box: what is picked is picked no more, else all it has goes, or the first that
     /// it has not is picked.
     pub(super) fn check_part(&mut self, held: &Held, sections: &Sections, part: &Part, boxes: &Boxes) -> Press {
-        if self.part_checked(held, sections, part) != Some(true) {
-            let side = boxes.sides.first().copied().unwrap_or(Side::Read);
-            return self.press_part(held, sections, part, side);
+        if self.part_checked(held, sections, part, boxes) != Some(true) {
+            if boxes.take {
+                let side = boxes.sides.first().copied().unwrap_or(Side::Read);
+                return self.press_part(held, sections, part, side);
+            }
+            let mut what = Press::Done;
+            for id in &part.chats {
+                if !self.chat_checked(held, sections, id, boxes)
+                    && self.check_chat(held, sections, id, boxes) == Press::Full
+                {
+                    what = Press::Full;
+                }
+            }
+            return what;
         }
         let mut dropped = None;
         for side in Side::BOTH {
@@ -588,7 +621,7 @@ impl Picks {
             return what;
         }
         let take = taken(held, part, None);
-        if take.chats.is_empty() && take.sections.is_empty() {
+        if !boxes.take || (take.chats.is_empty() && take.sections.is_empty()) {
             return Press::Done;
         }
         Press::Take(take)
@@ -653,6 +686,14 @@ mod tests {
     fn boxes() -> Boxes {
         Boxes {
             sides: Side::BOTH.to_vec(),
+            take: true,
+        }
+    }
+
+    fn asked(sides: &[Side]) -> Boxes {
+        Boxes {
+            sides: sides.to_vec(),
+            take: false,
         }
     }
 
@@ -825,12 +866,12 @@ mod tests {
         let mut p = Picks::default();
         p.press_chat(&held, &secs, &id("a"), Side::Read);
         assert_eq!(p.part_stand(&held, &secs, &own(), Side::Read), Stand::Some);
-        assert_eq!(p.part_checked(&held, &secs, &own()), None);
+        assert_eq!(p.part_checked(&held, &secs, &own(), &boxes()), None);
         assert_eq!(p.press_part(&held, &secs, &own(), Side::Read), Press::Done);
         // Its chats come with it, not by themselves.
         assert_eq!(p.count(), (0, 1));
         assert_eq!(p.chat_stand(&held, &secs, &id("b"), Side::Read), Stand::Picked);
-        assert_eq!(p.part_checked(&held, &secs, &own()), Some(true));
+        assert_eq!(p.part_checked(&held, &secs, &own(), &boxes()), Some(true));
         // Without one of them it is the others, each by itself.
         assert_eq!(p.press_chat(&held, &secs, &id("b"), Side::Read), Press::Done);
         assert_eq!(p.count(), (2, 0));
@@ -1081,12 +1122,46 @@ mod tests {
         let secs = sections();
         for part in [own(), part(&["a", "b", "c"])] {
             let mut p = Picks::default();
-            assert_eq!(p.part_checked(&held, &secs, &part), None);
+            assert_eq!(p.part_checked(&held, &secs, &part, &boxes()), None);
             assert_eq!(p.check_part(&held, &secs, &part, &boxes()), Press::Done);
-            assert_eq!(p.part_checked(&held, &secs, &part), Some(true));
+            assert_eq!(p.part_checked(&held, &secs, &part, &boxes()), Some(true));
             assert_eq!(p.check_part(&held, &secs, &part, &boxes()), Press::Done);
             assert!(p.is_empty());
         }
+    }
+
+    #[test]
+    fn where_an_agent_asks_the_boxes_are_of_what_it_lacks() {
+        let held = Held::of(
+            &[grant("a", ChatRight::Read, false), grant("b", ChatRight::Ask, false)],
+            &[],
+            0.0,
+        );
+        let (secs, writes) = (sections(), asked(&[Side::Write]));
+        let mut p = Picks::default();
+        // What it reads already is not picked to write in; where it writes there is nothing to pick.
+        assert!(!p.chat_checked(&held, &secs, &id("a"), &writes) && p.chat_checked(&held, &secs, &id("b"), &writes));
+        assert_eq!(p.check_chat(&held, &secs, &id("b"), &writes), Press::Done);
+        assert!(p.is_empty());
+        assert_eq!(p.check_chat(&held, &secs, &id("a"), &writes), Press::Done);
+        assert_eq!(p.chat_stand(&held, &secs, &id("a"), Side::Write), Stand::Picked);
+        assert!(p.chat_checked(&held, &secs, &id("a"), &writes));
+        let list = part(&["a", "b", "c"]);
+        assert_eq!(p.part_checked(&held, &secs, &list, &writes), None);
+        assert_eq!(p.check_part(&held, &secs, &list, &writes), Press::Done);
+        assert_eq!(
+            (p.count(), p.part_checked(&held, &secs, &list, &writes)),
+            ((2, 0), Some(true))
+        );
+        assert_eq!(p.check_part(&held, &secs, &list, &writes), Press::Done);
+        assert!(p.is_empty());
+        // Both asked: what it reads is picked to write in.
+        let both = asked(&Side::BOTH);
+        assert_eq!(p.check_part(&held, &secs, &list, &both), Press::Done);
+        assert_eq!(p.chat_stand(&held, &secs, &id("a"), Side::Write), Stand::Picked);
+        assert_eq!(p.chat_stand(&held, &secs, &id("b"), Side::Read), Stand::Picked);
+        assert_eq!(p.chat_stand(&held, &secs, &id("c"), Side::Write), Stand::Off);
+        assert_eq!(p.part_checked(&held, &secs, &part(&[]), &both), Some(false));
     }
 
     #[test]

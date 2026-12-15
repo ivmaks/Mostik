@@ -338,6 +338,13 @@ fn organizations_in(v: &Value, chat: &str) -> Option<Vec<u64>> {
     Some(u64_list(of.get("organization_ids")))
 }
 
+/// The organizations a history's chat (`Chats[0]`) tells, when it tells them: a `ChatInfo` without
+/// `OrganizationIds` says nothing of whose the chat is.
+fn history_organizations(chat: &Value) -> Option<Vec<u64>> {
+    let ids = chat.pointer("/ChatInfo/OrganizationIds")?;
+    ids.is_array().then(|| u64_list(Some(ids)))
+}
+
 /// Whether a `get_chats_info` chat gives the user the `change` right: they are its admin.
 fn may_change(c: &Value) -> bool {
     c.get("rights")
@@ -855,8 +862,9 @@ async fn refresh(app: &AppHandle, live: &Arc<Live>, chat: &str, mut orgs: Vec<u6
             if failed(&body) {
                 return Err("Telemost did not return the service chat".to_owned());
             }
-            let mut o = u64_list(c.pointer("/ChatInfo/OrganizationIds"));
-            let mut told = c.get("ChatInfo").is_some_and(Value::is_object);
+            let history_orgs = history_organizations(c);
+            let mut told = history_orgs.is_some();
+            let mut o = history_orgs.unwrap_or_default();
             // The alias is global in Telemost and its preview may lack the organizations: only a
             // member sees them. A chat found for an organization it does not belong to is a
             // look-alike: the client leaves it and never uses it.
@@ -864,8 +872,10 @@ async fn refresh(app: &AppHandle, live: &Arc<Live>, chat: &str, mut orgs: Vec<u6
                 let known = d.sets.iter().any(|s| s.set.chat_id.0 == chat);
                 (d.expected.get(chat).copied(), known)
             });
-            // Not used before that is known: asked for where the history does not tell.
-            if expected.is_some() && !known && !told {
+            // Not used before that is known, nor when the list of chats names other organizations
+            // than the expected one: asked for where the history does not tell.
+            let listed_other = expected.is_some_and(|org| !orgs.is_empty() && !orgs.contains(&org));
+            if expected.is_some() && (!known || listed_other) && !told {
                 let mut web = live.web.clone_light();
                 let info = web.rpc("get_chats_info", json!({ "chat_ids": [chat] })).await;
                 let orgs = info.map_err(|e| e.to_string()).map(|v| organizations_in(&v, chat))?;
@@ -1407,6 +1417,18 @@ mod tests {
         // Not told, or no such chat: not the same as none.
         assert_eq!(organizations_in(&info, "0/0/b"), None);
         assert_eq!(organizations_in(&info, "0/0/c"), None);
+        // A history's `ChatInfo` without the organizations says nothing of them either: the chat is
+        // asked about, not taken for another organization's.
+        assert_eq!(history_organizations(&json!({"ChatInfo": {"Name": "x"}})), None);
+        assert_eq!(history_organizations(&json!({})), None);
+        assert_eq!(
+            history_organizations(&json!({"ChatInfo": {"OrganizationIds": []}})),
+            Some(vec![])
+        );
+        assert_eq!(
+            history_organizations(&json!({"ChatInfo": {"OrganizationIds": [7]}})),
+            Some(vec![7])
+        );
         // Nor does such an answer, or one with another error, say anything of the chat.
         assert!(failed(&left) && failed(&json!({"ErrorInfos": [{"Message": "busy"}]})));
         assert!(!failed(

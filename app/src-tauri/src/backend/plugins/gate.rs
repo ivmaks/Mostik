@@ -1,5 +1,5 @@
 //! The gate every request plugins make to Telemost goes through. Telemost may hold an account that
-//! asks too much for a robot and block it, whoever asked: a slash command, a menu item, all
+//! asks too much for a robot and block it, whoever asked: a slash command, an agent over MCP, all
 //! plugins together. So the limit is Mostik's, one for the account, and no plugin can get past it:
 //! one request at a time, a pause after each, a budget for a minute, an hour and a day (the last
 //! two kept on disk, so a restart gives none back), and none at all for a while once Telemost says

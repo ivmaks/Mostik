@@ -86,6 +86,16 @@ pub(super) fn handle_incoming(
             if let LiveEvent::ChatRemoved { chat_id } = &ev {
                 super::plugins::forget_chat(app, &chat_id.0);
             }
+            if let LiveEvent::Upsert { message, author, .. } = &ev {
+                super::plugins::note_message(app, shared, generation, message, author.as_ref());
+            } else if let LiveEvent::Deleted {
+                chat_id,
+                ts,
+                thread_parent,
+            } = &ev
+            {
+                super::plugins::note_deleted(app, &chat_id.0, *ts, *thread_parent);
+            }
             // A call rings with a dialog in the main window and a ringtone instead of a notification.
             if let LiveEvent::Upsert { message, author, .. } = &ev {
                 match (&message.call, &ringing) {
@@ -145,7 +155,7 @@ pub(super) fn handle_incoming(
         }
         Incoming::Text(_) => {}
         Incoming::Closed => {
-            // What plugins read is read anew.
+            // What changes from now on is not heard of.
             super::plugins::note_closed(app);
             // What this connection saw, for the next one to notify of what came meanwhile. The
             // first drop counts: the connections of a storm that never got ready saw nothing.

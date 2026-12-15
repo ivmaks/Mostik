@@ -5,9 +5,10 @@ use mostik_core::{ChatId, Message, Timestamp, UnreadBadge, UserId};
 use mostik_ipc::cmd::{self, Command};
 pub use mostik_ipc::cmd::{PluginGive, ReplyRef, SearchFilter, SendOptions};
 pub use mostik_ipc::plugins::{
-    ActionDecl, AuditEntry, CatalogPlugin, ChatGrant, ChatRight, MAX_GRANT_CHATS, MAX_GRANT_HOURS, MAX_SECTIONS,
-    Permission, PluginEvent, PluginInfo, PluginsState, RequestsLimit, SectionGrant, SectionRef, Slash, cleaned,
-    may_read_all, slash,
+    AccessAsk, AccessHint, ActionDecl, AgentAsk, AnswerState, AuditEntry, CatalogPlugin, ChatGrant, ChatRight,
+    MAX_GRANT_CHATS, MAX_GRANT_HOURS, MAX_PREFIX, MAX_SECTIONS, Outgoing, OutgoingAnswer, Permission, PluginChat,
+    PluginEvent, PluginInfo, PluginPost, PluginTool, PluginToolParam, PluginsState, PostAuthor, PostPart,
+    RequestsLimit, SectionGrant, SectionRef, Slash, Writes, cleaned, may_read_all, slash,
 };
 pub use mostik_ipc::{
     Audience, Boot, CallAction, CallInfo, CallRequest, ChatDetails, DownloadProgress, Dropped, FoundMessages,
@@ -749,8 +750,13 @@ pub async fn remove_plugin(id: &str) -> Result<PluginsState, String> {
 
 /// Gives plugin `id` `rights` in `chats` and `sections` for `hours`, once the user agrees; returns the
 /// plugins.
-pub async fn grant_plugin_chats(id: &str, gives: Vec<PluginGive>) -> Result<PluginsState, String> {
-    let args = cmd::PluginGrantArgs { id: id.into(), gives };
+/// `ask`: the request of an agent it answers.
+pub async fn grant_plugin_chats(id: &str, gives: Vec<PluginGive>, ask: Option<u64>) -> Result<PluginsState, String> {
+    let args = cmd::PluginGrantArgs {
+        id: id.into(),
+        gives,
+        ask,
+    };
     call::<cmd::GrantPluginChats>(args).await
 }
 
@@ -782,6 +788,55 @@ pub async fn answer_plugin_section(id: &str, section: SectionRef, allow: bool) -
     call::<cmd::AnswerPluginSection>(args).await
 }
 
+/// Sets what goes before the messages of plugin `id`; returns the plugins.
+pub async fn set_plugin_prefix(id: &str, prefix: &str) -> Result<PluginsState, String> {
+    let args = cmd::PluginPrefixArgs {
+        id: id.into(),
+        prefix: prefix.into(),
+    };
+    call::<cmd::SetPluginPrefix>(args).await
+}
+
+/// Refuses request `number` of an agent for access; returns the plugins.
+pub async fn refuse_access(number: u64) -> Result<PluginsState, String> {
+    call::<cmd::RefuseAccess>(cmd::NumberArgs { number }).await
+}
+
+/// Puts away hint `number` at more chats for plugin `id`, about `chats`; returns the plugins.
+pub async fn dismiss_hint(id: String, number: u64, chats: Vec<ChatId>) -> Result<PluginsState, String> {
+    call::<cmd::DismissHint>(cmd::HintArgs { id, number, chats }).await
+}
+
+/// Lets the agent of question `number` in, or does not; returns the plugins.
+pub async fn answer_agent(number: u64, allow: bool) -> Result<PluginsState, String> {
+    call::<cmd::AnswerAgent>(cmd::LetInArgs { number, allow }).await
+}
+
+/// The user's word about message `number` an agent wrote; returns the plugins.
+pub async fn answer_outgoing(number: u64, answer: OutgoingAnswer) -> Result<PluginsState, String> {
+    call::<cmd::AnswerOutgoing>(cmd::OutgoingArgs { number, answer }).await
+}
+
+/// Ends the access of the AI agents let in to plugin `id`; returns the plugins.
+pub async fn disconnect_agents(id: &str) -> Result<PluginsState, String> {
+    call::<cmd::DisconnectAgents>(cmd::PluginIdArgs { id: id.into() }).await
+}
+
+/// Lets agents ask for access to plugin `id` again after a refusal; returns the plugins.
+pub async fn allow_agents(id: &str) -> Result<PluginsState, String> {
+    call::<cmd::AllowAgents>(cmd::PluginIdArgs { id: id.into() }).await
+}
+
+/// Turns the tools and prompts `keys` of plugin `id` on or off; returns the plugins.
+pub async fn set_plugin_tools(id: &str, keys: Vec<String>, on: bool) -> Result<PluginsState, String> {
+    let args = cmd::PluginToolsArgs {
+        id: id.into(),
+        keys,
+        on,
+    };
+    call::<cmd::SetPluginTools>(args).await
+}
+
 /// How many requests to Telemost all plugins together may make; returns the plugins.
 pub async fn set_requests_limit(limit: RequestsLimit) -> Result<PluginsState, String> {
     call::<cmd::SetRequestsLimit>(cmd::RequestsLimitArgs { limit }).await
@@ -801,6 +856,118 @@ pub async fn accept_plugins_list() -> Result<PluginsState, String> {
 /// The latest lines of the plugins' log, newest first.
 pub async fn plugin_audit() -> Result<Vec<AuditEntry>, String> {
     call::<cmd::PluginAudit>(()).await
+}
+
+/// Plugin `id`'s own chat.
+pub async fn plugin_chat(id: &str) -> Result<PluginChat, String> {
+    call::<cmd::PluginChat>(cmd::PluginIdArgs { id: id.into() }).await
+}
+
+/// Writes `text` in plugin `id`'s own chat, in its conversation `conversation` (a new one for none, of a plugin
+/// that asks agents): the plugin answers there. The chat after.
+pub async fn plugin_chat_send(id: &str, text: &str, conversation: Option<&str>) -> Result<PluginChat, String> {
+    let args = cmd::PluginChatSendArgs {
+        id: id.into(),
+        text: text.into(),
+        conversation: conversation.map(Into::into),
+    };
+    call::<cmd::PluginChatSend>(args).await
+}
+
+/// Stops the answer coming in conversation `conversation` of plugin `id`'s chat. The chat after.
+pub async fn plugin_chat_stop(id: &str, conversation: &str) -> Result<PluginChat, String> {
+    let args = cmd::ConversationArgs {
+        id: id.into(),
+        conversation: conversation.into(),
+    };
+    call::<cmd::PluginChatStop>(args).await
+}
+
+/// Closes conversation `conversation` of plugin `id`'s chat. The chat after.
+pub async fn plugin_chat_close(id: &str, conversation: &str) -> Result<PluginChat, String> {
+    let args = cmd::ConversationArgs {
+        id: id.into(),
+        conversation: conversation.into(),
+    };
+    call::<cmd::PluginChatClose>(args).await
+}
+
+/// The thread of answer `n` of `conversation`, the one it has when there is: its key.
+pub async fn plugin_chat_fork(id: &str, conversation: &str, n: u64) -> Result<String, String> {
+    let args = cmd::ForkArgs {
+        id: id.into(),
+        conversation: conversation.into(),
+        n,
+    };
+    call::<cmd::PluginChatFork>(args).await
+}
+
+/// The model of a conversation from its next answer; the agent's default for none. The chat after.
+pub async fn plugin_chat_model(id: &str, conversation: &str, model: Option<String>) -> Result<PluginChat, String> {
+    let args = cmd::ModelArgs {
+        id: id.into(),
+        conversation: conversation.into(),
+        model,
+    };
+    call::<cmd::PluginChatModel>(args).await
+}
+
+/// Stops an agent's answer for a chat's field.
+pub async fn stop_answer(turn: u64) -> Result<(), String> {
+    call::<cmd::StopAnswer>(cmd::TurnArgs { turn }).await
+}
+
+/// Forgets a program let in as the runner of agents: it asks again.
+pub async fn forget_runner(program: &str) -> Result<PluginsState, String> {
+    call::<cmd::ForgetRunner>(cmd::RunnerArgs {
+        program: program.into(),
+    })
+    .await
+}
+
+/// The user pressed button `action` of plugin `id`'s message `n` written at `ts`, as it was at revision `rev`;
+/// returns the chat after.
+pub async fn plugin_chat_press(id: &str, (n, ts, rev): (u64, u64, u64), action: &str) -> Result<PluginChat, String> {
+    let args = cmd::PluginChatPressArgs {
+        id: id.into(),
+        n,
+        ts,
+        rev,
+        action: action.into(),
+    };
+    call::<cmd::PluginChatPress>(args).await
+}
+
+/// The user saw plugin `id`'s chat up to message `n`; returns the plugins.
+pub async fn plugin_chat_read(id: &str, conversation: Option<&str>, n: u64) -> Result<PluginsState, String> {
+    let args = cmd::PluginChatReadArgs {
+        id: id.into(),
+        conversation: conversation.map(Into::into),
+        n,
+    };
+    call::<cmd::PluginChatRead>(args).await
+}
+
+/// Whether the new messages of plugin `id`'s chat notify; returns the plugins.
+pub async fn plugin_chat_mute(id: &str, muted: bool) -> Result<PluginsState, String> {
+    call::<cmd::PluginChatMute>(cmd::PluginChatMuteArgs { id: id.into(), muted }).await
+}
+
+pub async fn plugin_chat_agent(
+    id: &str,
+    profile: Option<String>,
+    model: Option<String>,
+) -> Result<PluginsState, String> {
+    call::<cmd::PluginChatAgent>(cmd::PluginChatAgentArgs {
+        id: id.into(),
+        profile,
+        model,
+    })
+    .await
+}
+
+pub async fn plugin_chat_keep(id: &str, days: u8) -> Result<PluginsState, String> {
+    call::<cmd::PluginChatKeep>(cmd::PluginChatKeepArgs { id: id.into(), days }).await
 }
 
 /// Runs the plugin command `text` (`/name args`) typed in `chat`, in the thread of `thread`, replying to

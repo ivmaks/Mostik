@@ -1254,6 +1254,11 @@ fn international_name(domain: &str) -> Result<Option<String>, String> {
         if unicode.split('.').any(mostik_plugin_api::mixed_scripts) {
             return Err("a host name that mixes alphabets".into());
         }
+        // Nor a sign, or what reads as one that ends a name: `yandex.ruノlogin.example` reads as
+        // `yandex.ru/login`.
+        if unicode.split('.').any(mostik_plugin_api::sign_in_label) {
+            return Err("a host name with a sign that reads as part of an address".into());
+        }
         // Nor a part written wholly in letters that read as Latin ones (`аррӏе.com`): the window
         // would show it as the name it imitates. Not under a top level of the same script (`.рф`),
         // where a name is not taken for a Latin one.

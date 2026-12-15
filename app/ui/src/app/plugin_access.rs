@@ -10,15 +10,18 @@ use leptos::prelude::*;
 use mostik_core::*;
 
 use crate::bridge::{
-    self, ChatRight, MAX_GRANT_CHATS, MAX_GRANT_HOURS, Permission, PluginGive, PluginInfo, SectionRef,
+    self, AccessAsk, ChatRight, MAX_GRANT_CHATS, MAX_GRANT_HOURS, MAX_PREFIX, Permission, PluginGive, PluginInfo,
+    SectionRef,
 };
 use crate::folders;
 use crate::i18n::tr;
 use crate::icons::{I, Icon};
+use crate::modal::Modal;
 use crate::time;
 
 use super::avatar::{Mark, kind_icon};
 use super::org::{current_org, in_current_org};
+use super::outgoing::settled;
 pub(super) use super::plugin_picks::there;
 use super::plugin_picks::{Boxes, Cell, Held, Part, Pick, Picks, Press, Sections, Side, Stand};
 use super::plugins::act;
@@ -176,14 +179,17 @@ enum Filter {
     All,
     /// Those the plugin has access to, or that are picked for it.
     Given,
+    /// Those an agent's search found something in, without access to them.
+    Hinted,
     Public,
     Private,
     Direct,
 }
 
 impl Filter {
-    const ALL: [Filter; 5] = [
+    const ALL: [Filter; 6] = [
         Filter::All,
+        Filter::Hinted,
         Filter::Given,
         Filter::Public,
         Filter::Private,
@@ -191,10 +197,11 @@ impl Filter {
     ];
 
     /// A channel, of which it is not known who may read it, is not a public one.
-    fn has(self, kind: Option<&ChatKind>, given: bool) -> bool {
+    fn has(self, kind: Option<&ChatKind>, given: bool, hinted: bool) -> bool {
         match self {
             Filter::All => true,
             Filter::Given => given,
+            Filter::Hinted => hinted,
             Filter::Public => matches!(kind, Some(ChatKind::Group { public: true })),
             Filter::Private => matches!(kind, Some(ChatKind::Group { public: false } | ChatKind::Broadcast)),
             Filter::Direct => matches!(kind, Some(ChatKind::Direct { .. } | ChatKind::Notes)),
@@ -205,6 +212,7 @@ impl Filter {
         match self {
             Filter::All => tr().chats_all,
             Filter::Given => tr().chats_given,
+            Filter::Hinted => tr().chats_hinted,
             Filter::Public => tr().chats_public,
             Filter::Private => tr().chats_private,
             Filter::Direct => tr().chats_direct,
@@ -212,7 +220,8 @@ impl Filter {
     }
 }
 
-/// Nothing is picked, and what is picked is for an hour at first: forever only when chosen.
+/// Nothing is picked, and what is picked is for an hour at first, on the page as in an agent's request:
+/// forever only when chosen.
 fn nothing() -> Picks {
     Picks::lasting(Some(HOURS[0]))
 }
@@ -286,6 +295,11 @@ struct Access {
     shut: RwSignal<BTreeSet<String>>,
     query: RwSignal<String>,
     filter: RwSignal<Filter>,
+    /// How many matches of an agent's search are in a chat the plugin may not read.
+    hints: Memo<BTreeMap<ChatId, u32>>,
+    /// The request of an agent the list is for: only what it asks is given, in chats, and nothing is taken
+    /// away.
+    ask: StoredValue<Option<AccessAsk>>,
 }
 
 impl Access {
@@ -294,19 +308,32 @@ impl Access {
             Side::Read => Permission::ReadChats,
             Side::Write => Permission::SendMessages,
         };
-        self.info
-            .with(|i| i.as_ref().is_some_and(|i| i.permissions.contains(&p)))
+        let asked = self.ask.with_value(|a| {
+            a.as_ref().is_none_or(|a| match side {
+                Side::Read => a.read,
+                Side::Write => a.write,
+            })
+        });
+        asked
+            && self
+                .info
+                .with(|i| i.as_ref().is_some_and(|i| i.permissions.contains(&p)))
+    }
+
+    fn asked(self) -> bool {
+        self.ask.with_value(Option::is_some)
     }
 
     fn boxes(self) -> Boxes {
         Boxes {
             sides: Side::BOTH.into_iter().filter(|s| self.may(*s)).collect(),
+            take: !self.asked(),
         }
     }
 
     /// What the buttons of a section are about: the section as such when all of it is shown.
     fn part(self, id: &str) -> Part {
-        let whole = !self.filtered.get();
+        let whole = !self.filtered.get() && !self.asked();
         let place = self.shown.with(|l| l.iter().find(|p| p.id == id).cloned());
         let Some(place) = place else { return Part::default() };
         // Those shown here: one shown elsewhere (starred) keeps what it has by itself.
@@ -338,11 +365,12 @@ impl Access {
             Of::Place(id) => self.part(id),
             Of::Chat(_) => Part::default(),
         };
+        let boxes = self.boxes();
         self.picks.with(|p| {
             self.held.with(|held| {
                 self.sections.with(|sections| match of {
-                    Of::Chat(id) => Some(p.chosen(held, sections, id)),
-                    Of::Place(_) => p.part_checked(held, sections, &part),
+                    Of::Chat(id) => Some(p.chat_checked(held, sections, id, &boxes)),
+                    Of::Place(_) => p.part_checked(held, sections, &part, &boxes),
                 })
             })
         })
@@ -367,6 +395,10 @@ impl Access {
             (Of::Place(_), Some(side)) => picks.press_part(&held, &sections, &part, side),
             (Of::Place(_), None) => picks.check_part(&held, &sections, &part, &boxes),
         };
+        // Nothing is taken away where an agent asks for more.
+        if self.asked() && matches!(what, Press::Take(_)) {
+            return;
+        }
         self.full.set(what == Press::Full);
         // What is picked next, when nothing is, is picked as at first.
         self.picks.set(match picks.is_empty() {
@@ -443,11 +475,12 @@ impl Access {
 
     fn give(self, gives: Vec<PluginGive>) {
         let id = self.id.get_value();
+        let ask = self.ask.with_value(|a| a.as_ref().map(|a| a.number));
         act(
             self.c,
             self.busy,
             self.error,
-            async move { bridge::grant_plugin_chats(&id, gives).await },
+            async move { bridge::grant_plugin_chats(&id, gives, ask).await },
             |_| {},
         );
     }
@@ -485,10 +518,12 @@ fn icon_of_place(id: &str, emoji: Option<String>) -> AnyView {
 
 /// The box of a row.
 fn check(a: Access, of: Of, label: String) -> impl IntoView {
-    let (on, part, pressed) = (of.clone(), of.clone(), of);
+    let (on, part, pressed, held) = (of.clone(), of.clone(), of.clone(), of);
     let checked = move || a.checked(&on) == Some(true);
+    // An agent's request takes nothing away: there the box of what is given already does nothing.
+    let given = move || a.asked() && a.boxes().sides.iter().all(|side| a.stand(&held, *side) == Stand::On);
     view! {
-        <input type="checkbox" aria-label=label prop:checked=checked.clone()
+        <input type="checkbox" aria-label=label prop:checked=checked.clone() prop:disabled=given
             prop:indeterminate=move || a.checked(&part).is_none()
             on:change=move |e| {
                 a.press(&pressed, None);
@@ -514,6 +549,7 @@ fn right_button(a: Access, of: Of, side: Side, name: String) -> impl IntoView {
         Side::Write => (tr().access_writes, tr().access_write_of(&name)),
     };
     let hint = move || match (stand.get(), cell.get()) {
+        (Stand::On, Some(cell)) if a.asked() => cell_text(&cell),
         (Stand::On, Some(cell)) => tr().access_on_hint(&cell_text(&cell)),
         (Stand::On, None) => tr().access_on_all_hint.to_owned(),
         (Stand::Picked, _) => tr().access_picked_hint.to_owned(),
@@ -548,7 +584,7 @@ fn right_button(a: Access, of: Of, side: Side, name: String) -> impl IntoView {
         let label = tr().access_terms_of(&label);
         let list = match (stand.get(), cell.get()) {
             // What comes with the section is as the section has it.
-            (Stand::On, Some(cell)) if !cell.by_section => {
+            (Stand::On, Some(cell)) if !a.asked() && !cell.by_section => {
                 let on_change = move |e: ev::Event| {
                     let pick = chosen(&e);
                     // It shows what is, and what is chosen once it is given.
@@ -570,7 +606,7 @@ fn right_button(a: Access, of: Of, side: Side, name: String) -> impl IntoView {
                 view! {
                     <select aria-label=label.clone() title=label disabled=move || a.busy.get() on:change=on_change>
                         <option value="now" prop:selected=true>{cell_text(&cell)}</option>
-                        {choices(side, none)}
+                        {choices(a, side, none)}
                     </select>
                 }
                 .into_any()
@@ -619,9 +655,10 @@ fn terms(right: ChatRight, now: Memo<Option<Pick>>) -> impl IntoView {
 }
 
 /// How long a right of `side` may be, and how it writes.
-fn choices(side: Side, now: Memo<Option<Pick>>) -> AnyView {
+fn choices(a: Access, side: Side, now: Memo<Option<Pick>>) -> AnyView {
     match side {
         Side::Read => terms(ChatRight::Read, now).into_any(),
+        Side::Write if a.asked() => terms(ChatRight::Ask, now).into_any(),
         Side::Write => view! {
             <optgroup label=tr().access_ask>{terms(ChatRight::Ask, now)}</optgroup>
             <optgroup label=tr().access_send>{terms(ChatRight::Send, now)}</optgroup>
@@ -650,17 +687,54 @@ fn picked_list(
     view! {
         <select class=class aria-label=label.clone() title=label disabled=move || a.busy.get() on:change=on_change>
             {move || pick.get().is_none().then(|| view! { <option value="" prop:selected=true>{tr().access_terms_mixed}</option> })}
-            {choices(side, pick)}
+            {choices(a, side, pick)}
         </select>
+    }
+}
+
+/// Where an agent asks for one right the box picks it, and a button would only say it again: beside the box,
+/// how long what is picked is for, or what is given already.
+fn term(a: Access, of: Of, side: Side, name: &str) -> impl IntoView + use<> {
+    let stand = {
+        let of = of.clone();
+        Memo::new(move |_| a.stand(&of, side))
+    };
+    let pick = {
+        let of = of.clone();
+        Memo::new(move |_| a.pick(&of, side))
+    };
+    let cell = {
+        let of = of.clone();
+        Memo::new(move |_| a.cell(&of, side))
+    };
+    let label = tr().access_terms_of(&match side {
+        Side::Read => tr().access_read_of(name),
+        Side::Write => tr().access_write_of(name),
+    });
+    let class = Some("pref-select access-term");
+    move || match stand.get() {
+        Stand::Picked => Some(picked_list(a, of.clone(), side, pick, label.clone(), class).into_any()),
+        Stand::On => cell.get().map(|cell| {
+            let icon = match cell.until_ms {
+                Some(_) => I::Clock,
+                None => I::Check,
+            };
+            view! { <span class="access-given"><Icon icon=icon size=12/>{cell_text(&cell)}</span> }.into_any()
+        }),
+        Stand::Off | Stand::Some => None,
     }
 }
 
 fn rights(a: Access, of: Of, name: &str) -> impl IntoView + use<> {
     let sides: Vec<Side> = Side::BOTH.into_iter().filter(|side| untrack(|| a.may(*side))).collect();
-    let inside = sides
-        .into_iter()
-        .map(|side| right_button(a, of.clone(), side, name.to_owned()))
-        .collect_view();
+    let inside = match sides[..] {
+        [side] if a.asked() => term(a, of, side, name).into_any(),
+        _ => sides
+            .into_iter()
+            .map(|side| right_button(a, of.clone(), side, name.to_owned()))
+            .collect_view()
+            .into_any(),
+    };
     view! { <span class="rights">{inside}</span> }
 }
 
@@ -674,6 +748,16 @@ fn note(a: Access, of: Of) -> impl IntoView {
     }
 }
 
+/// How many matches of an agent's search a chat has.
+fn hint_note(a: Access, id: ChatId) -> impl IntoView {
+    let found = Memo::new(move |_| a.hints.with(|h| h.get(&id).copied()));
+    move || {
+        found
+            .get()
+            .map(|n| view! { <small class="access-note">{tr().hint_found(n)}</small> })
+    }
+}
+
 fn chat_row(a: Access, line: Line) -> impl IntoView {
     let of = Of::Chat(line.id.clone());
     let icon = line.mark.as_ref().map(|m| kind_icon(m, 14));
@@ -682,7 +766,7 @@ fn chat_row(a: Access, line: Line) -> impl IntoView {
             <label class="access-name">
                 {check(a, of.clone(), line.title.clone())}
                 {icon.map(|i| view! { <span class="access-icon">{i}</span> })}
-                <span class="access-title">{line.title.clone()}{note(a, of.clone())}</span>
+                <span class="access-title">{line.title.clone()}{note(a, of.clone())}{hint_note(a, line.id)}</span>
             </label>
             {rights(a, of, &line.title)}
         </div>
@@ -757,6 +841,10 @@ fn PlaceView(a: Access, id: String) -> impl IntoView {
         })
     };
     let pending = move || {
+        // What an agent asks for is what is decided about there.
+        if a.asked() {
+            return None;
+        }
         let section = place.with(|p| p.as_ref().and_then(|p| p.section.clone()))?;
         let now = a.c.now.get();
         let n = a.info.with(|i| {
@@ -825,7 +913,8 @@ fn Bar(a: Access) -> impl IntoView {
         <div class="access-bar" role="group" aria-label=tr().access_give>
             <span class="access-count" aria-live="polite">{picked}</span>
             <span class="access-bar-actions">
-                <button class="btn small" on:click=cancel>{tr().cancel}</button>
+                // A request has its own answer for that.
+                {(!a.asked()).then(|| view! { <button class="btn small" on:click=cancel>{tr().cancel}</button> })}
                 <button class="btn primary small" disabled=move || a.busy.get() on:click=give>{tr().access_give}</button>
             </span>
             <Show when=move || many.get()>
@@ -844,7 +933,7 @@ fn Bar(a: Access) -> impl IntoView {
                             <option value=h.to_string() prop:selected=move || hours.get() == Some(Some(h))>{tr().hours(h)}</option>
                         }).collect_view()}
                     </select>
-                    <Show when=move || writes.get()>
+                    <Show when=move || writes.get() && !a.asked()>
                         <select class="pref-select" aria-label=tr().access_sending disabled=move || a.busy.get() on:change=move |e| match event_target_value(&e).as_str() {
                             "ask" => a.picks.update(|p| p.set_write(ChatRight::Ask)),
                             "send" => a.picks.update(|p| p.set_write(ChatRight::Send)),
@@ -863,8 +952,15 @@ fn Bar(a: Access) -> impl IntoView {
     }
 }
 
-/// What the list works with, for plugin `id`.
-fn access(id: String, info: Memo<Option<PluginInfo>>, busy: RwSignal<bool>, error: RwSignal<Option<String>>) -> Access {
+/// What the list works with, for plugin `id`; `ask` when it answers an agent's request, whose words it is
+/// searched for at first.
+fn access(
+    id: String,
+    info: Memo<Option<PluginInfo>>,
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    ask: Option<AccessAsk>,
+) -> Access {
     let c = ctx();
     let held = Memo::new(move |_| {
         // Every grant is gone once the session ends.
@@ -882,7 +978,22 @@ fn access(id: String, info: Memo<Option<PluginInfo>>, busy: RwSignal<bool>, erro
     let all =
         Memo::new(move |_| held.with(|h| info.with(|p| p.as_ref().map(|p| all_places(c, p, h)).unwrap_or_default())));
     let picks = RwSignal::new(nothing());
-    let query = RwSignal::new(String::new());
+    let hints = {
+        let id = id.clone();
+        Memo::new(move |_| {
+            c.plugins.with(|s| {
+                let of = s.hints.iter().filter(|h| h.plugin_id == id);
+                let chats = of.flat_map(|h| &h.chats).filter(|h| !reads(held, &h.chat_id));
+                let listed = |id: &ChatId| all.with(|l| l.iter().any(|p| p.chats.iter().any(|l| &l.id == id)));
+                chats
+                    .filter(|h| listed(&h.chat_id))
+                    .map(|h| (h.chat_id.clone(), h.found))
+                    .collect::<BTreeMap<_, _>>()
+            })
+        })
+    };
+    let first = ask.as_ref().map(|a| a.looking_for.clone()).unwrap_or_default();
+    let query = RwSignal::new(first.clone());
     let filter = RwSignal::new(Filter::All);
     let filtered = Signal::derive(move || filter.get() != Filter::All || query.with(|q| !q.trim().is_empty()));
     let shown = Memo::new(move |_| {
@@ -893,14 +1004,26 @@ fn access(id: String, info: Memo<Option<PluginInfo>>, busy: RwSignal<bool>, erro
             list.retain(|p| !p.chats.is_empty() || p.section.is_some());
             return list;
         }
-        let fits = |title: &str| title.to_lowercase().contains(&q);
+        // The agent's words are looked for one by one, until the user looks for something else.
+        let words = query.with(|q| (!first.is_empty() && *q == first).then(|| words(q)));
+        let fits = |title: &str| {
+            let title = title.to_lowercase();
+            match &words {
+                Some(words) => words.iter().any(|w| title.contains(w)),
+                None => title.contains(&q),
+            }
+        };
         // What is picked is there too, whatever the filter of those given.
         let given = |id: &ChatId| {
             filter != Filter::Given || held.with(|h| sections.with(|s| picks.with(|p| p.chosen(h, s, id))))
         };
+        // Those hinted at fit the agent's words, whatever they are called.
+        let hinted = |id: &ChatId| hints.with(|h| h.contains_key(id));
         for p in &mut list {
-            p.chats
-                .retain(|l| filter.has(l.mark.as_ref().map(|m| &m.kind), given(&l.id)) && fits(&l.title));
+            p.chats.retain(|l| {
+                filter.has(l.mark.as_ref().map(|m| &m.kind), given(&l.id), hinted(&l.id))
+                    && (fits(&l.title) || words.is_some() && hinted(&l.id))
+            });
         }
         list.retain(|p| !p.chats.is_empty());
         list
@@ -922,6 +1045,8 @@ fn access(id: String, info: Memo<Option<PluginInfo>>, busy: RwSignal<bool>, erro
         shut: RwSignal::new(BTreeSet::new()),
         query,
         filter,
+        hints,
+        ask: StoredValue::new(ask),
     };
     // Given, left or ended meanwhile: not picked any more.
     Effect::new(move |_| {
@@ -935,6 +1060,12 @@ fn access(id: String, info: Memo<Option<PluginInfo>>, busy: RwSignal<bool>, erro
                 true => nothing(),
                 false => left,
             });
+        }
+    });
+    // Nothing more to show there.
+    Effect::new(move |_| {
+        if filter.get() == Filter::Hinted && hints.with(BTreeMap::is_empty) && picks.with(Picks::is_empty) {
+            filter.set(Filter::All);
         }
     });
     // Those it has something in are open at first, or all where there are few chats.
@@ -953,6 +1084,29 @@ fn access(id: String, info: Memo<Option<PluginInfo>>, busy: RwSignal<bool>, erro
     a
 }
 
+/// Whether the plugin may read the chat.
+fn reads(held: Memo<Held>, id: &ChatId) -> bool {
+    held.with(|h| h.chat(id, Side::Read).is_some())
+}
+
+/// The words an agent looks for, as they are looked for in titles: without the ends of the long ones, which
+/// differ by their form, and those of one or two letters.
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|w| {
+            let n = w.chars().count();
+            let keep = match n {
+                0..=2 => return None,
+                3..=4 => n,
+                5 => 4,
+                _ => n - 2,
+            };
+            Some(w.chars().take(keep).collect())
+        })
+        .collect()
+}
+
 /// The search, the filters and the list.
 #[component]
 fn List(a: Access) -> impl IntoView {
@@ -963,10 +1117,11 @@ fn List(a: Access) -> impl IntoView {
                 0 => f.title().to_owned(),
                 n => format!("{} · {n}", f.title()),
             }),
+            Filter::Hinted => format!("{} · {}", f.title(), a.hints.with(BTreeMap::len)),
             _ => f.title().to_owned(),
         };
         view! {
-            <button class="btn small" aria-pressed=move || (a.filter.get() == f).to_string() on:click=move |_| a.filter.set(f)>
+            <button class="btn small" hidden=move || f == Filter::Hinted && a.hints.with(BTreeMap::is_empty) aria-pressed=move || (a.filter.get() == f).to_string() on:click=move |_| a.filter.set(f)>
                 {text}
             </button>
         }
@@ -974,8 +1129,9 @@ fn List(a: Access) -> impl IntoView {
     let nothing = move || {
         a.shown.with(Vec::is_empty).then(|| {
             let query = a.query.with(|q| !q.trim().is_empty());
-            let text = match query {
-                false if a.filter.get() == Filter::Given => tr().plugin_no_grants,
+            let text = match (a.asked(), query) {
+                (true, true) => tr().ask_none,
+                (false, false) if a.filter.get() == Filter::Given => tr().plugin_no_grants,
                 _ => tr().grant_no_chats,
             };
             view! { <p class="pref-hint flush">{text}</p> }
@@ -992,7 +1148,8 @@ fn List(a: Access) -> impl IntoView {
     }
 }
 
-/// The chats by the sections of the sidebar, each with what the plugin may do there.
+/// The chats by the sections of the sidebar, each with what the plugin may do there; and what goes before
+/// its messages.
 #[component]
 pub(super) fn PluginAccess(
     id: String,
@@ -1000,11 +1157,23 @@ pub(super) fn PluginAccess(
     busy: RwSignal<bool>,
     error: RwSignal<Option<String>>,
 ) -> impl IntoView {
-    let a = access(id, info, busy, error);
+    let c = ctx();
+    let a = access(id.clone(), info, busy, error, None);
+    let writes = Memo::new(move |_| a.may(Side::Write));
+    let top = NodeRef::<leptos::html::Div>::new();
+    // Opened from the hint: at the chats it is about.
+    Effect::new(move |_| {
+        let Some(el) = top.get() else { return };
+        if c.hinted.with(|h| h.as_deref() == Some(id.as_str())) {
+            c.hinted.set(None);
+            a.filter.set(Filter::Hinted);
+            request_animation_frame(move || el.scroll_into_view());
+        }
+    });
     view! {
         <h3 class="pref-h">{tr().plugin_chat_access}</h3>
         <p class="pref-hint flush">{tr().access_hint}</p>
-        <div class="access" class:busy=move || busy.get()>
+        <div class="access" class:busy=move || busy.get() node_ref=top>
             <List a=a/>
             {move || (!a.held.with(Held::is_empty)).then(|| view! {
                 <div class="pref-actions">
@@ -1015,6 +1184,102 @@ pub(super) fn PluginAccess(
                 <Bar a=a/>
             </Show>
         </div>
+        {move || writes.get().then(|| view! { <Prefix a=a/> })}
+    }
+}
+
+/// The request of an agent that waits first, when one does.
+pub(super) fn asked_first(c: Ctx) -> Option<AccessAsk> {
+    if c.phase.get() != Phase::Ready {
+        return None;
+    }
+    c.plugins.with(|s| s.asks.first().cloned())
+}
+
+/// An agent asks for access: what it looks for and why, in its words, and the list to pick from.
+#[component]
+pub(super) fn AskDialog(ask: AccessAsk) -> impl IntoView {
+    let c = ctx();
+    let (busy, error) = (RwSignal::new(false), RwSignal::new(None));
+    let id = ask.plugin_id.clone();
+    let info = {
+        let id = id.clone();
+        Memo::new(move |_| c.plugins.with(|s| s.plugins.iter().find(|p| p.id == id).cloned()))
+    };
+    let number = ask.number;
+    let a = access(id, info, busy, error, Some(ask.clone()));
+    // A message or an agent to let in shows over it.
+    let ready = settled(move || c.plugins.with(|s| !s.outgoing.is_empty() || s.agent_ask.is_some()));
+    let refuse = move |_| {
+        act(
+            c,
+            busy,
+            error,
+            async move { bridge::refuse_access(number).await },
+            |_| {},
+        )
+    };
+    let still = move || !ready.get();
+    view! {
+        <Modal class="outgoing-modal ask-modal" backdrop_class="ring-backdrop" holds=true alert=tr().ask_title>
+            <header><h2>{tr().ask_title}</h2></header>
+            <p class="outgoing-from">{tr().ask_from(&ask.client, &ask.plugin, ask.write)}</p>
+            <p class="muted">{tr().ask_why}</p>
+            <blockquote class="quote">{ask.why.clone()}</blockquote>
+            <p class="muted">{tr().ask_hint}</p>
+            <div class="access ask-access" inert=still>
+                <List a=a/>
+            </div>
+            <div inert=still>
+                <Show when=move || !a.picks.with(Picks::is_empty)>
+                    <Bar a=a/>
+                </Show>
+            </div>
+            {move || error.get().filter(|_| a.picks.with(Picks::is_empty)).map(|e| view! { <p class="access-warn">{e}</p> })}
+            <div class="modal-actions" on:keydown=|e: ev::KeyboardEvent| if e.key() == "Enter" { e.prevent_default() }>
+                <button class="btn" disabled=move || still() || busy.get() on:click=refuse>{tr().ask_refuse}</button>
+            </div>
+        </Modal>
+    }
+}
+
+/// What goes before each message the plugin sends, and how many it sent.
+#[component]
+fn Prefix(a: Access) -> impl IntoView {
+    let saved = Memo::new(move |_| {
+        a.info
+            .with(|p| p.as_ref().map(|p| p.prefix.clone()).unwrap_or_default())
+    });
+    let typed = RwSignal::new(saved.get_untracked());
+    Effect::new(move |_| typed.set(saved.get()));
+    let changed = move || typed.with(|t| t.trim() != saved.with(String::clone));
+    let save = move || {
+        if !changed() {
+            return;
+        }
+        let (id, prefix) = (a.id.get_value(), typed.get_untracked().trim().to_owned());
+        act(
+            a.c,
+            a.busy,
+            a.error,
+            async move { bridge::set_plugin_prefix(&id, &prefix).await },
+            |_| {},
+        );
+    };
+    let before = move || typed.with(|t| t.trim().to_owned());
+    let sent = move || a.c.plugins.with(|s| tr().sends_made(&s.requests));
+    view! {
+        <h3 class="pref-h">{tr().prefix_title}</h3>
+        <p class="pref-hint flush">{tr().prefix_hint}</p>
+        <div class="access-prefix">
+            <input class="text-input" aria-label=tr().prefix_label maxlength=MAX_PREFIX.to_string() spellcheck="false"
+                prop:value=move || typed.get() on:input=move |e| typed.set(event_target_value(&e))
+                on:keydown=move |e: ev::KeyboardEvent| if e.key() == "Enter" { save() }/>
+            <button class="btn small" disabled=move || a.busy.get() || !changed() on:click=move |_| save()>{tr().save}</button>
+        </div>
+        <div class="access-sample" role="note" aria-label=tr().prefix_as><b>{before}</b>" "<i>{tr().prefix_sample}</i></div>
+        {move || typed.with(|t| t.trim().is_empty()).then(|| view! { <p class="pref-hint flush">{tr().prefix_empty}</p> })}
+        <p class="pref-hint flush">{sent}</p>
     }
 }
 
@@ -1043,14 +1308,23 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_s_words_fit_their_other_forms() {
+        assert_eq!(words("Платежи, возвраты; PAY-12 по QA"), ["плате", "возвра", "pay"]);
+        assert!(words(" -, ").is_empty());
+        let title = "команда платежей";
+        assert!(words("платежи").iter().all(|w| title.contains(w.as_str())));
+    }
+
+    #[test]
     fn the_filters_tell_chats_apart() {
         let public = ChatKind::Group { public: true };
         let private = ChatKind::Group { public: false };
-        let has = |f: Filter, kind: Option<&ChatKind>| f.has(kind, false);
+        let has = |f: Filter, kind: Option<&ChatKind>| f.has(kind, false, false);
         assert!(has(Filter::Public, Some(&public)) && !has(Filter::Public, Some(&private)));
         assert!(has(Filter::Private, Some(&private)) && has(Filter::Private, Some(&ChatKind::Broadcast)));
-        assert!(has(Filter::Direct, Some(&ChatKind::Notes)) && !Filter::Direct.has(None, true));
-        assert!(Filter::Given.has(None, true) && !has(Filter::Given, Some(&public)));
+        assert!(has(Filter::Direct, Some(&ChatKind::Notes)) && !Filter::Direct.has(None, true, true));
+        assert!(Filter::Given.has(None, true, false) && !has(Filter::Given, Some(&public)));
+        assert!(Filter::Hinted.has(None, false, true) && !Filter::Hinted.has(Some(&public), true, false));
         assert!(has(Filter::All, None));
     }
 }

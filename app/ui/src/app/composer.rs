@@ -368,10 +368,11 @@ fn MessageField(thread: bool) -> impl IntoView {
         })
     });
     // A moment after what is offered changes: a press was on its way to what was there before.
+    // Not as an agent's answer grows: its text is not what a press goes to while it comes.
     let offers_still = RwSignal::new(true);
     Effect::new(
-        move |before: Option<(Vec<ops::Offer>, Option<leptos::leptos_dom::helpers::TimeoutHandle>)>| {
-            let now = offers.get();
+        move |before: Option<(Vec<OfferShown>, Option<leptos::leptos_dom::helpers::TimeoutHandle>)>| {
+            let now: Vec<OfferShown> = offers.with(|list| list.iter().map(offer_shown).collect());
             let (was, timer) = before.unwrap_or_default();
             if was == now {
                 return (now, timer);
@@ -493,13 +494,14 @@ fn MessageField(thread: bool) -> impl IntoView {
                     None => typed.clone(),
                 }
             }
-            ops::Slash::Escaped(rest) if ops::slash_escapes(c) => rest.to_owned(),
+            ops::Slash::Escaped(rest) if ops::slash_escapes(c, &typed) => rest.to_owned(),
             ops::Slash::Escaped(_) | ops::Slash::Text => typed.clone(),
         };
         let chat = c.current.get_untracked();
         let chat_for_draft = chat.clone();
         let thread_parent = parent();
         let sent_text = typed;
+        let field = sent_text.clone();
         let replying = reply.get_untracked();
         let options = bridge::SendOptions {
             silent: silent.get_untracked() && can_silent.get_untracked(),
@@ -515,7 +517,7 @@ fn MessageField(thread: bool) -> impl IntoView {
             // the field is free.
             let result = match (replying.clone(), with_files) {
                 (Some(r), true) if !text.is_empty() => {
-                    match ops::send(c, chat.clone(), text, thread_parent, Some(r), options).await {
+                    match ops::send(c, chat.clone(), text, &field, thread_parent, Some(r), options).await {
                         // The files go on from the reply: quietly, unmarked.
                         Ok(()) => ops::send_files(
                             c,
@@ -531,7 +533,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                     }
                 }
                 (_, true) => ops::send_files(c, chat, text, thread_parent, options),
-                (r, false) => ops::send(c, chat, text, thread_parent, r, options).await,
+                (r, false) => ops::send(c, chat, text, &field, thread_parent, r, options).await,
             };
             // The composer may be gone by now (the user left the chat view while files uploaded).
             sending.try_set(false);
@@ -675,10 +677,11 @@ fn MessageField(thread: bool) -> impl IntoView {
         <div class=if thread { "composer-wrap in-thread" } else { "composer-wrap" }>
             <div class="composer">
                 // Each by itself, made anew with its text: no press on one is another's.
+                // An agent's answer by its turn: the card stays as its text comes (#118).
                 <For each=move || offers.get()
-                    key=|o| (o.plugin_id.clone(), o.install, o.chat.clone(), o.thread, o.text.clone())
+                    key=|o| (o.plugin_id.clone(), o.install, o.chat.clone(), o.thread, o.answer.as_ref().map(|a| a.turn), o.answer.is_none().then(|| o.text.clone()))
                     let:o>
-                    <OfferBar offer=o still=offers_still insert=Callback::new(insert_offer)/>
+                    <OfferBar offer=o offers=offers still=offers_still insert=Callback::new(insert_offer)/>
                 </For>
                 {move || reply.get().map(|r| view! { <ReplyBar target=r/> })}
                 <Show when=move || !files().is_empty()>
@@ -841,7 +844,15 @@ fn MessageField(thread: bool) -> impl IntoView {
 /// Text a plugin offers for the field above it, as plain text with its line breaks: "Insert" puts
 /// it after what the field has, "Hide" lets it go. Never sent by itself.
 #[component]
-fn OfferBar(offer: ops::Offer, still: RwSignal<bool>, insert: Callback<ops::Offer>) -> impl IntoView {
+fn OfferBar(
+    offer: ops::Offer,
+    offers: Memo<Vec<ops::Offer>>,
+    still: RwSignal<bool>,
+    insert: Callback<ops::Offer>,
+) -> impl IntoView {
+    if offer.answer.is_some() {
+        return view! { <AnswerBar offer=offer offers=offers still=still insert=insert/> }.into_any();
+    }
     let c = ctx();
     let hide = offer.clone();
     let head = tr().plugin_offers(&offer.plugin);
@@ -868,6 +879,109 @@ fn OfferBar(offer: ops::Offer, still: RwSignal<bool>, insert: Callback<ops::Offe
             <div class="plugin-offer-text">{text}</div>
         </div>
     }
+    .into_any()
+}
+
+/// What of an offer a press goes to: of an agent's answer that still comes, not its text.
+type OfferShown = (String, u64, Option<u64>, Option<bridge::AnswerState>, Option<String>);
+
+fn offer_shown(o: &ops::Offer) -> OfferShown {
+    use bridge::AnswerState;
+    let state = o.answer.as_ref().map(|a| a.state);
+    let coming = matches!(state, Some(AnswerState::Going | AnswerState::Waiting));
+    let turn = o.answer.as_ref().map(|a| a.turn);
+    (
+        o.plugin_id.clone(),
+        o.install,
+        turn,
+        state,
+        (!coming).then(|| o.text.clone()),
+    )
+}
+
+/// An agent's answer for the field above it (`mostik_plugin_api::Effect::Ask` of a command), as it comes:
+/// "×" stops it while it comes; once it came, "Insert" puts it after what the field has. Never sent by itself.
+/// The card is of the answer's turn and follows it in `offers`: drawn once, not at each piece.
+#[component]
+fn AnswerBar(
+    offer: ops::Offer,
+    offers: Memo<Vec<ops::Offer>>,
+    still: RwSignal<bool>,
+    insert: Callback<ops::Offer>,
+) -> impl IntoView {
+    use bridge::AnswerState;
+    let c = ctx();
+    let Some(turn) = offer.answer.as_ref().map(|a| a.turn) else {
+        return ().into_any();
+    };
+    let first = offer.clone();
+    let live = Memo::new(move |_| {
+        offers
+            .with(|list| {
+                list.iter()
+                    .find(|o| o.answer.as_ref().is_some_and(|a| a.turn == turn))
+                    .cloned()
+            })
+            .unwrap_or_else(|| first.clone())
+    });
+    let answer = move || {
+        live.with(|o| o.answer.clone()).unwrap_or_else(|| ops::OfferAnswer {
+            turn,
+            agent: String::new(),
+            state: AnswerState::Lost,
+            why: None,
+        })
+    };
+    let coming = Memo::new(move |_| matches!(answer().state, AnswerState::Going | AnswerState::Waiting));
+    let head = move || tr().answer_head(&answer().agent, !coming.get());
+    let can_insert = move || !coming.get() && live.with(|o| !o.text.trim().is_empty());
+    // How long it is, as the bar shows only its start: what is inserted is all of it.
+    let size =
+        move || can_insert().then(|| live.with(|o| tr().offer_size(o.text.chars().count(), o.text.lines().count())));
+    let stop = move |_| {
+        spawn_local(async move {
+            if let Err(e) = bridge::stop_answer(turn).await {
+                leptos::logging::warn!("stop: {e}");
+            }
+        });
+    };
+    let hide = move |_| ops::drop_offer(c, &live.get_untracked());
+    let text = move || live.with(|o| o.text.clone());
+    let why = move || answer().why;
+    let icon = c.plugins.with_untracked(|s| {
+        s.plugins
+            .iter()
+            .find(|p| p.id == offer.plugin_id)
+            .and_then(|p| Some((p.icon.clone()?, p.icon_plain)))
+    });
+    view! {
+        <div class="plugin-offer agent-answer" class:coming=move || coming.get() aria-busy=move || coming.get().to_string()>
+            <div class="plugin-offer-head">
+                <span class="plugin-offer-from">{super::plugins::plugin_icon(icon.as_ref(), 16)}<span>{head}</span></span>
+                <span class="spacer"></span>
+                {move || size().map(|size| view! { <span class="plugin-offer-size">{size}</span> })}
+                {move || can_insert().then(|| view! {
+                    <button class="btn small" disabled=still on:mousedown=|e: ev::MouseEvent| e.prevent_default()
+                        on:click=move |_| insert.run(live.get_untracked())>{tr().offer_insert}</button>
+                })}
+                // Each its own: a press on "Stop" as the answer ends does not hide it.
+                {move || if coming.get() {
+                    view! {
+                        <button class="btn small" title=tr().answer_stop
+                            on:mousedown=|e: ev::MouseEvent| e.prevent_default() on:click=stop>{tr().answer_stop}</button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button class="btn small" title=tr().offer_hide
+                            on:mousedown=|e: ev::MouseEvent| e.prevent_default() on:click=hide>{tr().offer_hide}</button>
+                    }.into_any()
+                }}
+            </div>
+            <div class="plugin-offer-text">{text}</div>
+            {move || why().map(|w| view! { <div class="plugin-chat-error">{w}</div> })}
+        </div>
+    }
+    .into_any()
 }
 
 /// The largest picture shown as itself in the card of an attached file: a photo of many

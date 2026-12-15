@@ -13,6 +13,7 @@ mod clipboard;
 mod downloads;
 mod instance;
 mod login;
+mod mcp;
 mod ring;
 mod sound;
 #[cfg(target_os = "linux")]
@@ -42,6 +43,21 @@ fn open_from_notification(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.notification().on_action(move |performed| {
         if performed.action_id() != "tap" {
+            return;
+        }
+        // Of a plugin's own chat: that chat.
+        let plugin = performed
+            .notification()
+            .and_then(|n| n.extra().get("plugin")?.as_str().map(str::to_owned));
+        if let Some(plugin_id) = plugin {
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                show_main(&app);
+                let _ = app.emit(
+                    backend::plugins::PLUGINS_EVENT,
+                    mostik_ipc::plugins::PluginEvent::OpenChat { plugin_id },
+                );
+            });
             return;
         }
         let Some(target) = performed.notification().and_then(|n| backend::open_target(n.extra())) else {
@@ -250,6 +266,10 @@ fn main() {
     if let Some(code) = voice::child_main() {
         std::process::exit(code);
     }
+    // Started by an AI agent as its bridge to the plugins' tools (see mcp.rs): no app either.
+    if let Some(code) = mcp::child_main() {
+        std::process::exit(code);
+    }
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();
@@ -400,6 +420,7 @@ fn main() {
             call::cleanup(app.handle());
             backend::plugins::watch_throttle(app.handle());
             backend::plugins::catalog::start(app.handle());
+            backend::plugins::chat::start_scheduler(app.handle());
             update::start(app.handle());
             Ok(())
         })
@@ -480,12 +501,33 @@ fn main() {
             backend::plugins::access::grant_plugin_chats,
             backend::plugins::access::revoke_plugin_chats,
             backend::plugins::access::answer_plugin_section,
+            backend::plugins::sends::set_plugin_prefix,
+            backend::plugins::sends::answer_outgoing,
+            backend::plugins::asks::refuse_access,
+            backend::plugins::agents::answer_agent,
+            backend::plugins::hints::dismiss_hint,
+            backend::plugins::set_plugin_tools,
+            backend::plugins::disconnect_agents,
+            backend::plugins::allow_agents,
             backend::plugins::set_requests_limit,
             backend::plugins::disable_all_plugins,
             backend::plugins::accept_plugins_list,
             backend::plugins::plugin_audit,
             backend::plugins::run_plugin_command,
             backend::plugins::run_plugin_action,
+            backend::plugins::chat::plugin_chat,
+            backend::plugins::chat::plugin_chat_send,
+            backend::plugins::chat::plugin_chat_press,
+            backend::plugins::chat::plugin_chat_read,
+            backend::plugins::chat::plugin_chat_mute,
+            backend::plugins::chat::plugin_chat_keep,
+            backend::plugins::chat::plugin_chat_agent,
+            backend::plugins::chat::conversations::plugin_chat_stop,
+            backend::plugins::chat::conversations::plugin_chat_close,
+            backend::plugins::chat::conversations::plugin_chat_fork,
+            backend::plugins::chat::conversations::plugin_chat_model,
+            backend::plugins::talk::stop_answer,
+            backend::plugins::talk::forget_runner,
             update::update_status,
             update::install_update,
             update::set_auto_update,
@@ -507,6 +549,7 @@ fn main() {
             // The call browser and its profile with the session cookies go with the app.
             if let tauri::RunEvent::Exit = event {
                 instance::release();
+                backend::plugins::agents::release(app);
                 window_size::write(app);
                 call::shutdown(app);
                 #[cfg(target_os = "linux")]

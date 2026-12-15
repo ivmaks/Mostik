@@ -27,12 +27,37 @@ pub struct Offer {
     /// The parent of the thread whose field it is for; `None` for the chat's own field.
     pub thread: Option<Timestamp>,
     pub text: String,
+    /// Of an agent's answer: the turn, the agent, what became of it so far, and why it failed.
+    pub answer: Option<OfferAnswer>,
+}
+
+/// An agent's answer above a field, as it comes (`PluginEvent::Answer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferAnswer {
+    pub turn: u64,
+    pub agent: String,
+    pub state: bridge::AnswerState,
+    pub why: Option<String>,
+}
+
+/// A piece of an agent's answer in a plugin's chat (`PluginEvent::Stream`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub plugin_id: String,
+    pub conversation: String,
+    pub n: u64,
+    pub from: u32,
+    pub text: String,
 }
 
 thread_local! {
     /// How many changes of the plugins came as events: a list asked for before one of them is
     /// older than it.
     static CHANGES: Cell<u64> = const { Cell::new(0) };
+    /// The answers for fields that ended or were dismissed: a late piece of one brings no card back.
+    static ENDED: std::cell::RefCell<std::collections::BTreeSet<u64>> = const {
+        std::cell::RefCell::new(std::collections::BTreeSet::new())
+    };
 }
 
 /// Asks the backend for the plugins; an event that comes meanwhile is newer than the answer.
@@ -75,6 +100,9 @@ pub fn plugin_event(c: Ctx, ev: PluginEvent) {
         }
         | PluginEvent::Notice {
             ref plugin_id, install, ..
+        }
+        | PluginEvent::Answer {
+            ref plugin_id, install, ..
         } if !c.plugins.with_untracked(|s| current(s, plugin_id, install))
             || c.phase.get_untracked() != crate::app::Phase::Ready => {}
         PluginEvent::Draft {
@@ -94,10 +122,87 @@ pub fn plugin_event(c: Ctx, ev: PluginEvent) {
                     chat: chat_id,
                     thread,
                     text,
+                    answer: None,
                 },
             )
         }),
+        PluginEvent::Answer {
+            plugin_id,
+            install,
+            plugin,
+            agent,
+            chat_id,
+            thread,
+            turn,
+            text,
+            state,
+            why,
+        } => {
+            let coming = matches!(state, bridge::AnswerState::Going | bridge::AnswerState::Waiting);
+            // Events come as they were sent: a piece sent before the end may come after it.
+            if ENDED.with(|e| e.borrow().contains(&turn)) {
+                return;
+            }
+            if !coming {
+                ENDED.with(|e| e.borrow_mut().insert(turn));
+            }
+            let new = Offer {
+                plugin,
+                plugin_id,
+                install,
+                chat: chat_id,
+                thread,
+                text,
+                answer: Some(OfferAnswer {
+                    turn,
+                    agent,
+                    state,
+                    why,
+                }),
+            };
+            c.offers.update(|list| {
+                // The same answer in its place.
+                match list
+                    .iter_mut()
+                    .find(|o| o.answer.as_ref().is_some_and(|a| a.turn == turn))
+                {
+                    Some(o) => *o = new,
+                    None if coming => offer(list, new),
+                    None => {}
+                }
+            });
+        }
+        // Only for the chat that is open: another one is read again when it opens.
+        PluginEvent::Stream {
+            plugin_id,
+            conversation,
+            n,
+            from,
+            text,
+        } => {
+            if c.plugin_chat.get_untracked().as_deref() == Some(plugin_id.as_str()) {
+                let piece = Piece {
+                    plugin_id,
+                    conversation,
+                    n,
+                    from,
+                    text,
+                };
+                c.plugin_stream.update(|q| q.push(piece));
+            }
+        }
         PluginEvent::Notice { plugin, text, .. } => c.notice.set(Some(tr().plugin_notice(&plugin, &text))),
+        // Only the chat open is read again: of another plugin's, nothing is shown.
+        PluginEvent::Chat { plugin_id } => {
+            if c.plugin_chat.get_untracked().as_deref() == Some(plugin_id.as_str()) {
+                c.plugin_chat_news.update(|n| *n += 1);
+            }
+        }
+        PluginEvent::OpenChat { plugin_id } => crate::app::open_plugin_chat(c, plugin_id),
+        PluginEvent::Sent { .. } if c.phase.get_untracked() != crate::app::Phase::Ready => {}
+        PluginEvent::Sent { plugin, client, title } => {
+            c.notice.set(Some(tr().agent_wrote(&client, &plugin, &title)));
+        }
     }
 }
 
@@ -125,15 +230,39 @@ fn keep_current(list: &mut Vec<Offer>, state: &bridge::PluginsState) {
     list.retain(|o| current(state, &o.plugin_id, o.install));
 }
 
-/// Takes away `offer`.
+/// The user takes the message an agent wrote into the field of its chat or thread, to change it and send
+/// it themselves: what they send is theirs, so without the words put before an agent's.
+pub fn take_outgoing(c: Ctx, m: bridge::Outgoing) {
+    // The field is under them.
+    c.prefs.set(false);
+    crate::ops::open_chat(c, m.chat_id.clone());
+    if let Some(parent) = m.thread {
+        crate::ops::open_thread(c, parent);
+    }
+    let new = Offer {
+        plugin: m.plugin,
+        plugin_id: m.plugin_id,
+        install: m.install,
+        chat: m.chat_id,
+        thread: m.thread,
+        text: m.body,
+        answer: None,
+    };
+    c.offers.update(|list| offer(list, new));
+}
+
+/// Takes away `offer`: of an answer, for good.
 pub fn drop_offer(c: Ctx, offer: &Offer) {
+    if let Some(a) = &offer.answer {
+        ENDED.with(|e| e.borrow_mut().insert(a.turn));
+    }
     c.offers.update(|list| list.retain(|o| o != offer));
 }
 
 /// What the field holds after `offer` goes in after its `field`: an offer that would make the
-/// field start with a `/command` gets a second `/`, so it goes as the text it shows instead of
-/// running a plugin (perhaps another one, with rights the offering plugin lacks); one that starts with
-/// more of them gets another, for the one taken off.
+/// field start with a `/word` gets a second `/`, so it never runs a plugin (perhaps another one,
+/// with rights the offering plugin lacks, or one installed after it went in); one that starts with
+/// more of them gets another. Where `word` is no plugin's command the field goes as it shows.
 pub fn with_offer(field: &str, offer: &str) -> String {
     let joined = crate::text_edit::append_text(field, offer);
     if matches!(slash(field), Slash::Text) && !matches!(slash(&joined), Slash::Text) {
@@ -143,19 +272,38 @@ pub fn with_offer(field: &str, offer: &str) -> String {
     joined
 }
 
-/// Whether a `/word` may be a plugin's command, and so `//word` stands for a text that starts with `/`: where
-/// there are no plugins every text goes as it is written.
-pub fn slash_escapes(c: Ctx) -> bool {
-    !c.plugins_known.get_untracked()
-        || c.plugins
-            .with_untracked(|p| !p.plugins.is_empty() || p.changed_outside || p.problem.is_some())
+/// The word after the `/` (or the `//`, `///` …) `text` starts with, when it is one a command may be
+/// named by.
+fn slash_word(text: &str) -> Option<&str> {
+    match slash(text) {
+        Slash::Command(name, _) => Some(name),
+        Slash::Escaped(rest) => rest.trim_start_matches('/').split(char::is_whitespace).next(),
+        Slash::Text => None,
+    }
 }
 
-/// `text` as a field holds it for it to go as it is.
-pub fn escaped(text: &str) -> String {
-    match slash(text) {
-        Slash::Text => text.to_owned(),
-        Slash::Command(..) | Slash::Escaped(_) => {
+/// Whether `/name` may be a plugin's command: one of an installed plugin (on or off), or any word
+/// while nobody knows which are (the plugins are not known yet, or their list did not read).
+pub fn is_command(c: Ctx, name: &str) -> bool {
+    !c.plugins_known.get_untracked()
+        || c.plugins
+            .with_untracked(|p| p.changed_outside || p.problem.is_some() || p.command_plugin(name).is_some())
+}
+
+/// Whether `text`, which starts with `//word` (or more slashes), stands for the text with one `/`
+/// less: only when `/word` would be a plugin's command. Any other text goes as it is written, so
+/// `//todo` stays `//todo` where no plugin has a `todo` command.
+pub fn slash_escapes(c: Ctx, text: &str) -> bool {
+    matches!(slash(text), Slash::Escaped(_)) && slash_word(text).is_some_and(|name| is_command(c, name))
+}
+
+/// `text` as a field holds it for it to go as it is, where the word after its `/` is a command
+/// (`command`).
+pub fn escaped(text: &str, command: impl Fn(&str) -> bool) -> String {
+    match slash_word(text) {
+        Some(name) if !command(name) => text.to_owned(),
+        None => text.to_owned(),
+        Some(_) => {
             let at = text.len() - text.trim_start().len();
             format!("{}/{}", &text[..at], &text[at..])
         }
@@ -184,6 +332,7 @@ mod tests {
             chat: ChatId(chat.into()),
             thread,
             text: text.into(),
+            answer: None,
         }
     }
 
@@ -255,11 +404,16 @@ mod tests {
             "",
             " ",
         ] {
-            match slash(&escaped(text)) {
+            match slash(&escaped(text, |_| true)) {
                 Slash::Escaped(rest) => assert_eq!(rest, text.trim_start()),
-                Slash::Text => assert_eq!(escaped(text), text),
+                Slash::Text => assert_eq!(escaped(text, |_| true), text),
                 Slash::Command(..) => panic!("{text}"),
             }
+            // Where the word is no plugin's command, the text is left as it is.
+            assert_eq!(escaped(text, |_| false), text);
         }
+        assert_eq!(escaped("/todo x", |n| n == "echo"), "/todo x");
+        assert_eq!(escaped("/echo x", |n| n == "echo"), "//echo x");
+        assert_eq!(escaped("//echo x", |n| n == "echo"), "///echo x");
     }
 }
