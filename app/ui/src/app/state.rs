@@ -115,6 +115,8 @@ pub struct Ctx {
     pub profile: RwSignal<Option<UserId>>,
     pub profiles: RwSignal<std::collections::HashMap<UserId, UserProfile>>,
     pub pref_tab: RwSignal<PrefTab>,
+    /// The plugin whose page Preferences open at, with the chats that may be of use to its agent.
+    pub hinted: RwSignal<Option<String>>,
     /// Widths the user drags with the mouse (as in Slack), in pixels.
     pub sidebar_w: RwSignal<f64>,
     pub thread_w: RwSignal<f64>,
@@ -170,6 +172,19 @@ pub struct Ctx {
     pub voice: RwSignal<Option<super::voice::VoiceNow>>,
     /// Ticks while a voice message plays, to move its player on.
     pub voice_clock: RwSignal<f64>,
+    /// The installed plugins, as the backend last told.
+    pub plugins: RwSignal<bridge::PluginsState>,
+    /// The plugin whose own chat [`ViewMode::PluginChat`] shows, and how many times a plugin's chat
+    /// changed: what shows one reads it again.
+    pub plugin_chat: RwSignal<Option<String>>,
+    pub plugin_chat_news: RwSignal<u64>,
+    /// The pieces of agents' answers come for the plugin chat that is open, for it to take.
+    pub plugin_stream: RwSignal<Vec<crate::ops::Piece>>,
+    /// The backend has told the plugins (always so in the browser demo, which has none): until
+    /// then a `/command` is not sent as text, it may be a plugin's.
+    pub plugins_known: RwSignal<bool>,
+    /// Texts plugins offer for the message fields, at most one per field and plugin; in memory only.
+    pub offers: RwSignal<Vec<crate::ops::Offer>>,
 }
 
 /// A stretch of a chat's history away from its latest messages, opened by a jump to a date (see
@@ -423,12 +438,14 @@ pub enum ViewMode {
     Threads,
     /// "Mentions & reactions", like Activity in Slack.
     Activity,
+    /// A plugin's own chat ([`Ctx::plugin_chat`]): Mostik's, not Telemost's.
+    PluginChat,
 }
 
 impl ViewMode {
-    /// A page of the home view in place of a chat: "Threads" or "Drafts & sent".
+    /// A page of the home view in place of a chat: "Threads", "Drafts & sent" or a plugin's chat.
     pub fn is_home_page(self) -> bool {
-        matches!(self, ViewMode::Drafts | ViewMode::Threads)
+        matches!(self, ViewMode::Drafts | ViewMode::Threads | ViewMode::PluginChat)
     }
 }
 

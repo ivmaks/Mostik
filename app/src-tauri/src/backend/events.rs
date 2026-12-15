@@ -69,6 +69,11 @@ pub(super) fn handle_incoming(
             let Some(ev) = convert::from_push(&body, me.as_ref()) else {
                 return;
             };
+            if let LiveEvent::Upsert { message, .. } = &ev {
+                super::plugins::note_change(app, &message.chat_id.0);
+            } else if let LiveEvent::Deleted { chat_id, .. } | LiveEvent::Reactions { chat_id, .. } = &ev {
+                super::plugins::note_change(app, &chat_id.0);
+            }
             if service::swallows(app, shared, &ev) {
                 return;
             }
@@ -77,6 +82,19 @@ pub(super) fn handle_incoming(
             }
             if !sync_shared(app, shared, &ev) {
                 return;
+            }
+            if let LiveEvent::ChatRemoved { chat_id } = &ev {
+                super::plugins::forget_chat(app, &chat_id.0);
+            }
+            if let LiveEvent::Upsert { message, author, .. } = &ev {
+                super::plugins::note_message(app, shared, generation, message, author.as_ref());
+            } else if let LiveEvent::Deleted {
+                chat_id,
+                ts,
+                thread_parent,
+            } = &ev
+            {
+                super::plugins::note_deleted(app, &chat_id.0, *ts, *thread_parent);
             }
             // A call rings with a dialog in the main window and a ringtone instead of a notification.
             if let LiveEvent::Upsert { message, author, .. } = &ev {
@@ -137,6 +155,8 @@ pub(super) fn handle_incoming(
         }
         Incoming::Text(_) => {}
         Incoming::Closed => {
+            // What changes from now on is not heard of.
+            super::plugins::note_closed(app);
             // What this connection saw, for the next one to notify of what came meanwhile. The
             // first drop counts: the connections of a storm that never got ready saw nothing.
             if let Ok(sh) = shared.lock()
@@ -185,9 +205,10 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
             ..
         } => {
             // Direct chats are titled by the person, not by the chat name.
-            if chat_id.0.contains('/')
+            if !chat_id.is_personal()
                 && let Some(title) = sh.titles.get_mut(&chat_id.0)
             {
+                // Only the new name is at hand, no `Chat`: its title is the group label.
                 let old = std::mem::replace(title, mostik_core::group_label(name));
                 if let Some(c) = sh.channels.iter_mut().find(|c| mostik_core::group_label(c) == old) {
                     *c = name.clone();
@@ -228,6 +249,11 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
         }
         LiveEvent::Paused { pause } => {
             sh.paused = *pause;
+            true
+        }
+        LiveEvent::Folders { folders } => {
+            let before = sh.folders.replace(folders.clone());
+            super::plugins::note_folders(app, before.as_deref(), folders);
             true
         }
         _ => true,
@@ -287,26 +313,36 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
     if let Some((chat, _)) = &fetched
         && service::is_service_chat(chat)
     {
-        if let Ok(mut sh) = shared.lock() {
-            sh.pending.remove(&chat_id);
+        // Only a service chat the user made or the organization's alias leads to: a look-alike
+        // someone added the user to shows as an ordinary chat.
+        // Asked over the connection the chat came on: not a newer one's, which may be another
+        // account's.
+        let vouched = match live(&state).await {
+            Ok(live) if Arc::ptr_eq(&live.shared, &shared) => service::vouched_new(&app, &live, chat).await,
+            _ => false,
+        };
+        if vouched {
+            if let Ok(mut sh) = shared.lock() {
+                sh.pending.remove(&chat_id);
+            }
+            service::adopt(&app, &shared, chat);
+            return;
         }
-        service::adopt(&app, &shared, chat);
-        return;
     }
     let held = {
         let Ok(mut sh) = shared.lock() else { return };
         let held = sh.pending.remove(&chat_id).unwrap_or_default();
         match fetched {
             Some((chat, users)) => {
-                let title = match &chat.kind {
+                let peer_name = match &chat.kind {
                     ChatKind::Direct { peer } => users
                         .iter()
                         .find(|u| &u.id == peer)
                         .map(|u| u.display_name.clone())
-                        .or_else(|| sh.names.get(&peer.0).cloned())
-                        .unwrap_or_default(),
-                    _ => mostik_core::group_label(&chat.name),
+                        .or_else(|| sh.names.get(&peer.0).cloned()),
+                    _ => None,
                 };
+                let title = mostik_core::notification_title(&chat, peer_name.as_deref());
                 sh.note_chat(&chat, title);
                 sh.learn_names(&users);
                 let section = chat.home_section().to_owned();
@@ -323,6 +359,8 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
         }
         held
     };
+    // It may be in a section a plugin has access to.
+    super::plugins::note_chat(&app);
     for ev in held {
         if let LiveEvent::Upsert {
             message,

@@ -24,6 +24,8 @@ test = false
 selftest = []
 
 [build-dependencies]
+# The command list for the app's permissions (see build.rs).
+mostik-ipc.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -37,7 +39,12 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "wi
 mime_guess = "2"
 mostik-core.workspace = true
 mostik-ipc.workspace = true
+mostik-plugin-api = { workspace = true, features = ["places"] }
+mostik-plugin-host.workspace = true
 mostik-yandex.workspace = true
+# The bridge AI agents start to reach plugins' tools over MCP (see mcp.rs): the protocol's official
+# SDK, both generations of it. Its majors come often, so a minor is taken on purpose.
+rmcp = { version = "~3.12", default-features = false, features = ["server", "transport-io"] }
 # Notification sounds, played here rather than in the webview: WebKitGTK plays audio through
 # GStreamer, which the AppImage does not carry, and may hold back audio of a hidden window.
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav"] }
@@ -48,6 +55,17 @@ ogg = "0.9"
 opus-rs = "=0.1.42"
 serde.workspace = true
 serde_json.workspace = true
+# Plugins: the hash of a module and of a plugin's ID (its directory), and the chat IDs a plugin
+# sees, keyed per plugin (HMAC with a random key); the picture of a plugin as the page gets it.
+# Already in the tree.
+base64 = "0.22"
+getrandom = "0.3"
+hmac = "0.12"
+# The catalog of plugins: read with the TLS setup of mostik-yandex (`net::http_tls`), its signature
+# checked as a plugin's is (already in the tree through mostik-plugin-host).
+minisign-verify = "0.3"
+reqwest = "0.13"
+sha2 = "0.10"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
@@ -55,7 +73,16 @@ tauri-plugin-notification = "2"
 # and rustls then panics without a process default. reqwest is shared with mostik-yandex, so the
 # updater uses the same rustls setup.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["system-proxy"] }
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+# Catalogs signed in the tests, with keys made there.
+minisign = "0.10"
+
+# The windows of two answers that plugins ask in; the dialog plugin shows its own by it. On Linux they are
+# GTK's (see window.rs).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # A second start shows the window of the running Mostik and exits (see instance.rs).
@@ -65,11 +92,18 @@ webview2-com = "0.39"
 windows-core = "0.62"
 # ShellExecuteW for links and saved files: `cmd /C start` would parse `&` in a link as a command separator.
 # The registry for the Windows version in a bug report. The clipboard for the call link (see clipboard.rs).
+# The pipe agents' bridges connect to, and whose processes they are (see mcp/pipe.rs); the time zone of
+# plugins' calls.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Security_Authorization",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -79,9 +113,13 @@ windows = { version = "0.62", features = [
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# fd setup for the DevTools pipe of the call browser; close-on-exec flags before the restart after an update.
+[target.'cfg(unix)'.dependencies]
+# fd setup for the DevTools pipe of the call browser; close-on-exec flags before the restart after an
+# update (Linux); plugin files opened without blocking on a pipe or following a link, the time zone of
+# plugins' calls (see plugins.rs).
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Same version as wry uses: needed to customise the WebKitGTK context menu.
 webkit2gtk = "=2.0.2"
 # Same version as tao uses: the clipboard for the call link (see clipboard.rs).

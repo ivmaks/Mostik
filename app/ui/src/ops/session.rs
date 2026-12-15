@@ -10,7 +10,6 @@ use crate::i18n::tr;
 
 use super::chats::{forget_fresh, jump_to_message, load_latest, open_chat};
 use super::events::handle_event;
-use super::learn_users;
 use super::people::refresh_presence;
 use super::snapshot::keep_known;
 use super::threads::{load_thread, load_threads};
@@ -18,6 +17,11 @@ use super::threads::{load_thread, load_threads};
 pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
     match boot {
         Ok(bridge::Boot::Ready { mut snapshot }) => {
+            // Another account than the one `localStorage` is of (a session expired and someone
+            // else signed in): its keys go and the page loads again, as at a sign-out.
+            if !same_owner(&snapshot.me.0) && window().location().reload().is_ok() {
+                return;
+            }
             super::events::apply_held_roles(&mut snapshot.chats);
             forget_gone_chats(c, &snapshot);
             // The chat open when Mostik closed, with its thread, if the user is still in it; else
@@ -35,6 +39,7 @@ pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
             c.online.set(true);
             refresh_presence(c);
             load_threads(c);
+            super::plugins::load_plugins(c);
             match open {
                 Some(crate::opened::Open { chat, thread }) => {
                     crate::opened::set_restoring(thread.is_some());
@@ -146,6 +151,46 @@ const DEVICE_KEYS: [&str; 3] = ["mostik.settings", "mostik.sidebar_w", "mostik.t
 /// reload.
 const SIGN_OUT_NOTE: &str = "mostik.sign_out_note";
 
+/// Which account the keys of `localStorage` are of.
+const OWNER_KEY: &str = "mostik.owner";
+
+/// Whether the keys of `localStorage` are of account `me` (an account not known yet takes them,
+/// one whose ID is not known, the stand-in `me`, changes nothing). For another account they go,
+/// all but the device's, and `me` is noted: `false` then, for the page to load again.
+fn same_owner(me: &str) -> bool {
+    let Some(storage) = crate::storage::local() else {
+        return true;
+    };
+    if me.len() < 16 {
+        return true;
+    }
+    match storage.get_item(OWNER_KEY).ok().flatten() {
+        Some(owner) if owner == me => true,
+        None => {
+            let _ = storage.set_item(OWNER_KEY, me);
+            true
+        }
+        Some(_) => {
+            forget_account_keys();
+            let _ = storage.set_item(OWNER_KEY, me);
+            false
+        }
+    }
+}
+
+/// Removes the account's keys from `localStorage`: all of Mostik's but the device's.
+fn forget_account_keys() {
+    if let Some(storage) = crate::storage::local() {
+        let keys: Vec<String> = (0..storage.length().unwrap_or(0))
+            .filter_map(|i| storage.key(i).ok().flatten())
+            .filter(|k| k.starts_with("mostik.") && !DEVICE_KEYS.contains(&k.as_str()))
+            .collect();
+        for key in keys {
+            let _ = storage.remove_item(&key);
+        }
+    }
+}
+
 /// "Sign out": the backend ends the Yandex ID session and clears what it kept; then the
 /// account's keys leave `localStorage` and the page loads again, so nothing of the account stays
 /// in memory either. The login screen shows any problem on the way.
@@ -153,15 +198,7 @@ pub fn sign_out(c: Ctx) {
     c.phase.set(Phase::Loading(tr().signing_out));
     spawn_local(async move {
         let problem = bridge::logout().await.err();
-        if let Some(storage) = crate::storage::local() {
-            let keys: Vec<String> = (0..storage.length().unwrap_or(0))
-                .filter_map(|i| storage.key(i).ok().flatten())
-                .filter(|k| k.starts_with("mostik.") && !DEVICE_KEYS.contains(&k.as_str()))
-                .collect();
-            for key in keys {
-                let _ = storage.remove_item(&key);
-            }
-        }
+        forget_account_keys();
         if let (Some(problem), Some(session)) = (&problem, window().session_storage().ok().flatten()) {
             let _ = session.set_item(SIGN_OUT_NOTE, problem);
         }
@@ -240,7 +277,14 @@ pub fn subscribe(c: Ctx) {
             c.ring.set(ring);
         }
         bridge::listen(bridge::SIGNED_OUT_EVENT, move |reason: String| {
+            // What plugins offered for the chats, and a notice of the session's, go with it.
+            c.offers.set(vec![]);
+            c.notice.set(None);
             c.phase.set(Phase::Login { reason: Some(reason) });
+        })
+        .await;
+        bridge::listen(bridge::PLUGINS_EVENT, move |ev: bridge::PluginEvent| {
+            super::plugins::plugin_event(c, ev)
         })
         .await;
         bridge::listen(bridge::SNAPSHOT_EVENT, move |snapshot: Snapshot| {
@@ -287,14 +331,12 @@ fn reconnected(c: Ctx, mut fresh: Snapshot) {
                 u.status = known.status.clone();
             }
         }
-        learn_users(&mut fresh, std::mem::take(&mut s.users));
+        fresh.learn_users(std::mem::take(&mut s.users));
         // A role change that came while the snapshot was on its way is newer than the snapshot's.
         super::events::apply_held_roles(&mut fresh.chats);
         for ch in &mut fresh.chats {
-            if let Some(known) = s.chat(&ch.id).and_then(|k| k.role)
-                && ch.role.is_none_or(|r| r.version < known.version)
-            {
-                ch.role = Some(known);
+            if let Some(known) = s.chat(&ch.id).and_then(|k| k.role) {
+                ch.keep_newer_role(known);
             }
         }
         let mut messages: Vec<Message> = fresh.messages.into_iter().map(|m| keep_known(m, &old)).collect();

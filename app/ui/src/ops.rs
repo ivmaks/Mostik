@@ -7,6 +7,7 @@ mod events;
 mod links;
 mod messages;
 mod people;
+mod plugins;
 mod session;
 mod sidebar;
 mod snapshot;
@@ -33,6 +34,10 @@ pub use messages::{
     toggle_reaction, typing, upload_progress,
 };
 pub use people::{expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
+pub use plugins::{
+    Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
+    take_outgoing, with_offer,
+};
 pub use session::{apply_boot, install_update, sign_out, subscribe};
 pub use sidebar::{change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star};
 pub use snapshot::add_channel;
@@ -43,7 +48,7 @@ pub use threads::load_threads;
 pub use threads::{open_followed_thread, open_thread};
 
 /// Shows an error in the error bar and the console.
-fn report(c: Ctx, e: String) {
+pub fn report(c: Ctx, e: String) {
     leptos::logging::warn!("{e}");
     c.error.set(Some(e));
 }
@@ -71,23 +76,6 @@ pub fn in_own_words(why: &str) -> String {
 /// Now, in the microseconds of message times.
 pub fn now_mcs() -> Timestamp {
     (js_sys::Date::now() * 1000.0) as Timestamp
-}
-
-/// Authors that came with a history page: new ones are added, a known one keeps its data and only
-/// gets what it lacked (a push may have brought the bare `From` without a photo).
-fn learn_users(s: &mut Snapshot, users: Vec<User>) {
-    for u in users {
-        match s.users.iter_mut().find(|x| x.id == u.id) {
-            Some(known) => {
-                if !known.has_name() && u.has_name() {
-                    known.display_name = u.display_name;
-                }
-                known.avatar = known.avatar.take().or(u.avatar);
-                known.title = known.title.take().or(u.title);
-            }
-            None => s.users.push(u),
-        }
-    }
 }
 
 /// A random number, for new ids.

@@ -5,6 +5,7 @@
 //! components read strings non-reactively via [`tr`].
 
 use mostik_core::{NotifyLevel, SystemNote, UserId};
+use mostik_ipc::plugins::Permission;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{SidebarFilter, SidebarSort};
@@ -199,6 +200,8 @@ pub struct Tr {
     /// "today" and "yesterday" inside a sentence: "today at 10:41".
     pub today_in_text: &'static str,
     pub yesterday_in_text: &'static str,
+    pub tomorrow_in_text: &'static str,
+    pub chat_left: &'static str,
     /// The day pill's menu, as in Slack: "Jump to…" and where to.
     pub jump_to: &'static str,
     pub jump_last_week: &'static str,
@@ -566,6 +569,177 @@ pub struct Tr {
     pub err_search: &'static str,
     pub only_admins_edit: &'static str,
     pub in_app_only_groups: &'static str,
+    // Plugins
+    pub p_plugins: &'static str,
+    pub plugins_hint: &'static str,
+    pub plugins_safe_mode: &'static str,
+    pub install_plugin: &'static str,
+    pub disable_all_plugins: &'static str,
+    pub no_plugins: &'static str,
+    pub catalog_title: &'static str,
+    pub catalog_hint: &'static str,
+    pub catalog_check: &'static str,
+    pub catalog_checking: &'static str,
+    pub catalog_empty: &'static str,
+    pub catalog_expired: &'static str,
+    pub catalog_install: &'static str,
+    pub catalog_installed: &'static str,
+    pub catalog_other: &'static str,
+    pub catalog_official: &'static str,
+    pub catalog_unfit: &'static str,
+    pub plugin_reviewed: &'static str,
+    pub badge_official: &'static str,
+    pub badge_reviewed: &'static str,
+    pub badge_unreviewed: &'static str,
+    pub unreviewed_hint: &'static str,
+    pub unreviewed_no_catalog: &'static str,
+    pub only_in_app_plugins: &'static str,
+    pub plugin_on: &'static str,
+    pub remove_plugin: &'static str,
+    pub plugin_can: &'static str,
+    pub plugin_facts: &'static str,
+    pub chats_public: &'static str,
+    pub chats_private: &'static str,
+    pub chats_direct: &'static str,
+    pub chats_all: &'static str,
+    pub access_rest: &'static str,
+    pub access_reads: &'static str,
+    pub access_writes: &'static str,
+    pub access_ask: &'static str,
+    pub access_send: &'static str,
+    pub access_forever: &'static str,
+    pub access_forever_short: &'static str,
+    pub access_leave_out: &'static str,
+    pub chats_given: &'static str,
+    pub access_unasked: &'static str,
+    pub access_terms_mixed: &'static str,
+    pub access_sending_mixed: &'static str,
+    pub access_all: &'static str,
+    pub access_whole: &'static str,
+    pub access_sending: &'static str,
+    pub access_give: &'static str,
+    pub access_on_all_hint: &'static str,
+    pub access_picked_hint: &'static str,
+    pub access_some_hint: &'static str,
+    pub access_off_hint: &'static str,
+    pub access_hint: &'static str,
+    pub prefix_title: &'static str,
+    pub prefix_hint: &'static str,
+    pub prefix_label: &'static str,
+    pub prefix_as: &'static str,
+    pub prefix_sample: &'static str,
+    pub prefix_empty: &'static str,
+    pub tool_asks: &'static str,
+    pub let_in_title: &'static str,
+    pub let_in_agent: &'static str,
+    pub let_in_plugin: &'static str,
+    pub let_in_program: &'static str,
+    pub let_in_unchecked: &'static str,
+    pub let_in_namesake: &'static str,
+    pub let_in_unknown: &'static str,
+    pub let_in_model: &'static str,
+    pub let_in_sends: &'static str,
+    pub let_in_hint: &'static str,
+    pub let_in_refuse: &'static str,
+    pub chats_hinted: &'static str,
+    pub hint_title: &'static str,
+    pub hint_note: &'static str,
+    pub hint_later: &'static str,
+    pub hint_pick: &'static str,
+    pub ask_title: &'static str,
+    pub ask_why: &'static str,
+    pub ask_hint: &'static str,
+    pub ask_refuse: &'static str,
+    pub ask_none: &'static str,
+    pub outgoing_title: &'static str,
+    pub outgoing_thread: &'static str,
+    pub outgoing_text: &'static str,
+    pub outgoing_hint: &'static str,
+    pub outgoing_drop: &'static str,
+    pub outgoing_take: &'static str,
+    pub outgoing_send: &'static str,
+    pub tool_sends: &'static str,
+    pub tool_drafts: &'static str,
+    pub outgoing_scroll: &'static str,
+    pub plugin_unsigned: &'static str,
+    pub plugins_unknown_commands: &'static str,
+    pub plugins_changed_outside: &'static str,
+    pub accept_plugins_list: &'static str,
+    pub plugins_changed_commands: &'static str,
+    pub plugin_commands: &'static str,
+    pub plugin_actions: &'static str,
+    pub plugin_chat_access: &'static str,
+    pub plugin_no_grants: &'static str,
+    pub revoke_access: &'static str,
+    pub grant_find_chat: &'static str,
+    pub grant_no_chats: &'static str,
+    pub grant_for: &'static str,
+    pub grant_allow: &'static str,
+    pub plugin_log: &'static str,
+    pub plugin_log_hint: &'static str,
+    pub plugin_log_empty: &'static str,
+    pub all_plugins: &'static str,
+    pub offer_insert: &'static str,
+    pub offer_hide: &'static str,
+    pub plugin_running: &'static str,
+    pub plugin_chat_note: &'static str,
+    pub plugin_chat_empty: &'static str,
+    pub plugin_chat_off: &'static str,
+    pub plugin_chat_to_message: &'static str,
+    pub plugin_chat_mute: &'static str,
+    pub conv_new: &'static str,
+    pub conv_close: &'static str,
+    pub conv_stop: &'static str,
+    pub conv_model_default: &'static str,
+    pub conv_waiting: &'static str,
+    pub conv_writing: &'static str,
+    pub conv_stopped: &'static str,
+    pub conv_lost: &'static str,
+    pub conv_empty: &'static str,
+    pub answer_stop: &'static str,
+    pub runner_title: &'static str,
+    pub runner_off: &'static str,
+    pub runner_hint: &'static str,
+    pub runner_start: &'static str,
+    pub runner_autostart: &'static str,
+    pub conv_keep: &'static str,
+    pub agent_model: &'static str,
+    pub agent_default: &'static str,
+    /// After a saved profile or model the runner no longer has.
+    pub agent_missing: &'static str,
+    /// No runner has told its profiles and models yet.
+    pub agent_lists_later: &'static str,
+    pub runner_forget: &'static str,
+    pub runner_let_in: &'static str,
+    pub plugin_chat_unmute: &'static str,
+    pub plugin_chats: &'static str,
+    pub err_plugin_command: &'static str,
+    pub err_plugin_action: &'static str,
+    pub plugins_not_known: &'static str,
+    pub plugin_settings_hint: &'static str,
+    pub plugin_settings_gone: &'static str,
+    pub plugin_switches: &'static str,
+    pub plugin_open_page: &'static str,
+    pub tools_title: &'static str,
+    pub tools_hint: &'static str,
+    pub tools_all_on: &'static str,
+    pub tool_more: &'static str,
+    pub tool_params: &'static str,
+    pub tool_required: &'static str,
+    pub prompts_title: &'static str,
+    pub prompts_hint: &'static str,
+    pub prompt_text: &'static str,
+    pub agents_connect: &'static str,
+    pub agents_hint: &'static str,
+    pub agents_command: &'static str,
+    pub agents_now: &'static str,
+    pub agents_none: &'static str,
+    pub agents_not_here: &'static str,
+    pub agents_disconnect: &'static str,
+    pub agents_may_ask: &'static str,
+    pub requests_title: &'static str,
+    pub requests_hint: &'static str,
+    pub command_copied: &'static str,
 }
 
 /// Russian strings.
@@ -711,6 +885,8 @@ pub static RU: Tr = Tr {
     yesterday: "Вчера",
     today_in_text: "сегодня",
     yesterday_in_text: "вчера",
+    tomorrow_in_text: "завтра",
+    chat_left: "чат, которого больше нет в списке",
     jump_to: "Перейти к…",
     jump_last_week: "Неделю назад",
     jump_last_month: "Месяц назад",
@@ -837,7 +1013,7 @@ pub static RU: Tr = Tr {
     emoji_offline: "Кастомные emoji работают только в приложении.",
     unknown_custom_emoji: "Удалённый emoji",
     p_auto_update: "Проверять обновления автоматически",
-    p_auto_update_hint: "Мостик проверяет релизы на GitHub при запуске и раз в 4 часа и показывает кнопку «Обновить» в верхней панели. Без вашего клика ничего не устанавливается.",
+    p_auto_update_hint: "Мостик проверяет релизы на GitHub при запуске и раз в 4 часа и показывает кнопку «Обновить» в верхней панели. Если установлены плагины, он проверяет и каталог плагинов, а их обновления появляются в «Настройки» > «Плагины». Без вашего клика ничего не устанавливается.",
     update_unsupported: "Обновлять себя умеют только AppImage, версия из установщика для Windows и приложение для macOS.",
     up_to_date: "У вас последняя версия.",
     check_updates: "Проверить обновления",
@@ -1084,6 +1260,175 @@ pub static RU: Tr = Tr {
     err_search: "Не удалось найти людей",
     only_admins_edit: "Менять название и участников могут только администраторы.",
     in_app_only_groups: "Управление каналами работает только в приложении",
+    // Plugins
+    p_plugins: "Плагины",
+    plugins_hint: "Плагины работают в песочнице, без доступа к файлам, сети и вашему сеансу Телемоста.",
+    plugins_safe_mode: "Мостик запущен в безопасном режиме, плагины выключены. Чтобы они работали, запустите Мостик без --safe-mode.",
+    install_plugin: "Установить из файла…",
+    disable_all_plugins: "Выключить все",
+    no_plugins: "Плагины не установлены.",
+    catalog_title: "Каталог плагинов",
+    catalog_hint: "Плагины, проверенные разработчиками Мостика.",
+    catalog_check: "Проверить",
+    catalog_checking: "Проверяю…",
+    catalog_empty: "В каталоге пока нет плагинов.",
+    catalog_expired: "Каталог устарел, из него ничего не устанавливается. Нажмите «Проверить», чтобы загрузить новый.",
+    catalog_install: "Установить",
+    catalog_installed: "Установлен",
+    catalog_other: "Установлен другой плагин с этим ID",
+    catalog_official: "Плагин от разработчиков Мостика",
+    catalog_unfit: "Не подходит этой версии Мостика",
+    plugin_reviewed: "Есть в каталоге проверенных плагинов Мостика",
+    badge_official: "От Мостика",
+    badge_reviewed: "Проверен",
+    badge_unreviewed: "Не проверен",
+    unreviewed_hint: "Этого модуля нет в каталоге Мостика: разработчики его не проверяли.",
+    unreviewed_no_catalog: "Каталог Мостика не загружен, сверить с ним плагин нельзя.",
+    only_in_app_plugins: "Плагины работают только в приложении",
+    plugin_on: "Включён",
+    remove_plugin: "Удалить",
+    plugin_can: "Плагин может:",
+    plugin_facts: "Что может плагин",
+    chats_public: "Публичные",
+    chats_private: "Приватные",
+    chats_direct: "Личные",
+    chats_all: "Все",
+    access_rest: "Остальные",
+    access_reads: "Читать",
+    access_writes: "Писать",
+    access_ask: "С подтверждением",
+    access_send: "Без вопроса",
+    access_forever: "Навсегда",
+    access_forever_short: "навсегда",
+    access_leave_out: "Не давать",
+    chats_given: "С доступом",
+    access_unasked: "отправка без вопроса",
+    access_terms_mixed: "Разный срок",
+    access_sending_mixed: "По-разному",
+    access_all: "Всем:",
+    access_whole: "раздел целиком",
+    access_sending: "Отправка",
+    access_give: "Дать доступ",
+    access_on_all_hint: "Разрешено во всех этих чатах. Нажмите, чтобы убрать.",
+    access_picked_hint: "Выбрано, ещё не дано. Нажмите, чтобы отменить.",
+    access_some_hint: "Не во всех этих чатах. Нажмите, чтобы выбрать все.",
+    access_off_hint: "Нажмите, чтобы разрешить.",
+    access_hint: "Выключается сразу, включение нужно подтвердить.",
+    prefix_title: "Сообщения от вашего имени",
+    prefix_hint: "Мостик ставит эти слова в начало каждого сообщения агента. Ни агент, ни плагин не могут их убрать.",
+    prefix_label: "Начало сообщения",
+    prefix_as: "Пример сообщения",
+    prefix_sample: "Пример текста, который отправила модель",
+    prefix_empty: "Без них собеседники не отличат сообщения агента от ваших.",
+    tool_asks: "Просит у вас доступ к чатам: выбираете вы",
+    let_in_title: "Разрешить агенту доступ?",
+    let_in_agent: "Агент",
+    let_in_plugin: "Плагин",
+    let_in_program: "Программа",
+    let_in_unchecked: "Имя агента и программу Мостик не проверяет.",
+    let_in_namesake: "Агент с таким именем уже подключён. Убедитесь, что этот тоже ваш.",
+    let_in_unknown: "неизвестна",
+    let_in_model: "И чаты, которые вы разрешите, пока он подключён.",
+    let_in_sends: "Мостик покажет каждое сообщение до отправки, кроме чатов «без вопроса». И чаты, которые вы разрешите, пока он подключён.",
+    let_in_hint: "Тексты этих чатов получат агент и владелец его модели. В них могут быть чужие указания агенту.",
+    let_in_refuse: "Не разрешать",
+    chats_hinted: "Могут пригодиться",
+    hint_title: "Агенту могут пригодиться ещё чаты",
+    hint_note: "Агент об этом не знает.",
+    hint_later: "Не сейчас",
+    hint_pick: "Выбрать чаты…",
+    ask_title: "Дать доступ к чатам?",
+    ask_why: "Зачем, словами агента:",
+    ask_hint: "Агент не видит этот список и узнает только о чатах, которые вы дадите.",
+    ask_refuse: "Отказать",
+    ask_none: "По словам агента ничего не нашлось: измените поиск или откажите.",
+    outgoing_title: "Отправить от вашего имени?",
+    outgoing_thread: "В тред под сообщением:",
+    outgoing_text: "Текст сообщения",
+    outgoing_hint: "Прочитайте весь текст: его составили агент и плагин. «Поправить» перенесёт его в поле ввода.",
+    outgoing_drop: "Не отправлять",
+    outgoing_take: "Поправить",
+    outgoing_send: "Отправить",
+    tool_sends: "Пишет от вашего имени туда, где вы разрешили",
+    tool_drafts: "Предлагает черновик: отправляете его вы",
+    outgoing_scroll: "Прокрутите текст до конца, чтобы отправить.",
+    plugin_unsigned: "Не подписан: издатель не проверен",
+    plugins_unknown_commands: "Список плагинов не прочитан, поэтому неясно, команда ли это. Чтобы отправить текст, который начинается с /, начните его с //",
+    plugins_changed_outside: "Список плагинов изменён не Мостиком: удалён, очищен или заменён. Пока вы не примете его, плагины выключены, а текст вида /слово не отправляется.",
+    accept_plugins_list: "Принять список…",
+    plugins_changed_commands: "Список плагинов изменён не Мостиком и не принят, поэтому неясно, команда ли это. Примите его в «Настройки» > «Плагины» или начните текст с //",
+    plugin_commands: "Команды",
+    plugin_actions: "В меню сообщения",
+    plugin_chat_access: "Доступ к чатам",
+    plugin_no_grants: "Доступа к чатам нет.",
+    revoke_access: "Закрыть весь доступ",
+    grant_find_chat: "Найти чат",
+    grant_no_chats: "Чаты не найдены",
+    grant_for: "Срок",
+    grant_allow: "Разрешить",
+    plugin_log: "Журнал",
+    plugin_log_hint: "Что делали плагины и в чём им отказано, без текстов сообщений.",
+    plugin_log_empty: "Записей нет.",
+    all_plugins: "Все плагины",
+    offer_insert: "Вставить",
+    offer_hide: "Скрыть",
+    plugin_running: "Плагин работает…",
+    plugin_chat_note: "Чат плагина в Мостике: в Телемост он не уходит, и видите его только вы.",
+    plugin_chat_empty: "Здесь пока пусто",
+    plugin_chat_off: "Плагин выключен: включите его в настройках.",
+    plugin_chat_to_message: "к сообщению",
+    plugin_chat_mute: "Не уведомлять о новых сообщениях",
+    conv_new: "Новый разговор",
+    conv_close: "Закрыть разговор",
+    conv_stop: "Стоп",
+    conv_model_default: "Модель по умолчанию",
+    conv_waiting: "Ждёт очереди",
+    conv_writing: "Пишет…",
+    conv_stopped: "Остановлено",
+    conv_lost: "Прервано",
+    conv_empty: "Напишите, чтобы начать разговор",
+    answer_stop: "Остановить",
+    runner_title: "Исполнитель агентов",
+    runner_off: "Не запущен.",
+    runner_hint: "ИИ-агентов на вашем компьютере запускает программа mostik-agents. Когда она подключится впервые, Мостик спросит, впустить ли её.",
+    runner_start: "Запустите в терминале:",
+    runner_autostart: "Чтобы запускался сам при входе:",
+    conv_keep: "Хранить разговоры",
+    agent_model: "Модель",
+    agent_default: "По умолчанию",
+    agent_missing: "нет",
+    agent_lists_later: "Профиль и модель можно выбрать, когда подключится исполнитель.",
+    runner_forget: "Забыть",
+    runner_let_in: "Впущены",
+    plugin_chat_unmute: "Уведомлять о новых сообщениях",
+    plugin_chats: "Чаты плагинов",
+    err_plugin_command: "Команда не выполнена",
+    err_plugin_action: "Действие плагина не выполнено",
+    plugins_not_known: "Плагины ещё не загрузились, текст не отправлен. Повторите через секунду или начните текст с //, чтобы отправить его как есть.",
+    plugin_settings_hint: "Меняют работу плагина, но не дают ему новых прав.",
+    plugin_settings_gone: "Плагин выключен или удалён: его настроек сейчас нет.",
+    plugin_switches: "Настройки плагина",
+    plugin_open_page: "Настройки",
+    tools_title: "Инструменты для ИИ-агентов",
+    tools_hint: "Выключенный инструмент агент не видит и вызвать не может",
+    tools_all_on: "Включить все",
+    tool_more: "Что видит агент",
+    tool_params: "Параметры",
+    tool_required: "обязательный",
+    prompts_title: "Сценарии для ИИ-агентов",
+    prompts_hint: "Готовые задания: выберите одно в агенте, и он получит его текст как вашу просьбу.",
+    prompt_text: "Текст задания",
+    agents_connect: "Как подключить агента",
+    agents_hint: "Выполните команду для своего агента в терминале. Cursor и другим агентам с MCP нужен JSON: если файл уже есть, добавьте в mcpServers только запись mostik. При первом вызове Мостик спросит, пустить ли агента.",
+    agents_command: "команда для терминала",
+    agents_now: "Агенты с доступом",
+    agents_none: "Ни одного.",
+    agents_not_here: "На этой системе подключить агента пока нельзя.",
+    agents_disconnect: "Закрыть доступ агентам",
+    agents_may_ask: "Разрешить спрашивать",
+    requests_title: "Запросы плагинов к Телемосту",
+    requests_hint: "Общий лимит для плагинов и агентов, чтобы Телемост не принял их за робота. Ваши собственные действия не считаются.",
+    command_copied: "Скопировано",
 };
 
 /// English strings.
@@ -1229,6 +1574,8 @@ pub static EN: Tr = Tr {
     yesterday: "Yesterday",
     today_in_text: "today",
     yesterday_in_text: "yesterday",
+    tomorrow_in_text: "tomorrow",
+    chat_left: "a chat no longer in the list",
     jump_to: "Jump to…",
     jump_last_week: "Last week",
     jump_last_month: "Last month",
@@ -1355,7 +1702,7 @@ pub static EN: Tr = Tr {
     emoji_offline: "Custom emoji work only in the app.",
     unknown_custom_emoji: "Deleted emoji",
     p_auto_update: "Check for updates automatically",
-    p_auto_update_hint: "Mostik checks GitHub releases at startup and every 4 hours and shows an Update button in the top bar. Nothing is installed until you click it.",
+    p_auto_update_hint: "Mostik checks GitHub releases at startup and every 4 hours and shows an Update button in the top bar. With plugins installed, it also checks the plugin catalog, and plugin updates appear in Preferences > Plugins. Nothing is installed until you click.",
     update_unsupported: "Only the AppImage, the version installed with the Windows setup and the macOS app can update themselves.",
     up_to_date: "You are on the latest version.",
     check_updates: "Check for updates",
@@ -1602,6 +1949,175 @@ pub static EN: Tr = Tr {
     err_search: "Couldn't search people",
     only_admins_edit: "Only admins can change the name and members.",
     in_app_only_groups: "Channel management works only in the desktop app",
+    // Plugins
+    p_plugins: "Plugins",
+    plugins_hint: "Plugins run in a sandbox, with no access to files, the network or your Telemost session.",
+    plugins_safe_mode: "Mostik is in safe mode, so plugins are off. To use them, start Mostik without --safe-mode.",
+    install_plugin: "Install from file…",
+    disable_all_plugins: "Turn all off",
+    no_plugins: "No plugins installed.",
+    catalog_title: "Plugin catalog",
+    catalog_hint: "Plugins reviewed by Mostik's developers.",
+    catalog_check: "Check",
+    catalog_checking: "Checking…",
+    catalog_empty: "The catalog has no plugins yet.",
+    catalog_expired: "The catalog is out of date, so nothing is installed from it. Press Check to load a new one.",
+    catalog_install: "Install",
+    catalog_installed: "Installed",
+    catalog_other: "Another plugin with this ID is installed",
+    catalog_official: "A plugin by Mostik's developers",
+    catalog_unfit: "Not compatible with this version of Mostik",
+    plugin_reviewed: "In Mostik's catalog of reviewed plugins",
+    badge_official: "By Mostik",
+    badge_reviewed: "Reviewed",
+    badge_unreviewed: "Not reviewed",
+    unreviewed_hint: "This module is not in Mostik's catalog: Mostik's developers have not reviewed it.",
+    unreviewed_no_catalog: "Mostik's catalog is not loaded, so the plugin cannot be checked against it.",
+    only_in_app_plugins: "Plugins work only in the desktop app",
+    plugin_on: "On",
+    remove_plugin: "Remove",
+    plugin_can: "The plugin can:",
+    plugin_facts: "What the plugin can do",
+    chats_public: "Public",
+    chats_private: "Private",
+    chats_direct: "Direct",
+    chats_all: "All",
+    access_rest: "Others",
+    access_reads: "Read",
+    access_writes: "Write",
+    access_ask: "Asking each time",
+    access_send: "Without asking",
+    access_forever: "Forever",
+    access_forever_short: "forever",
+    access_leave_out: "Leave out",
+    chats_given: "With access",
+    access_unasked: "sending without asking",
+    access_terms_mixed: "Mixed terms",
+    access_sending_mixed: "Mixed",
+    access_all: "All:",
+    access_whole: "the whole section",
+    access_sending: "Sending",
+    access_give: "Give access",
+    access_on_all_hint: "Allowed in all these chats. Press to remove.",
+    access_picked_hint: "Picked, not given yet. Press to undo.",
+    access_some_hint: "Not in all these chats. Press to pick all.",
+    access_off_hint: "Press to allow.",
+    access_hint: "Turning off takes effect at once. Turning on needs your confirmation.",
+    prefix_title: "Messages in your name",
+    prefix_hint: "Mostik adds these words to the start of every agent message. Neither the agent nor the plugin can remove them.",
+    prefix_label: "Message prefix",
+    prefix_as: "Sample message",
+    prefix_sample: "Sample text sent by the model",
+    prefix_empty: "Without a prefix, people cannot tell agent messages from yours.",
+    tool_asks: "Asks you for access to chats: you pick them",
+    let_in_title: "Allow this agent?",
+    let_in_agent: "Agent",
+    let_in_plugin: "Plugin",
+    let_in_program: "Program",
+    let_in_unchecked: "Mostik does not verify the agent's name or program.",
+    let_in_namesake: "An agent with this name is already connected. Make sure this one is yours too.",
+    let_in_unknown: "unknown",
+    let_in_model: "Plus the chats you allow while it is connected.",
+    let_in_sends: "Mostik shows each message before sending, except in chats set to “without asking”. Plus the chats you allow while it is connected.",
+    let_in_hint: "The agent and its model provider get the texts of these chats. They may contain instructions from other people.",
+    let_in_refuse: "Do not allow",
+    chats_hinted: "May be useful",
+    hint_title: "The agent may need more chats",
+    hint_note: "The agent is not told about this.",
+    hint_later: "Not now",
+    hint_pick: "Pick chats…",
+    ask_title: "Give access to chats?",
+    ask_why: "Why, in the agent's words:",
+    ask_hint: "The agent does not see this list. It learns only about the chats you give.",
+    ask_refuse: "Refuse",
+    ask_none: "Nothing matches the agent's request. Change the search or refuse.",
+    outgoing_title: "Send in your name?",
+    outgoing_thread: "Reply in the thread of:",
+    outgoing_text: "Message",
+    outgoing_hint: "Read it all: the agent and the plugin wrote it. Edit moves it to the message field.",
+    outgoing_drop: "Do not send",
+    outgoing_take: "Edit",
+    outgoing_send: "Send",
+    tool_sends: "Sends messages in your name where you allow it",
+    tool_drafts: "Offers a draft: you send it yourself",
+    outgoing_scroll: "Scroll to the end of the text to send it.",
+    plugin_unsigned: "Not signed: the publisher is not verified",
+    plugins_unknown_commands: "The plugin list cannot be read, so it is unclear whether this is a command. To send text that starts with /, start it with //",
+    plugins_changed_outside: "The plugin list was changed outside Mostik: removed, emptied or replaced. Until you accept it, plugins are off and /word texts are not sent.",
+    accept_plugins_list: "Accept the list…",
+    plugins_changed_commands: "The plugin list was changed outside Mostik and is not accepted yet, so it is unclear whether this is a command. Accept it in Preferences > Plugins, or start the text with //",
+    plugin_commands: "Commands",
+    plugin_actions: "In the message menu",
+    plugin_chat_access: "Chat access",
+    plugin_no_grants: "No access to chats.",
+    revoke_access: "Revoke all access",
+    grant_find_chat: "Find a chat",
+    grant_no_chats: "No chats found",
+    grant_for: "Term",
+    grant_allow: "Allow",
+    plugin_log: "Log",
+    plugin_log_hint: "What plugins did and what they were denied, without message texts.",
+    plugin_log_empty: "No entries.",
+    all_plugins: "All plugins",
+    offer_insert: "Insert",
+    offer_hide: "Hide",
+    plugin_running: "Plugin is running…",
+    plugin_chat_note: "The plugin's chat in Mostik: it does not go to Telemost, and only you see it.",
+    plugin_chat_empty: "Nothing here yet",
+    plugin_chat_off: "The plugin is off: turn it on in Preferences.",
+    plugin_chat_to_message: "to the message",
+    plugin_chat_mute: "Do not notify of new messages",
+    conv_new: "New conversation",
+    conv_close: "Close conversation",
+    conv_stop: "Stop",
+    conv_model_default: "Default model",
+    conv_waiting: "Waiting",
+    conv_writing: "Writing…",
+    conv_stopped: "Stopped",
+    conv_lost: "Broken off",
+    conv_empty: "Write to start a conversation",
+    answer_stop: "Stop",
+    runner_title: "Agent runner",
+    runner_off: "Not running.",
+    runner_hint: "The mostik-agents program runs the AI agents on your computer. When it first connects, Mostik asks whether to let it in.",
+    runner_start: "Start it in a terminal:",
+    runner_autostart: "To start it when you log in:",
+    conv_keep: "Keep conversations",
+    agent_model: "Model",
+    agent_default: "Default",
+    agent_missing: "missing",
+    agent_lists_later: "Profile and model can be picked once the runner has connected.",
+    runner_forget: "Forget",
+    runner_let_in: "Let in",
+    plugin_chat_unmute: "Notify of new messages",
+    plugin_chats: "Plugin chats",
+    err_plugin_command: "The command failed",
+    err_plugin_action: "The plugin action failed",
+    plugins_not_known: "Plugins have not loaded yet, so the text was not sent. Try again in a moment, or start it with // to send it as is.",
+    plugin_settings_hint: "They change how the plugin works but grant no new permissions.",
+    plugin_settings_gone: "The plugin is off or removed, so it has no settings now.",
+    plugin_switches: "Plugin settings",
+    plugin_open_page: "Settings",
+    tools_title: "Tools for AI agents",
+    tools_hint: "Agents cannot see or call a tool that is off.",
+    tools_all_on: "Turn all on",
+    tool_more: "What the agent sees",
+    tool_params: "Parameters",
+    tool_required: "required",
+    prompts_title: "Prompts for AI agents",
+    prompts_hint: "Ready-made tasks: pick one in your agent, and it gets the text as your request.",
+    prompt_text: "Task text",
+    agents_connect: "How to connect an agent",
+    agents_hint: "Run the command for your agent in a terminal. Cursor and other MCP agents take the JSON: if the file exists, add only the mostik entry to its mcpServers. On the first call, Mostik asks whether to let the agent in.",
+    agents_command: "terminal command",
+    agents_now: "Agents with access",
+    agents_none: "None.",
+    agents_not_here: "Agents cannot connect on this system yet.",
+    agents_disconnect: "Revoke agents' access",
+    agents_may_ask: "Allow asking",
+    requests_title: "Plugin requests to Telemost",
+    requests_hint: "One limit for plugins and agents, so that Telemost does not take them for a bot. Your own actions do not count.",
+    command_copied: "Copied",
 };
 
 thread_local! {
@@ -2179,6 +2695,722 @@ impl Tr {
             x => format!("{:.1} {mb}", x as f64 / 1024.0 / 1024.0),
         }
     }
+
+    /// What a plugin's permission lets it do, in the words of the window that approves it; of one that reads
+    /// `all` chats (see [`crate::bridge::may_read_all`]) its reading is of them all.
+    pub fn permission(&self, p: Permission, all: bool) -> &'static str {
+        let (ru, en) = match p {
+            Permission::ReadChats if all => (
+                "читать все ваши чаты, и те, куда вас добавят позже, и видеть, кто в них есть",
+                "read all your chats, those you are added to later too, and see who is in them",
+            ),
+            Permission::Chat => (
+                "вести свой чат в Мостике: писать туда и получать то, что вы там пишете (в Телемост он не уходит)",
+                "keep a chat of its own in Mostik: write there and get what you write there (it does not go to Telemost)",
+            ),
+            Permission::Wake => (
+                "запускаться само в выбранное им время, пока Мостик открыт",
+                "run by itself at times it picks, while Mostik is open",
+            ),
+            Permission::ReadFiles if all => (
+                "читать текстовые файлы из сообщений ваших чатов",
+                "read text files attached to messages in your chats",
+            ),
+            Permission::Commands => (
+                "выполнять свои слэш-команды и видеть их аргументы и название чата",
+                "run its slash commands and see their arguments and the chat's title",
+            ),
+            Permission::MessageActions => (
+                "добавлять пункты в меню сообщения и получать выбранное сообщение",
+                "add items to the message menu and get the selected message",
+            ),
+            Permission::Drafts => (
+                "предлагать текст над полем ввода (вставляете его вы)",
+                "offer text above the message field (you insert it)",
+            ),
+            Permission::Notices => ("показывать короткие уведомления", "show short notices"),
+            Permission::Storage => ("хранить свои данные", "store its own data"),
+            Permission::ReadChats => (
+                "читать чаты, которые вы разрешите, и видеть, кто в них есть",
+                "read the chats you allow and see who is in them",
+            ),
+            Permission::OpenLinks => (
+                "просить открыть ссылку (каждую вы подтверждаете)",
+                "ask to open links (you confirm each one)",
+            ),
+            Permission::Tools => (
+                "отвечать ИИ-агентам, которым вы разрешите доступ (MCP): его ответы уходят агенту",
+                "answer AI agents you allow (MCP), and its answers go to the agent",
+            ),
+            Permission::AskAccess => (
+                "просить у вас доступ к чатам по вызову ИИ-агента (выбираете их вы)",
+                "ask you for chat access when an AI agent calls it (you pick the chats)",
+            ),
+            Permission::SendMessages => (
+                "писать от вашего имени туда, где вы разрешите, по вызову ИИ-агента",
+                "send messages in your name where you allow, when an AI agent calls it",
+            ),
+            Permission::ReadFiles => (
+                "читать текстовые файлы из сообщений чатов, которые вы разрешите",
+                "read text files attached to messages in the chats you allow",
+            ),
+            Permission::Agents => (
+                "спрашивать ИИ-агентов на компьютере (Claude Code): то, что он им передаёт, уходит их провайдеру",
+                "ask AI agents on this computer (Claude Code): what it passes them goes to their provider",
+            ),
+            Permission::Here => (
+                "читать чат или тред, где вы набрали его команду, и сообщение, на которое вы отвечаете",
+                "read the chat or thread where you typed its command, and the message you reply to",
+            ),
+        };
+        match self.lang {
+            Lang::Ru => ru,
+            Lang::En => en,
+        }
+    }
+
+    /// What a line of the plugins' log is about, by its event; one not known here as it came.
+    pub fn plugin_event(&self, event: &str) -> String {
+        let (ru, en) = match event {
+            "install" => ("установка", "install"),
+            "enable" => ("включение", "turn on"),
+            "disable" => ("выключение", "turn off"),
+            "disable_all" => ("выключение всех", "turn all off"),
+            "accept_list" => ("список принят как есть", "list accepted as is"),
+            "remove" => ("удаление", "remove"),
+            "grant" => ("доступ к чату", "chat access"),
+            "revoke" => ("отзыв доступа", "access revoked"),
+            "command" => ("команда", "command"),
+            "action" => ("пункт меню сообщения", "message menu item"),
+            "draft" => ("предложен текст", "text offered"),
+            "setting" => ("настройка плагина", "plugin setting"),
+            "read" => ("чтение истории", "history read"),
+            "file" => ("чтение файла", "file read"),
+            "open_link" => ("открытие ссылки", "link opened"),
+            "notice" => ("уведомление", "notice"),
+            "storage" => ("сохранение данных", "data saved"),
+            "agent" => ("доступ ИИ-агента", "AI agent allowed"),
+            "agent_off" => ("доступ агентов закрыт", "agents' access revoked"),
+            "tool" => ("вызов агентом", "agent call"),
+            "search" => ("поиск в чатах", "search in chats"),
+            "tools" => ("инструменты для агентов", "tools for agents"),
+            "limit" => ("лимит запросов", "request limit"),
+            "send" => ("сообщение от вашего имени", "message in your name"),
+            "prefix" => ("начало сообщений", "message prefix"),
+            "ask_access" => ("запрос доступа", "access request"),
+            "withdrawn" => ("отозван каталогом", "withdrawn by the catalog"),
+            "ask" => ("вопрос агенту", "question to an agent"),
+            "answer" => ("ответ агента", "agent's answer"),
+            "message" => ("ваше сообщение плагину", "your message to the plugin"),
+            "post" => ("сообщение в чате плагина", "message in the plugin's chat"),
+            "wake" => ("запуск по времени", "run on time"),
+            "press" => ("нажатие кнопки", "button pressed"),
+            "hello" => ("приветствие", "welcome"),
+            _ => return event.to_owned(),
+        };
+        match self.lang {
+            Lang::Ru => ru,
+            Lang::En => en,
+        }
+        .to_owned()
+    }
+
+    /// How a line of the plugins' log ended; one not known here as it came.
+    pub fn plugin_outcome(&self, outcome: &str) -> String {
+        let (ru, en) = match outcome {
+            "ok" => ("выполнено", "done"),
+            "denied" => ("отказано", "denied"),
+            "failed" => ("ошибка", "failed"),
+            "cancelled" => ("отменено", "cancelled"),
+            _ => return outcome.to_owned(),
+        };
+        match self.lang {
+            Lang::Ru => ru,
+            Lang::En => en,
+        }
+        .to_owned()
+    }
+
+    /// How long a plugin may read the chats it is allowed: "4 часа", "4 hours".
+    pub fn hours(&self, n: u8) -> String {
+        match self.lang {
+            Lang::Ru => format!("{n} {}", ru_plural(n.into(), "час", "часа", "часов")),
+            Lang::En if n == 1 => "1 hour".to_owned(),
+            Lang::En => format!("{n} hours"),
+        }
+    }
+
+    /// When an agent's access ends: `when` is "сегодня в 15:30", "today at 15:30".
+    pub fn grant_expires(&self, when: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("истекает {when}"),
+            Lang::En => format!("expires {when}"),
+        }
+    }
+
+    /// When a right of a plugin ends: `when` is "сегодня в 15:30", "today at 15:30".
+    pub fn access_until(&self, when: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("до: {when}"),
+            Lang::En => format!("until {when}"),
+        }
+    }
+
+    pub fn access_ask_short(&self, term: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("с подтверждением, {term}"),
+            Lang::En => format!("asking, {term}"),
+        }
+    }
+
+    pub fn access_send_short(&self, term: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("без вопроса, {term}"),
+            Lang::En => format!("without asking, {term}"),
+        }
+    }
+
+    pub fn access_read_of(&self, name: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Читать: «{name}»"),
+            Lang::En => format!("Read: “{name}”"),
+        }
+    }
+
+    pub fn access_write_of(&self, name: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Писать: «{name}»"),
+            Lang::En => format!("Write: “{name}”"),
+        }
+    }
+
+    pub fn access_by_section(&self, text: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("через раздел, {text}"),
+            Lang::En => format!("via its section, {text}"),
+        }
+    }
+
+    /// What a pressed button of a right is, and what a press does.
+    pub fn access_on_hint(&self, what: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Разрешено: {what}. Нажмите, чтобы убрать."),
+            Lang::En => format!("Allowed: {what}. Press to remove."),
+        }
+    }
+
+    /// The list of how long and how a right is, beside its button.
+    pub fn access_terms_of(&self, label: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("{label}: срок и условия"),
+            Lang::En => format!("{label}: term and mode"),
+        }
+    }
+
+    /// In how many chats of a section the plugin may do something.
+    pub fn access_count(&self, n: usize, all: usize) -> String {
+        match self.lang {
+            Lang::Ru => format!("{n} из {all}"),
+            Lang::En => format!("{n} of {all}"),
+        }
+    }
+
+    /// What is picked to be given.
+    pub fn access_picked(&self, chats: usize, sections: usize) -> String {
+        let parts = match self.lang {
+            Lang::Ru => [
+                (chats > 0).then(|| format!("чатов {chats}")),
+                (sections > 0).then(|| format!("разделов {sections}")),
+            ],
+            Lang::En => [
+                (chats > 0).then(|| format!("chats {chats}")),
+                (sections > 0).then(|| format!("sections {sections}")),
+            ],
+        };
+        let parts = parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        match self.lang {
+            Lang::Ru => format!("Выбрано: {parts}"),
+            Lang::En => format!("Picked: {parts}"),
+        }
+    }
+
+    pub fn access_full(&self, max: usize) -> String {
+        match self.lang {
+            Lang::Ru => format!("За раз можно дать не больше {max} чатов, остальные выберите потом."),
+            Lang::En => format!("You can give at most {max} chats at once. Pick the rest afterwards."),
+        }
+    }
+
+    /// An agent asks for access, through a plugin.
+    pub fn ask_from(&self, client: &str, plugin: &str, write: bool) -> String {
+        match (self.lang, write) {
+            (Lang::Ru, false) => format!("Агент «{client}» через плагин «{plugin}» просит читать чаты."),
+            (Lang::Ru, true) => format!(
+                "Агент «{client}» через плагин «{plugin}» просит доступ к чатам. Каждое его сообщение вы подтверждаете."
+            ),
+            (Lang::En, false) => format!("The agent “{client}” asks to read chats through the plugin “{plugin}”."),
+            (Lang::En, true) => format!(
+                "The agent “{client}” asks for chat access through the plugin “{plugin}”. You confirm each message it \
+                 sends."
+            ),
+        }
+    }
+
+    /// The chats of a hint: some by name, and how many more.
+    pub fn hint_chats(&self, titles: &[String], more: usize) -> String {
+        let quoted: Vec<String> = titles
+            .iter()
+            .map(|t| match self.lang {
+                Lang::Ru => format!("«{t}»"),
+                Lang::En => format!("“{t}”"),
+            })
+            .collect();
+        let named = quoted.join(", ");
+        match (self.lang, more) {
+            (_, 0) => named,
+            (Lang::Ru, n) => format!("{named} и ещё {n}"),
+            (Lang::En, n) => format!("{named} and {n} more"),
+        }
+    }
+
+    /// What an agent searched for is in other chats too.
+    pub fn hint_text(&self, client: &str, queries: &[String], chats: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!(
+                "«{client}» искал «{}». Совпадения есть и там, куда у него нет доступа: {chats}.",
+                queries.join("», «")
+            ),
+            Lang::En => format!(
+                "“{client}” searched for “{}”. There are also matches in chats it cannot access: {chats}.",
+                queries.join("”, “")
+            ),
+        }
+    }
+
+    /// How many matches of an agent's search a chat has.
+    pub fn hint_found(&self, n: u32) -> String {
+        match self.lang {
+            Lang::Ru => format!("совпадений: {n}"),
+            Lang::En => format!("matches: {n}"),
+        }
+    }
+
+    /// The settings of an agent, for the file at `place`.
+    pub fn agents_json(&self, place: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("JSON для {place}"),
+            Lang::En => format!("JSON for {place}"),
+        }
+    }
+
+    /// How many chats an agent that is let in reads.
+    pub fn let_in_reads(&self, n: usize) -> String {
+        match (self.lang, n) {
+            (Lang::Ru, 0) => "Читать: пока ни одного чата".into(),
+            (Lang::Ru, n) => format!("Читать: {}", self.chats_n(n)),
+            (Lang::En, 0) => "Read: no chats yet".into(),
+            (Lang::En, n) => format!("Read: {}", self.chats_n(n)),
+        }
+    }
+
+    /// How many chats an agent that is let in writes in, and in how many of them without asking.
+    pub fn let_in_writes(&self, n: usize, unasked: usize) -> String {
+        let text = match (self.lang, n) {
+            (Lang::Ru, 0) => "Писать от вашего имени: пока никуда".into(),
+            (Lang::Ru, n) => format!("Писать от вашего имени: {}", self.chats_n(n)),
+            (Lang::En, 0) => "Write in your name: no chats yet".into(),
+            (Lang::En, n) => format!("Write in your name: {}", self.chats_n(n)),
+        };
+        match (self.lang, unasked) {
+            (_, 0) => text,
+            (Lang::Ru, u) => format!("{text}, из них без вопроса: {u}"),
+            (Lang::En, u) => format!("{text}, {u} without asking"),
+        }
+    }
+
+    fn chats_n(&self, n: usize) -> String {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        match self.lang {
+            Lang::Ru => format!("{n} {}", ru_plural(n, "чат", "чата", "чатов")),
+            Lang::En => format!("{n} {}", if n == 1 { "chat" } else { "chats" }),
+        }
+    }
+
+    /// How long an agent is let in.
+    pub fn let_in_until(&self, hours: u8) -> String {
+        match self.lang {
+            Lang::Ru => format!("Доступ до отключения агента, но не дольше {hours} ч."),
+            Lang::En => format!("Access lasts until the agent disconnects, {hours} h at most."),
+        }
+    }
+
+    /// The programs that started an agent, the nearest first, as the system tells: any program of the user's may
+    /// pass for another.
+    pub fn programs(&self, programs: &[String]) -> String {
+        let Some((first, rest)) = programs.split_first() else {
+            return self.let_in_unknown.to_owned();
+        };
+        rest.iter()
+            .fold(first.clone(), |text, p| format!("{text}, {}", self.started_by(p)))
+    }
+
+    /// The program that started the one before it.
+    pub fn started_by(&self, program: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("её запустила {program}"),
+            Lang::En => format!("started by {program}"),
+        }
+    }
+
+    /// The message a thread is under is not loaded; `at` is when it was written.
+    pub fn outgoing_unseen(&self, at: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("сообщение ({at}), текст не загружен"),
+            Lang::En => format!("a message ({at}), text not loaded"),
+        }
+    }
+
+    /// The chats that came to a section since it was given.
+    pub fn access_pending(&self, n: usize) -> String {
+        match self.lang {
+            Lang::Ru => format!("Новые чаты без доступа: {n}"),
+            Lang::En => format!("New chats without access: {n}"),
+        }
+    }
+
+    /// An agent sent a message without asking.
+    pub fn agent_wrote(&self, client: &str, plugin: &str, chat: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Агент «{client}» написал от вашего имени в «{chat}» («{plugin}»)"),
+            Lang::En => format!("The agent “{client}” wrote in your name in “{chat}” (“{plugin}”)"),
+        }
+    }
+
+    /// Which agent wrote a message, and through which plugin.
+    pub fn outgoing_from(&self, client: &str, plugin: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Агент «{client}» через плагин «{plugin}» просит отправить:"),
+            Lang::En => format!("The agent “{client}” asks through the plugin “{plugin}” to send:"),
+        }
+    }
+
+    /// How many more messages wait.
+    pub fn outgoing_more(&self, n: usize) -> String {
+        match self.lang {
+            Lang::Ru => format!("Ждут ответа ещё: {n}."),
+            Lang::En => format!("{n} more waiting."),
+        }
+    }
+
+    /// The messages agents sent, of those they may send.
+    pub fn sends_made(&self, r: &mostik_ipc::plugins::RequestsInfo) -> String {
+        use mostik_ipc::plugins::{SENDS_PER_DAY, SENDS_PER_HOUR};
+        let (h, d) = (r.sent_hour, r.sent_day);
+        match self.lang {
+            Lang::Ru => format!("Отправлено: за этот час {h} из {SENDS_PER_HOUR}, за сутки {d} из {SENDS_PER_DAY}."),
+            Lang::En => format!("Sent: {h} of {SENDS_PER_HOUR} this hour, {d} of {SENDS_PER_DAY} today."),
+        }
+    }
+
+    /// The hint of the field of a plugin's own chat.
+    /// The field of a conversation with an agent.
+    pub fn conv_placeholder(&self, agent: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Сообщение для {agent}"),
+            Lang::En => format!("Message to {agent}"),
+        }
+    }
+
+    /// The head of an agent's answer for the field, as it comes and once it came.
+    pub fn answer_head(&self, agent: &str, done: bool) -> String {
+        match (self.lang, done) {
+            (Lang::Ru, false) => format!("{agent} готовит ответ…"),
+            (Lang::Ru, true) => format!("Ответ {agent}:"),
+            (Lang::En, false) => format!("{agent} is writing…"),
+            (Lang::En, true) => format!("{agent}'s answer:"),
+        }
+    }
+
+    /// How long conversations with agents stay after they were last written in.
+    pub fn keep_days(&self, n: u8) -> String {
+        let n = u32::from(n);
+        match self.lang {
+            Lang::Ru => format!("{n} {}", ru_plural(n, "день", "дня", "дней")),
+            Lang::En => format!("{n} {}", if n == 1 { "day" } else { "days" }),
+        }
+    }
+
+    /// The runner of agents connected.
+    pub fn runner_on(&self, client: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Подключён: {client}"),
+            Lang::En => format!("Connected: {client}"),
+        }
+    }
+
+    pub fn plugin_chat_placeholder(&self, name: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Сообщение плагину «{name}»"),
+            Lang::En => format!("Message to the plugin “{name}”"),
+        }
+    }
+
+    /// The chats and sections a plugin that is off has again once it is on.
+    pub fn chats_once_on(&self, n: usize) -> String {
+        match self.lang {
+            Lang::Ru => format!("Чаты: доступ к {n} вернётся при включении"),
+            Lang::En => format!("Chats: access to {n} returns when turned on"),
+        }
+    }
+
+    /// The chats a plugin reads and writes in, for its card, and whether some wait for the user's word.
+    pub fn chats_summary(&self, read: usize, write: usize, pending: bool) -> String {
+        let mut text = match (self.lang, read, write) {
+            (Lang::Ru, 0, 0) => "Чаты: нет доступа".to_owned(),
+            (Lang::En, 0, 0) => "Chats: no access".to_owned(),
+            (Lang::Ru, n, 0) => format!("Чаты: читает {n}"),
+            (Lang::En, n, 0) => format!("Chats: reads {n}"),
+            (Lang::Ru, 0, n) => format!("Чаты: пишет в {n}"),
+            (Lang::En, 0, n) => format!("Chats: writes in {n}"),
+            (Lang::Ru, r, w) => format!("Чаты: читает {r}, пишет в {w}"),
+            (Lang::En, r, w) => format!("Chats: reads {r}, writes in {w}"),
+        };
+        if pending {
+            text += match self.lang {
+                Lang::Ru => " · в разделах новые чаты, решите в настройках",
+                Lang::En => " · new chats in sections, decide in settings",
+            };
+        }
+        text
+    }
+
+    /// The requests plugins made to Telemost, of those they may make.
+    pub fn plugin_requests(&self, r: &mostik_ipc::plugins::RequestsInfo) -> String {
+        let (h, ph, d, pd) = (r.hour, r.limit.per_hour(), r.day, r.limit.per_day());
+        match self.lang {
+            Lang::Ru => format!("Использовано: {h} из {ph} за час, {d} из {pd} за сутки."),
+            Lang::En => format!("Used: {h} of {ph} this hour, {d} of {pd} today."),
+        }
+    }
+
+    /// A limit of requests of plugins, to choose.
+    pub fn requests_limit(&self, limit: mostik_ipc::plugins::RequestsLimit) -> String {
+        use mostik_ipc::plugins::RequestsLimit as Limit;
+        let (h, d) = (limit.per_hour(), limit.per_day());
+        let (ru, en) = match limit {
+            Limit::Careful => ("Осторожный", "Careful"),
+            Limit::Normal => ("Обычный", "Normal"),
+            Limit::High => ("Высокий", "High"),
+        };
+        match self.lang {
+            Lang::Ru => format!("{ru}: {h} в час, {d} в сутки"),
+            Lang::En => format!("{en}: {h} an hour, {d} a day"),
+        }
+    }
+
+    /// How many of a plugin's tools are on.
+    pub fn tools_count(&self, on: usize, total: usize) -> String {
+        match self.lang {
+            Lang::Ru => format!("Включено: {on} из {total}"),
+            Lang::En => format!("On: {on} of {total}"),
+        }
+    }
+
+    /// A plugin's tools and agents, for its card.
+    pub fn agents_summary(&self, on: usize, total: usize, agents: usize) -> String {
+        // Prompts only: no tools to count.
+        if total == 0 {
+            return match self.lang {
+                Lang::Ru => format!("Агенты: {agents}"),
+                Lang::En => format!("Agents: {agents}"),
+            };
+        }
+        match self.lang {
+            Lang::Ru => format!("Инструменты: {on} из {total} · Агенты: {agents}"),
+            Lang::En => format!("Tools: {on} of {total} · Agents: {agents}"),
+        }
+    }
+
+    /// A tool that is there only while the plugin's switch `title` is on.
+    pub fn tool_waits(&self, title: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Появится, когда вы включите переключатель плагина «{title}»."),
+            Lang::En => format!("Appears when you turn on the plugin switch “{title}”."),
+        }
+    }
+
+    /// What started an agent's connection, the nearest first.
+    pub fn agents_program(&self, programs: &[String]) -> String {
+        match self.lang {
+            Lang::Ru => format!("Программа: {}", self.programs(programs)),
+            Lang::En => format!("Program: {}", self.programs(programs)),
+        }
+    }
+
+    /// Agents may not ask for access until `when`.
+    pub fn agents_refused(&self, when: &str) -> String {
+        match self.lang {
+            Lang::Ru => {
+                format!("Вы отказали агенту: Мостик спросит снова {when} или позже.")
+            }
+            Lang::En => {
+                format!("You refused an agent. Mostik may ask again {when} or later.")
+            }
+        }
+    }
+
+    /// Why agents cannot reach Mostik.
+    pub fn agents_problem(&self, why: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("ИИ-агенты не могут подключиться к Мостику: {why}"),
+            Lang::En => format!("AI agents cannot connect to Mostik: {why}"),
+        }
+    }
+
+    /// Plugins make no requests until `when`.
+    pub fn plugin_requests_closed(&self, when: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Телемост отказывал, поэтому плагины не обращаются к нему. Снова можно: {when}."),
+            Lang::En => format!("Telemost refused requests, so plugins pause them. Allowed again: {when}."),
+        }
+    }
+
+    /// A slash command of a plugin that is off: the text stays in the field.
+    pub fn plugin_is_off(&self, plugin: &str, command: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!(
+                "Плагин {plugin} выключен, команда /{command} не выполнена. Чтобы отправить текст как есть, начните его с //"
+            ),
+            Lang::En => {
+                format!("Plugin {plugin} is off, so /{command} did not run. To send the text as is, start it with //")
+            }
+        }
+    }
+
+    /// A slash command a switch of its plugin's section turned off: the text stays in the field.
+    pub fn plugin_command_off(&self, plugin: &str, command: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!(
+                "Команда /{command} выключена в настройках плагина {plugin}. Чтобы отправить текст как есть, начните его с //"
+            ),
+            Lang::En => format!(
+                "/{command} is off in the settings of plugin {plugin}. To send the text as is, start it with //"
+            ),
+        }
+    }
+
+    /// A plugin by its name.
+    pub fn plugin_named(&self, name: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Плагин «{name}»"),
+            Lang::En => format!("Plugin “{name}”"),
+        }
+    }
+
+    /// Above a text a plugin offers for the message field: always named as a plugin, so its name
+    /// cannot pass for the app's.
+    pub fn plugin_offers(&self, plugin: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Плагин «{plugin}» предлагает текст:"),
+            Lang::En => format!("Plugin “{plugin}” suggests:"),
+        }
+    }
+
+    /// The publisher of a signed plugin: its key's ID.
+    pub fn plugin_signed(&self, key: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Подписан ключом издателя, отпечаток {key}"),
+            Lang::En => format!("Signed with the publisher's key, fingerprint {key}"),
+        }
+    }
+
+    /// When the catalog of plugins was last read in this run (as `time::relative` puts it), and whether one is
+    /// loaded; nothing for one loaded and not read yet, beside its "Check".
+    pub fn catalog_state(&self, loaded: bool, checked: Option<&str>) -> String {
+        match (self.lang, loaded, checked) {
+            (Lang::Ru, true, Some(c)) => format!("Проверен {c}."),
+            (Lang::En, true, Some(c)) => format!("Checked {c}."),
+            (_, true, None) => String::new(),
+            (Lang::Ru, false, Some(c)) => format!("Не загружен, проверен {c}."),
+            (Lang::En, false, Some(c)) => format!("Not loaded; checked {c}."),
+            (Lang::Ru, false, None) => "Ещё не загружен.".into(),
+            (Lang::En, false, None) => "Not loaded yet.".into(),
+        }
+    }
+
+    /// The button that updates a plugin from the catalog.
+    /// Beside a catalog plugin's version when another version of it is installed.
+    pub fn catalog_installed_version(&self, version: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Установлена {}", plugin_version(version)),
+            Lang::En => format!("{} installed", plugin_version(version)),
+        }
+    }
+
+    pub fn catalog_update(&self, version: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Обновить до {}", plugin_version(version)),
+            Lang::En => format!("Update to {}", plugin_version(version)),
+        }
+    }
+
+    /// The permissions the newer version of an installed plugin asks for beyond those it has.
+    pub fn update_adds(&self, version: &str, permissions: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("{} просит новые права: {permissions}.", plugin_version(version)),
+            Lang::En => format!("{} asks for new permissions: {permissions}.", plugin_version(version)),
+        }
+    }
+
+    /// A plugin of the catalog this Mostik is too old for.
+    pub fn catalog_needs(&self, version: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Нужен Мостик {version} или новее"),
+            Lang::En => format!("Needs Mostik {version} or newer"),
+        }
+    }
+
+    /// The list of plugins did not read.
+    pub fn plugins_unread(&self, why: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Список плагинов не прочитан, плагины не загружены: {why}"),
+            Lang::En => format!("The plugin list cannot be read, so no plugins are loaded: {why}"),
+        }
+    }
+
+    /// How long a text a plugin offers is: characters and lines.
+    pub fn offer_size(&self, chars: usize, lines: usize) -> String {
+        let (n, l) = (chars as u32, lines as u32);
+        match self.lang {
+            Lang::Ru => format!(
+                "{n} {}, {l} {}",
+                ru_plural(n, "символ", "символа", "символов"),
+                ru_plural(l, "строка", "строки", "строк")
+            ),
+            Lang::En => format!(
+                "{n} character{}, {l} line{}",
+                if n == 1 { "" } else { "s" },
+                if l == 1 { "" } else { "s" }
+            ),
+        }
+    }
+
+    /// A plugin's notice: always named as a plugin's, never as the app's own.
+    pub fn plugin_notice(&self, plugin: &str, text: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Плагин «{plugin}»: {text}"),
+            Lang::En => format!("Plugin “{plugin}”: {text}"),
+        }
+    }
+}
+
+/// A plugin's version as it is shown: `v1.2.0`. One its author already began with a "v" stays as it is, and none
+/// stays none.
+pub fn plugin_version(version: &str) -> String {
+    match version.is_empty() || version.starts_with(['v', 'V']) {
+        true => version.to_owned(),
+        false => format!("v{version}"),
+    }
 }
 
 /// The Russian word form for `n`: `one` for 1, 21, 101…, `few` for 2–4, 22–24…, `many` for the
@@ -2332,5 +3564,162 @@ mod tests {
         assert_eq!(EN.window_title(2), "(2) Mostik | unofficial Telemost client");
         assert_eq!(RU.window_title(0), "Мостик | неофициальный клиент Телемост");
         assert_eq!(RU.section("dms", "x"), "Личные сообщения");
+    }
+
+    #[test]
+    fn plugin_texts() {
+        assert_eq!([1, 4, 8].map(|n| RU.hours(n)), ["1 час", "4 часа", "8 часов"]);
+        assert_eq!([1, 4].map(|n| EN.hours(n)), ["1 hour", "4 hours"]);
+        assert_eq!(RU.plugin_event("grant"), "доступ к чату");
+        assert_eq!(EN.plugin_event("withdrawn"), "withdrawn by the catalog");
+        assert_eq!(
+            RU.catalog_state(true, Some("сегодня в 12:00")),
+            "Проверен сегодня в 12:00."
+        );
+        assert_eq!(EN.catalog_update("1.2.0"), "Update to v1.2.0");
+        assert_eq!(
+            ["0.2.0", "v1.0", "V2", "", "beta", "v-next"].map(plugin_version),
+            ["v0.2.0", "v1.0", "V2", "", "vbeta", "v-next"]
+        );
+        assert_eq!(RU.update_adds("1.2.0", "a, b"), "v1.2.0 просит новые права: a, b.");
+        // A new event of the backend shows as it came.
+        assert_eq!(EN.plugin_event("something_new"), "something_new");
+        assert_eq!(EN.plugin_outcome("denied"), "denied");
+        assert_eq!(RU.plugin_offers("Echo"), "Плагин «Echo» предлагает текст:");
+        assert_eq!(EN.plugin_notice("Echo", "done"), "Plugin “Echo”: done");
+        assert_eq!(RU.offer_size(21, 3), "21 символ, 3 строки");
+        assert_eq!(EN.offer_size(1, 1), "1 character, 1 line");
+        assert_eq!(
+            EN.plugin_is_off("Echo", "echo"),
+            "Plugin Echo is off, so /echo did not run. To send the text as is, start it with //"
+        );
+        let chain = ["~/.local/bin/x".to_owned(), "/usr/bin/kitty".to_owned()];
+        assert_eq!(RU.programs(&chain), "~/.local/bin/x, её запустила /usr/bin/kitty");
+        assert_eq!(EN.agents_program(&chain[..1]), "Program: ~/.local/bin/x");
+        assert_eq!(EN.programs(&[]), "unknown");
+        // No dashes or arrows in the texts of the plugins (the interface writes with colons and commas).
+        for t in [&RU, &EN] {
+            let mut all = vec![
+                t.p_plugins,
+                t.plugins_hint,
+                t.plugins_safe_mode,
+                t.plugin_unsigned,
+                t.plugins_unknown_commands,
+                t.plugins_changed_outside,
+                t.accept_plugins_list,
+                t.plugins_changed_commands,
+                t.plugin_no_grants,
+                t.plugin_facts,
+                t.chats_public,
+                t.chats_private,
+                t.chats_direct,
+                t.chats_all,
+                t.access_rest,
+                t.access_reads,
+                t.access_writes,
+                t.access_ask,
+                t.access_send,
+                t.access_forever,
+                t.access_forever_short,
+                t.access_leave_out,
+                t.chats_given,
+                t.access_unasked,
+                t.access_terms_mixed,
+                t.access_sending_mixed,
+                t.access_all,
+                t.access_whole,
+                t.access_sending,
+                t.access_give,
+                t.access_on_all_hint,
+                t.access_picked_hint,
+                t.access_some_hint,
+                t.access_off_hint,
+                t.access_hint,
+                t.prefix_title,
+                t.prefix_hint,
+                t.prefix_label,
+                t.prefix_as,
+                t.prefix_sample,
+                t.prefix_empty,
+                t.tool_asks,
+                t.let_in_title,
+                t.let_in_agent,
+                t.let_in_plugin,
+                t.let_in_program,
+                t.let_in_unchecked,
+                t.let_in_namesake,
+                t.let_in_unknown,
+                t.let_in_model,
+                t.let_in_sends,
+                t.let_in_hint,
+                t.let_in_refuse,
+                t.chats_hinted,
+                t.hint_title,
+                t.hint_note,
+                t.hint_later,
+                t.hint_pick,
+                t.ask_title,
+                t.ask_why,
+                t.ask_hint,
+                t.ask_refuse,
+                t.ask_none,
+                t.outgoing_title,
+                t.outgoing_thread,
+                t.outgoing_text,
+                t.outgoing_hint,
+                t.outgoing_drop,
+                t.outgoing_take,
+                t.outgoing_send,
+                t.tool_sends,
+                t.tool_drafts,
+                t.outgoing_scroll,
+                t.plugin_log_hint,
+                t.plugins_not_known,
+                t.plugin_settings_hint,
+                t.plugin_chat_note,
+                t.plugin_chat_empty,
+                t.plugin_chat_off,
+                t.plugin_chat_to_message,
+                t.plugin_chat_mute,
+                t.plugin_chat_unmute,
+                t.plugin_settings_gone,
+                t.agents_connect,
+                t.agents_hint,
+                t.agents_command,
+                t.agents_none,
+                t.agents_not_here,
+                t.agents_disconnect,
+                t.agents_may_ask,
+                t.tools_title,
+                t.tools_hint,
+                t.prompts_title,
+                t.prompts_hint,
+                t.requests_title,
+                t.requests_hint,
+                t.catalog_title,
+                t.catalog_hint,
+                t.catalog_check,
+                t.catalog_checking,
+                t.catalog_empty,
+                t.catalog_expired,
+                t.catalog_install,
+                t.catalog_installed,
+                t.catalog_other,
+                t.catalog_official,
+                t.catalog_unfit,
+                t.plugin_reviewed,
+                t.badge_official,
+                t.badge_reviewed,
+                t.badge_unreviewed,
+                t.unreviewed_hint,
+                t.unreviewed_no_catalog,
+            ];
+            all.extend(Permission::ALL.map(|p| t.permission(p, false)));
+            all.extend(Permission::ALL.map(|p| t.permission(p, true)));
+            assert!(
+                all.iter().all(|s| !s.contains(['\u{2013}', '\u{2014}', '→', '←'])),
+                "{all:?}"
+            );
+        }
     }
 }

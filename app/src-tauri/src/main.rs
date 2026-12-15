@@ -13,6 +13,7 @@ mod clipboard;
 mod downloads;
 mod instance;
 mod login;
+mod mcp;
 mod ring;
 mod sound;
 #[cfg(target_os = "linux")]
@@ -42,6 +43,21 @@ fn open_from_notification(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.notification().on_action(move |performed| {
         if performed.action_id() != "tap" {
+            return;
+        }
+        // Of a plugin's own chat: that chat.
+        let plugin = performed
+            .notification()
+            .and_then(|n| n.extra().get("plugin")?.as_str().map(str::to_owned));
+        if let Some(plugin_id) = plugin {
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                show_main(&app);
+                let _ = app.emit(
+                    backend::plugins::PLUGINS_EVENT,
+                    mostik_ipc::plugins::PluginEvent::OpenChat { plugin_id },
+                );
+            });
             return;
         }
         let Some(target) = performed.notification().and_then(|n| backend::open_target(n.extra())) else {
@@ -250,6 +266,10 @@ fn main() {
     if let Some(code) = voice::child_main() {
         std::process::exit(code);
     }
+    // Started by an AI agent as its bridge to the plugins' tools (see mcp.rs): no app either.
+    if let Some(code) = mcp::child_main() {
+        std::process::exit(code);
+    }
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();
@@ -381,6 +401,14 @@ fn main() {
             if !instance::claim(app.handle()) {
                 std::process::exit(0);
             }
+            // The release checks stand in for the backend by emitting its events from the page
+            // (debug builds only): a release page may only listen.
+            #[cfg(debug_assertions)]
+            app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("debug-emit")
+                    .window("main")
+                    .permission("core:event:allow-emit"),
+            )?;
             create_main_window(app.handle())?;
             // Before anything can notify: clicks are reported only for notifications shown
             // after a handler exists.
@@ -390,6 +418,9 @@ fn main() {
                 eprintln!("tray icon unavailable: {e}");
             }
             call::cleanup(app.handle());
+            backend::plugins::watch_throttle(app.handle());
+            backend::plugins::catalog::start(app.handle());
+            backend::plugins::chat::start_scheduler(app.handle());
             update::start(app.handle());
             Ok(())
         })
@@ -459,6 +490,44 @@ fn main() {
             backend::files::cancel_upload,
             backend::presence::presence,
             backend::presence::set_status,
+            backend::plugins::plugins,
+            backend::plugins::install_plugin,
+            backend::plugins::install_from_catalog,
+            backend::plugins::plugin_catalog,
+            backend::plugins::set_plugin_enabled,
+            backend::plugins::set_plugin_setting,
+            backend::plugins::set_plugin_choice,
+            backend::plugins::remove_plugin,
+            backend::plugins::access::grant_plugin_chats,
+            backend::plugins::access::revoke_plugin_chats,
+            backend::plugins::access::answer_plugin_section,
+            backend::plugins::sends::set_plugin_prefix,
+            backend::plugins::sends::answer_outgoing,
+            backend::plugins::asks::refuse_access,
+            backend::plugins::agents::answer_agent,
+            backend::plugins::hints::dismiss_hint,
+            backend::plugins::set_plugin_tools,
+            backend::plugins::disconnect_agents,
+            backend::plugins::allow_agents,
+            backend::plugins::set_requests_limit,
+            backend::plugins::disable_all_plugins,
+            backend::plugins::accept_plugins_list,
+            backend::plugins::plugin_audit,
+            backend::plugins::run_plugin_command,
+            backend::plugins::run_plugin_action,
+            backend::plugins::chat::plugin_chat,
+            backend::plugins::chat::plugin_chat_send,
+            backend::plugins::chat::plugin_chat_press,
+            backend::plugins::chat::plugin_chat_read,
+            backend::plugins::chat::plugin_chat_mute,
+            backend::plugins::chat::plugin_chat_keep,
+            backend::plugins::chat::plugin_chat_agent,
+            backend::plugins::chat::conversations::plugin_chat_stop,
+            backend::plugins::chat::conversations::plugin_chat_close,
+            backend::plugins::chat::conversations::plugin_chat_fork,
+            backend::plugins::chat::conversations::plugin_chat_model,
+            backend::plugins::talk::stop_answer,
+            backend::plugins::talk::forget_runner,
             update::update_status,
             update::install_update,
             update::set_auto_update,
@@ -480,6 +549,7 @@ fn main() {
             // The call browser and its profile with the session cookies go with the app.
             if let tauri::RunEvent::Exit = event {
                 instance::release();
+                backend::plugins::agents::release(app);
                 window_size::write(app);
                 call::shutdown(app);
                 #[cfg(target_os = "linux")]
@@ -493,6 +563,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use mostik_ipc::cmd;
+
+    /// The main window may call exactly the app's commands and listen to their events: the
+    /// `app-commands` permission set lists an `allow-` permission for every command of
+    /// [`cmd::ALL`] and nothing else, and the capability grants nothing more. (A debug build lets
+    /// the page emit events too, for the release checks to stand in for the backend; a release
+    /// page cannot forge the backend's news of plugins, files or messages.)
+    #[test]
+    fn the_main_window_gets_only_the_app_commands() {
+        let set = include_str!("../permissions/app-commands.toml");
+        let listed: std::collections::BTreeSet<String> = set
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("\"allow-"))
+            .map(|l| l.trim_end_matches(['"', ',']).to_owned())
+            .collect();
+        let expected: std::collections::BTreeSet<String> = cmd::ALL.iter().map(|c| c.name.replace('_', "-")).collect();
+        assert_eq!(listed, expected);
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).expect("capability");
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+        assert_eq!(
+            capability["permissions"],
+            serde_json::json!(["core:event:allow-listen", "core:event:allow-unlisten", "app-commands"])
+        );
+    }
 
     /// Tauri knows a command by the name of its function, which the compiler cannot match with
     /// the `Command` types the UI calls: the handler must register exactly [`cmd::ALL`].

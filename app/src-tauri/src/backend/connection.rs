@@ -64,6 +64,14 @@ impl Session {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Ends session `generation`; whether it was the current one.
+    fn end(&self, generation: u64) -> bool {
+        let _store = self.lock_store();
+        self.generation
+            .compare_exchange(generation, generation + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
     /// Saves the cookies of session `generation`, unless it has ended.
     fn save(&self, generation: u64, jar: &CookieJar) -> Result<(), String> {
         let _store = self.lock_store();
@@ -87,13 +95,43 @@ impl Session {
 /// chats, which also catches up on their changes made while offline. `false` when session
 /// `generation` has ended meanwhile.
 async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live) -> bool {
+    // Chats left while offline (on another device): the grants of them end (see below).
+    let known: Option<std::collections::BTreeSet<String>> =
+        live.shared.lock().ok().map(|sh| sh.titles.keys().cloned().collect());
+    let me = live.me.0.clone();
     let live = Arc::new(live);
     {
         let mut slot = state.live.lock().await;
         if !state.session.is_current(generation) {
             return false;
         }
+        // A reconnection that came back as another account (the saved session changed meanwhile,
+        // by another Mostik on macOS, say): what the plugins were given for the one before ends,
+        // and they wait until the new one is known to be the data's. Under the lock the session's
+        // connection is replaced under, after its check: a connection of an ended session
+        // changes nothing of the next one's.
+        if slot.as_ref().is_some_and(|l| l.me.0 != me) {
+            super::plugins::end_account(app);
+        }
+        if let Some(known) = &known {
+            super::plugins::keep_chats(app, Some(generation), |c| known.contains(c));
+        }
         *slot = Some(live.clone());
+    }
+    super::plugins::note_connected(app);
+    super::chats::learn_folders(app, generation, &live);
+    // Another account than the one the plugins' data are of: they go first, as at a sign-out (an
+    // expired session keeps them for the same account signing in again). Apart from connecting:
+    // the password store this may need can take its time (an unlock prompt), and no plugin runs
+    // until it is done (see `plugins::account_known`, which tries again).
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            super::plugins::note_account(&app, &me, generation).await;
+            // Also when the account was known already: a chat left meanwhile on another device ends
+            // the lasting grants of it.
+            super::plugins::restore_grants(&app).await;
+        });
     }
     start_heartbeat(app);
     service::start(app.clone(), live);
@@ -142,12 +180,8 @@ pub async fn login(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<
 pub async fn logout(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<Out<cmd::Logout>, String> {
     // From here on nothing of the old session is saved again or reconnected.
     let generation = state.session.renew();
-    super::voice::forget();
-    let live = state.live.lock().await.take();
-    // It waits for the call browser to go: not on an async worker.
-    let closing = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || call::shutdown(&closing)).await;
-    crate::ring::forget(&app);
+    let live = end_session(&app, &state).await;
+    super::plugins::end_lasting(&app);
     let jar = live.as_ref().map(|l| l.web.jar().clone()).or_else(store::load);
     drop(live);
     let revoked = match jar {
@@ -175,29 +209,26 @@ pub async fn logout(app: AppHandle, state: tauri::State<'_, AppState>) -> Result
             )
         )
     });
-    forget_local_data(&app, &state).await;
+    forget_local_data(&app, generation).await;
     // A session left in the password store comes back at the next start: that one matters most.
     deleted.and(revoked)
 }
 
-/// Removes what the signed-out account left on this computer: the diagnostic probes (they name
-/// its cookies and chats), the custom emoji cache, the files allowed for sending and saving, the
-/// list of where its attachments were saved, the people it fetched, and the cookies and caches of
-/// the main window. The UI clears its own `localStorage` keys.
-async fn forget_local_data(app: &AppHandle, state: &AppState) {
-    if let Ok(dir) = app.path().app_data_dir()
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        // The session is renewed already: a download ending now does not write the list again.
-        let _saved = super::files::lock_saved_files();
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("probe") || name.starts_with(super::files::SAVED_FILES) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    service::forget_account(app).await;
+/// Ends the session in this app, the same way for a sign-out and for a session Telemost no longer
+/// accepts; the caller has started a new generation already, so the work of the old one stops.
+/// What the session holds in memory goes: the connection (returned, for a sign-out to reach
+/// Yandex ID with its cookies), the call and its browser profile with the cookies, the voice
+/// player, the incoming ring, the files the user allowed for sending and saving, the people
+/// fetched and the chats plugins were allowed to read.
+async fn end_session(app: &AppHandle, state: &AppState) -> Option<Arc<Live>> {
+    // The plugins' grants first, before anything is waited for.
+    super::plugins::end_session(state);
+    super::voice::forget();
+    let live = state.live.lock().await.take();
+    // It waits for the call browser to go: not on an async worker.
+    let closing = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || call::shutdown(&closing)).await;
+    crate::ring::forget(app);
     if let Ok(mut allowed) = state.allowed_files.lock() {
         allowed.clear();
     }
@@ -210,9 +241,33 @@ async fn forget_local_data(app: &AppHandle, state: &AppState) {
     if let Ok(mut profiles) = state.profiles.lock() {
         *profiles = super::ProfileCache::default();
     }
+    live
+}
+
+/// Removes what the signed-out account left on this computer: the diagnostic probes (they name
+/// its cookies and chats), the custom emoji cache, the list of where its attachments were saved,
+/// the plugins' storage and log, and the cookies and caches of the main window. The UI clears its own `localStorage` keys.
+async fn forget_local_data(app: &AppHandle, generation: u64) {
+    if let Ok(dir) = app.path().app_data_dir()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        // The session is renewed already: a download ending now does not write the list again.
+        let _saved = super::files::lock_saved_files();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("probe") || name.starts_with(super::files::SAVED_FILES) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // The page's cookies and caches first: nothing below (the password store, say) holds them.
     if let Some(main) = app.get_webview_window("main") {
         crate::webview::forget_site_data(&main, crate::webview::SiteData::CookiesAndCaches);
     }
+    service::forget_account(app).await;
+    // Only while the sign-out's session is the current one: an account that signed in meanwhile
+    // keeps its plugins' data.
+    super::plugins::forget_account(app, Some(generation)).await;
 }
 
 fn err_json(e: impl ToString) -> Value {
@@ -350,8 +405,12 @@ async fn reconnect(app: &AppHandle, state: &AppState, generation: u64) -> bool {
                 if let Err(e) = state.session.delete(generation) {
                     eprintln!("{e}");
                 }
-                call::close(app);
-                *state.live.lock().await = None;
+                // Ends like a sign-out, but keeps what is on disk: the same account may sign in again. Not a
+                // session the user ended or began meanwhile: that one is theirs.
+                if !state.session.end(generation) {
+                    return false;
+                }
+                drop(end_session(app, state).await);
                 let _ = app.emit(SIGNED_OUT_EVENT, session_expired(app));
                 return false;
             }
@@ -605,6 +664,13 @@ async fn connect_inner(
     match web.buckets().await {
         Ok(b) => {
             convert::apply_buckets(&mut snapshot, &b);
+            // An answer without them says nothing of them.
+            if convert::has_folders(&b)
+                && let Ok(mut sh) = shared.lock()
+                && sh.folders.is_none()
+            {
+                sh.folders = Some(snapshot.folders.clone());
+            }
             probe["buckets"] = json!(b.get("status"));
         }
         Err(e) => probe["buckets"] = err_json(e),
@@ -627,11 +693,19 @@ async fn connect_inner(
             if ch.muted {
                 sh.muted.insert(ch.id.0.clone(), ch.notify_level());
             }
-            let title = match ch.kind {
-                ChatKind::Group { .. } | ChatKind::Broadcast => mostik_core::group_label(&ch.name),
-                _ => mostik_core::chat_title(&snapshot, ch),
+            let peer_name = match &ch.kind {
+                ChatKind::Direct { peer } => Some(
+                    snapshot
+                        .user(peer)
+                        .map_or_else(|| ch.name.clone(), |u| u.display_name.clone()),
+                ),
+                _ => None,
             };
+            let title = mostik_core::notification_title(ch, peer_name.as_deref());
             sh.titles.insert(ch.id.0.clone(), title);
+            if !ch.organizations.is_empty() {
+                sh.chat_orgs.insert(ch.id.0.clone(), ch.organizations.clone());
+            }
         }
         sh.learn_names(&snapshot.users);
         sh.channels = snapshot.mention_channels();

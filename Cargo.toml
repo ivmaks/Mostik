@@ -4,12 +4,15 @@ members = [
     "crates/mostik-core",
     "crates/mostik-ipc",
     "crates/mostik-yandex",
+    "crates/mostik-plugin-api",
+    "crates/mostik-plugin-host",
+    "examples/plugins/hello",
     "app/src-tauri",
     "app/ui",
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Ivan Tsarev"]
@@ -20,6 +23,8 @@ description = "Unofficial Slack-like desktop client for Yandex Telemost"
 mostik-core = { path = "crates/mostik-core" }
 mostik-ipc = { path = "crates/mostik-ipc" }
 mostik-yandex = { path = "crates/mostik-yandex" }
+mostik-plugin-api = { path = "crates/mostik-plugin-api" }
+mostik-plugin-host = { path = "crates/mostik-plugin-host" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -30,3 +35,22 @@ emojis = "0.9.1"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Plugins run in the wasmi interpreter, and a call's deadline is wall time: unoptimized, it runs them about 45
+# times slower, and a debug build stops plugins that a release build runs in time.
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+
+[profile.dev.package.wasmi_collections]
+opt-level = 3
+
+# The host beside them: on Windows, unoptimized host code calling into optimized wasmi crashes a debug build
+# (`STATUS_ACCESS_VIOLATION` in `Caller::get_export`) on any call a plugin makes into the host.
+[profile.dev.package.mostik-plugin-host]
+opt-level = 3

@@ -88,6 +88,12 @@ fn status(app: &AppHandle) -> UpdateStatus {
         .clone()
 }
 
+/// Whether the background checks are on (Preferences → Updates): those of the plugins' catalog
+/// follow them.
+pub fn auto_checks(app: &AppHandle) -> bool {
+    app.state::<UpdateState>().auto.load(Ordering::Relaxed)
+}
+
 /// Starts the periodic update check in the background; it skips its turns while turned off.
 pub fn start(app: &AppHandle) {
     if !supported() {
@@ -318,5 +324,30 @@ fn close_fds_on_exec() {
                 libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    /// The updater installs only what its signature vouches for: the version in the signed
+    /// trusted comment must be the one `latest.json` announces, so a tampered `latest.json`
+    /// cannot pair a new version number with an old, vulnerable bundle. No downgrades, no plain
+    /// HTTP.
+    #[test]
+    fn updater_config_is_pinned() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let updater = &conf["plugins"]["updater"];
+        assert_eq!(updater["requireSignedVersion"], Value::Bool(true));
+        assert_ne!(updater["allowDowngrades"], Value::Bool(true));
+        assert!(updater["pubkey"].as_str().is_some_and(|k| !k.is_empty()));
+        let endpoints = updater["endpoints"].as_array().expect("endpoints");
+        assert!(!endpoints.is_empty());
+        assert!(
+            endpoints
+                .iter()
+                .all(|e| e.as_str().is_some_and(|u| u.starts_with("https://")))
+        );
     }
 }
