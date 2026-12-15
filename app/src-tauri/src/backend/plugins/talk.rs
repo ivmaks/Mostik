@@ -1500,10 +1500,10 @@ where
             continue;
         };
         // Gone meanwhile: the user forgot it, or no plugin asks.
-        if !lock(&app.state::<AppState>().plugins.talk.0)
+        if lock(&app.state::<AppState>().plugins.talk.0)
             .runner
             .as_ref()
-            .is_some_and(|r| r.number == number)
+            .is_none_or(|r| r.number != number)
         {
             break;
         }
