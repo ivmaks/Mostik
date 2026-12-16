@@ -93,7 +93,9 @@ async fn main() {
 }
 
 async fn run() -> Res<()> {
-    let jar = store::load().ok_or("no saved session: sign in with Mostik first")?;
+    let jar = store::load()
+        .map_err(|e| e.to_string())?
+        .ok_or("no saved session: sign in with Mostik first")?;
     let ua = identity::user_agent(identity::BROWSER_UA);
     let mut web = WebClient::new(jar, ua.clone()).map_err(|e| e.to_string())?;
     let page = web.load_page().await.map_err(|e| e.to_string())?;

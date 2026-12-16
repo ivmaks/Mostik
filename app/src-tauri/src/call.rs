@@ -20,17 +20,17 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::time::{Duration, Instant};
 
 use mostik_core::ChatId;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use mostik_core::markup::MEETING_HOSTS;
 pub use mostik_core::markup::is_meeting_url;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use mostik_core::markup::{MEETING_HOSTS, is_meeting_origin};
 use mostik_yandex::session::CookieJar;
 use tauri::{AppHandle, Emitter, Manager, Url};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::backend::calls::Personal;
 
@@ -73,6 +73,8 @@ struct Active {
 pub struct CallState {
     /// Held while a window is being opened, so that two clicks do not open two windows.
     opening: Mutex<()>,
+    cancel_opening: watch::Sender<()>,
+    exiting: AtomicBool,
     active: StdMutex<Option<Active>>,
     /// Calls opened so far, in the window or in the default browser: the latest call's number.
     generation: AtomicU64,
@@ -88,11 +90,6 @@ const ENDED_KEPT: usize = 8;
 
 /// How long a call being ended holds back the exit of Mostik and the next call.
 const ENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn is_meeting_host(u: &Url) -> bool {
-    u.host_str().is_some_and(|h| MEETING_HOSTS.contains(&h))
-}
 
 /// A leading dot makes this a domain cookie in both Chromium and WebView2.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -189,15 +186,22 @@ enum NewWindow<'a> {
 /// script. Only the meeting asks Mostik for anything; a sign-in page on the way to it keeps its
 /// windows (#107).
 #[cfg(any(target_os = "windows", all(test, target_os = "linux")))]
-fn new_window<'a>(url: &'a str, source: &str, by_user: bool) -> NewWindow<'a> {
-    let meeting = is_meeting_url(source);
+fn new_window<'a>(url: &'a str, source: &str, main: bool, by_user: bool) -> NewWindow<'a> {
+    let meeting = main && is_meeting_url(source);
     match url.strip_prefix(ACTION_URL) {
         Some(action) if by_user && meeting => NewWindow::Action(action),
         Some(_) => NewWindow::Refused,
-        None if !elsewhere(url) => NewWindow::Opens,
-        None if !by_user => NewWindow::Refused,
-        None if meeting => NewWindow::Link,
-        None => NewWindow::Opens,
+        None if Url::parse(url).is_ok_and(|u| u.scheme() == "https" && is_yandex(&u)) => NewWindow::Opens,
+        None if by_user && meeting && elsewhere(url) => NewWindow::Link,
+        None if by_user
+            && main
+            && !meeting
+            && Url::parse(source).is_ok_and(|u| u.scheme() == "https")
+            && (matches!(url, "" | "about:blank") || Url::parse(url).is_ok_and(|u| u.scheme() == "https")) =>
+        {
+            NewWindow::Opens
+        }
+        None => NewWindow::Refused,
     }
 }
 
@@ -222,12 +226,20 @@ fn is_sign_in(u: &Url) -> bool {
 /// front; a different call is refused until the current one ends. `jar` is of session `session`.
 pub async fn open(app: &AppHandle, url: &str, info: CallInfo, jar: &CookieJar, session: u64) -> Result<(), String> {
     let state = app.state::<CallState>();
+    let cancel = state.cancel_opening.subscribe();
     let _opening = state.opening.lock().await;
+    if !can_open(app, &state, session, &cancel) {
+        return Err(SIGNED_OUT.into());
+    }
     if let Some((current, handle)) = current(app) {
-        imp::focus(app, &handle).await;
+        until_cancelled(&cancel, async {
+            imp::focus(app, &handle).await;
+            Ok(())
+        })
+        .await?;
         return if current.url == url { Ok(()) } else { Err(BUSY.into()) };
     }
-    open_locked(app, url, info, jar, None, session).await
+    open_locked(app, url, info, jar, None, (session, &cancel)).await
 }
 
 /// What a chat call opens with: its link, the session cookies and, for a call with a person the
@@ -259,9 +271,17 @@ where
     Fut: Future<Output = Result<Prepared, String>>,
 {
     let state = app.state::<CallState>();
+    let cancel = state.cancel_opening.subscribe();
     let _opening = state.opening.lock().await;
+    if !can_open(app, &state, session, &cancel) {
+        return Err(SIGNED_OUT.into());
+    }
     if let Some((current, handle)) = current(app) {
-        imp::focus(app, &handle).await;
+        until_cancelled(&cancel, async {
+            imp::focus(app, &handle).await;
+            Ok(())
+        })
+        .await?;
         return if is_asked_for(&current, &info, joined) {
             Ok(())
         } else {
@@ -269,7 +289,14 @@ where
         };
     }
     // The one just left ends first: the next one may be in the same meeting.
-    all_ended(app).await;
+    until_cancelled(&cancel, async {
+        all_ended(app).await;
+        Ok(())
+    })
+    .await?;
+    if !can_open(app, &state, session, &cancel) {
+        return Err(SIGNED_OUT.into());
+    }
     // What ended before this call was asked for is another one, if in the same meeting.
     if let Ok(mut ended) = state.ended.lock() {
         ended.clear();
@@ -279,8 +306,8 @@ where
         jar,
         personal,
         rings,
-    } = prepare().await?;
-    let opened = open_locked(app, &url, info, &jar, personal.clone(), session).await;
+    } = until_cancelled(&cancel, prepare()).await?;
+    let opened = open_locked(app, &url, info, &jar, personal.clone(), (session, &cancel)).await;
     // The person was rung for a call that did not open: they stop ringing. A call that was already
     // going on is left as it is, to be joined again.
     if opened.is_err() && rings {
@@ -297,6 +324,24 @@ fn is_asked_for(open: &Current, info: &CallInfo, joined: Option<&str>) -> bool {
         && joined.is_none_or(|url| same_meeting(&open.url, url))
 }
 
+fn can_open(app: &AppHandle, state: &CallState, session: u64, cancel: &watch::Receiver<()>) -> bool {
+    !state.exiting.load(Ordering::SeqCst)
+        && matches!(cancel.has_changed(), Ok(false))
+        && crate::backend::session_goes_on(app, session)
+}
+
+async fn until_cancelled<T>(
+    cancel: &watch::Receiver<()>,
+    task: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        // changed() marks the notification seen. Keep it unseen for the publish check.
+        _ = async { let mut copy = cancel.clone(); copy.changed().await } => Err(SIGNED_OUT.into()),
+        result = task => result,
+    }
+}
+
 /// The opening itself; the caller holds `CallState::opening` and has seen no open call. Only a
 /// Telemost meeting opens: the window gets the camera, the microphone and the session cookies,
 /// and without it the system would open any address it is given (`file://`, another app). Nothing
@@ -307,20 +352,20 @@ async fn open_locked(
     info: CallInfo,
     jar: &CookieJar,
     personal: Option<Personal>,
-    session: u64,
+    (session, cancel): (u64, &watch::Receiver<()>),
 ) -> Result<(), String> {
     if !is_meeting_url(url) {
         return Err(format!("not a Telemost meeting link: {url}"));
     }
-    if !crate::backend::session_goes_on(app, session) {
+    let state = app.state::<CallState>();
+    if !can_open(app, &state, session, cancel) {
         return Err(SIGNED_OUT.into());
     }
-    let state = app.state::<CallState>();
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let title = window_title(app, &info.label);
     let english = crate::backend::text(app, "ru", "en") == "en";
     let page = meeting_page(url, english);
-    let launched = imp::launch(app, &page, &title, jar, generation).await;
+    let launched = imp::launch(app, &page, &title, jar, generation, cancel).await;
     if let Err(e) = &launched {
         eprintln!("call: {e}");
     }
@@ -328,7 +373,7 @@ async fn open_locked(
         Some(handle) => {
             // Checked under the lock: a sign-out renews the session first and takes the call after.
             let taken = state.active.lock().is_ok_and(|mut active| {
-                let goes_on = crate::backend::session_goes_on(app, session);
+                let goes_on = can_open(app, &state, session, cancel);
                 if goes_on {
                     *active = Some(Active {
                         info: info.clone(),
@@ -338,22 +383,23 @@ async fn open_locked(
                         generation,
                         handle: handle.clone(),
                     });
+                    let _ = app.emit(CALL_EVENT, Some(&info));
                 }
                 goes_on
             });
             if !taken {
-                imp::close(app, &handle);
+                let app = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || imp::shutdown(&app, &handle)).await;
                 return Err(SIGNED_OUT.into());
             }
-            let _ = app.emit(CALL_EVENT, Some(&info));
             // Declined while the window was opening: the push came before the call had a window.
-            let gone = state.ended.lock().is_ok_and(|e| e.iter().any(|e| same_meeting(e, url)));
+            let gone = state.ended.lock().is_ok_and(|mut ended| take_ended(&mut ended, url));
             if gone {
-                ended_elsewhere(app, url);
+                close_ended_call(app, url);
             }
             Ok(())
         }
-        None if crate::backend::session_goes_on(app, session) => crate::backend::open_external(url),
+        None if can_open(app, &state, session, cancel) => crate::backend::open_external(url),
         None => Err(SIGNED_OUT.into()),
     }
 }
@@ -375,6 +421,31 @@ pub async fn focus(app: &AppHandle) {
 /// browser profile with the session cookies: at sign-out and when Mostik exits. Returns when
 /// that is done and a call with a person is ended for them too, within a few seconds.
 pub fn shutdown(app: &AppHandle) {
+    let state = app.state::<CallState>();
+    state.exiting.store(true, Ordering::SeqCst);
+    cancel_startup(&state);
+    // Chromium is a separate process. On Windows the private WebView dies with the app, and
+    // waiting for its startup here would block the main thread it needs.
+    #[cfg(target_os = "linux")]
+    let _opening = tauri::async_runtime::block_on(state.opening.lock());
+    shutdown_call(app);
+}
+
+pub async fn shutdown_session(app: &AppHandle) {
+    let state = app.state::<CallState>();
+    cancel_startup(&state);
+    let _opening = state.opening.lock().await;
+    let app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || shutdown_call(&app)).await;
+}
+
+fn cancel_startup(state: &CallState) {
+    // Publishing the handle and cancelling its startup take the same lock.
+    let _active = state.active.lock().unwrap_or_else(|e| e.into_inner());
+    state.cancel_opening.send_replace(());
+}
+
+fn shutdown_call(app: &AppHandle) {
     let active = app.state::<CallState>().active.lock().ok().and_then(|mut a| a.take());
     if let Some(active) = active {
         imp::shutdown(app, &active.handle);
@@ -400,6 +471,19 @@ pub fn close(app: &AppHandle) {
 /// Telemost says the call with a person at `url` has ended: declined, not answered or hung up on
 /// the other side. Its window closes, as there is no one left to talk to; nothing goes back.
 pub fn ended_elsewhere(app: &AppHandle, url: &str) {
+    if !close_ended_call(app, url) {
+        // Maybe the call whose window is opening now: it closes once it opens.
+        let state = app.state::<CallState>();
+        if let Ok(mut ended) = state.ended.lock() {
+            if ended.len() >= ENDED_KEPT {
+                ended.remove(0);
+            }
+            ended.push(url.to_owned());
+        }
+    }
+}
+
+fn close_ended_call(app: &AppHandle, url: &str) -> bool {
     let state = app.state::<CallState>();
     let active = state.active.lock().ok().and_then(|mut a| {
         // A call in a direct chat, however the user came to it.
@@ -408,20 +492,18 @@ pub fn ended_elsewhere(app: &AppHandle, url: &str) {
             .is_some_and(|a| a.info.chat_id.as_ref().is_some_and(ChatId::is_personal) && same_meeting(&a.url, url));
         if ours { a.take() } else { None }
     });
-    let Some(active) = active else {
-        // Maybe the call whose window is opening now: it closes once it opens.
-        if let Ok(mut ended) = state.ended.lock() {
-            if ended.len() >= ENDED_KEPT {
-                ended.remove(0);
-            }
-            ended.push(url.to_owned());
-        }
-        return;
-    };
+    let Some(active) = active else { return false };
     eprintln!("call: the call has ended on the other side, closing the window");
     imp::close(app, &active.handle);
     let _ = app.emit(CALL_EVENT, None::<CallInfo>);
     crate::backend::clear_meeting_status_later(app.clone());
+    true
+}
+
+fn take_ended(ended: &mut Vec<String>, url: &str) -> bool {
+    let before = ended.len();
+    ended.retain(|entry| !same_meeting(entry, url));
+    ended.len() != before
 }
 
 /// Whether two links are of the same meeting: the same number, whichever Telemost host.
@@ -540,8 +622,13 @@ fn requested(app: &AppHandle, generation: u64, action: &str) {
 
 /// A link to another site the meeting page opens in a new window: in the user's browser.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn open_link(url: &str) {
-    if !elsewhere(url) {
+fn open_link(app: &AppHandle, generation: u64, url: &str) {
+    let state = app.state::<CallState>();
+    let active = state
+        .active
+        .lock()
+        .is_ok_and(|a| a.as_ref().is_some_and(|a| a.generation == generation));
+    if !active || !elsewhere(url) {
         return;
     }
     if let Err(e) = crate::backend::open_external(url) {
@@ -707,7 +794,7 @@ fn page_script(title: &str) -> String {
   }};
   const openOut = url => {{
     const href = webLink(url);
-    if (href) window[{binding}]("open:" + href);
+    if (href) window.dispatchEvent(new CustomEvent("__mostikOpenLink", {{ detail: href }}));
     return !!href;
   }};
   let pageOpened = false;
@@ -769,7 +856,7 @@ fn window_title(app: &AppHandle, label: &str) -> String {
 mod imp {
     use std::io::pipe;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -781,9 +868,22 @@ mod imp {
     use tauri::{AppHandle, Manager};
 
     use super::{HEIGHT, MEETING_HOSTS, WIDTH};
-    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::Receiver;
 
-    use crate::cdp::{Cdp, Event};
+    use crate::cdp::{Cdp, EVENTS_SKIPPED, Event};
+
+    const LINK_WORLD: &str = "mostik-call-links";
+    const LINK_BINDING: &str = "__mostikOpenExternal";
+    // The isolated world reads Chromium's transient activation, which page code cannot fake
+    // by replacing APIs or calling a binding in the page world.
+    const LINK_SCRIPT: &str = r#"(() => {
+        if (window !== window.top) return;
+        const open = window.__mostikOpenExternal;
+        window.addEventListener("__mostikOpenLink", event => {
+            if (navigator.userActivation.isActive && typeof event.detail === "string")
+                open(event.detail);
+        });
+    })();"#;
 
     /// Lets the user pick the browser for calls, for example a Chromium build outside `PATH`.
     const BROWSER_ENV: &str = "MOSTIK_CALL_BROWSER";
@@ -831,7 +931,8 @@ mod imp {
         /// (network, storage, GPU) may still write to the profile for a moment, so the whole
         /// process group goes first, then the profile.
         fn dispose(&self) {
-            if let Some(mut child) = self.child.lock().ok().and_then(|mut c| c.take()) {
+            let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut child) = slot.take() {
                 // Before `wait`: until the leader is reaped its pid, and so the group id, cannot be
                 // reused, so the signal cannot reach an unrelated group.
                 // SAFETY: plain syscall; the group was created for this browser by `process_group(0)`.
@@ -839,6 +940,8 @@ mod imp {
                     libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
                 }
                 let _ = child.wait();
+            } else {
+                return;
             }
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(200));
@@ -858,13 +961,20 @@ mod imp {
         title: &str,
         jar: &CookieJar,
         generation: u64,
+        cancel: &tokio::sync::watch::Receiver<()>,
     ) -> Result<Option<Handle>, String> {
         let Some(browser) = find_browser() else {
             eprintln!("call: no Chromium-based browser found, opening the default browser");
             return Ok(None);
         };
         cleanup(app);
-        let profile = profile_dir(app, &browser, generation)?;
+        let profile = match profile_dir(app, &browser, generation) {
+            Ok(profile) => profile,
+            Err(e) => {
+                eprintln!("call: {e}, opening the default browser");
+                return Ok(None);
+            }
+        };
         // A tiny dark page first and the "connecting" page right after it: app mode needs a
         // real URL (`about:blank` gives an ordinary browser window), and Chromium names the
         // window's class after the start URL, so a whole page there would make it a page long.
@@ -887,18 +997,24 @@ mod imp {
             exited.dispose();
         });
         let loading = loading_page(app, title);
-        match prepare(&cdp, url, title, &loading, jar).await {
-            Ok(target) => {
-                let watch = close_when_left(app.clone(), generation, cdp.clone(), events, target.clone());
-                tauri::async_runtime::spawn(watch);
-                Ok(Some(Handle {
-                    cdp,
-                    target,
-                    browser: process,
-                }))
-            }
+        let starting = async {
+            let (target, session) = prepare(&cdp, title, &loading, jar).await?;
+            // Drain page events before navigation can generate them, including while its reply
+            // is still on the pipe.
+            let watch = close_when_left(app.clone(), generation, cdp.clone(), events, target.clone());
+            tauri::async_runtime::spawn(watch);
+            let shown = cdp.send("Page.navigate", json!({ "url": url }), Some(&session)).await?;
+            loaded(&shown)?;
+            Ok(target)
+        };
+        match super::until_cancelled(cancel, starting).await {
+            Ok(target) => Ok(Some(Handle {
+                cdp,
+                target,
+                browser: process,
+            })),
             Err(e) => {
-                let _ = cdp.send("Browser.close", json!({}), None).await;
+                let _ = tauri::async_runtime::spawn_blocking(move || process.dispose()).await;
                 Err(e)
             }
         }
@@ -1007,9 +1123,10 @@ mod imp {
         name.strip_prefix(PROFILE_PREFIX)?.split_once('-')?.0.parse().ok()
     }
 
-    /// The "connecting" page, cookies, camera and microphone, the window title, then the meeting.
-    async fn prepare(cdp: &Cdp, url: &str, title: &str, loading: &str, jar: &CookieJar) -> Result<String, String> {
+    /// The "connecting" page, cookies, camera and microphone, and the window title.
+    async fn prepare(cdp: &Cdp, title: &str, loading: &str, jar: &CookieJar) -> Result<(String, String), String> {
         let target = page_target(cdp).await?;
+        cdp.track_main_frame(&target);
         let session = cdp
             .send(
                 "Target.attachToTarget",
@@ -1028,6 +1145,7 @@ mod imp {
         cdp.send("Runtime.enable", json!({}), Some(session)).await?;
         cdp.send("Runtime.addBinding", json!({ "name": super::BINDING }), Some(session))
             .await?;
+        install_link_bridge(cdp, session).await?;
         cdp.send("Page.navigate", json!({ "url": loading }), Some(session))
             .await?;
         cdp.send("Storage.setCookies", json!({ "cookies": cookies(jar) }), None)
@@ -1043,9 +1161,26 @@ mod imp {
             Some(session),
         )
         .await?;
-        let shown = cdp.send("Page.navigate", json!({ "url": url }), Some(session)).await?;
-        loaded(&shown)?;
-        Ok(target)
+        Ok((target, session.to_owned()))
+    }
+
+    async fn install_link_bridge(cdp: &Cdp, session: &str) -> Result<(), String> {
+        cdp.send(
+            "Runtime.addBinding",
+            json!({ "name": LINK_BINDING, "executionContextName": LINK_WORLD }),
+            Some(session),
+        )
+        .await?;
+        cdp.send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({
+                "source": LINK_SCRIPT,
+                "worldName": LINK_WORLD
+            }),
+            Some(session),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Whether the page of `Page.navigate` that gave `answer` is there: with no network the command
@@ -1063,7 +1198,7 @@ mod imp {
         app: AppHandle,
         generation: u64,
         cdp: Arc<Cdp>,
-        mut events: UnboundedReceiver<Event>,
+        mut events: Receiver<Event>,
         target: String,
     ) {
         let mut watch = super::EndWatch::default();
@@ -1071,18 +1206,34 @@ mod imp {
         // What the window shows now: the events come in the order things happened in it.
         let mut page = String::new();
         let mut meeting = None;
+        let mut links = None;
         while let Some(e) = events.recv().await {
+            if matches!(e.method.as_str(), "Runtime.executionContextsCleared" | EVENTS_SKIPPED) {
+                if e.method == EVENTS_SKIPPED {
+                    page.clear();
+                }
+                meeting = None;
+                links = None;
+                continue;
+            }
             if let Some(context) = main_context(&e, &target) {
                 meeting = context;
+                links = None;
+                continue;
+            }
+            if let Some(context) = frame_context(&e, &target, Some(LINK_WORLD)) {
+                links = context;
+                continue;
+            }
+            if let Some(url) = bound_payload(&e, LINK_BINDING, links) {
+                if meeting.is_some() && asks.allows(&page, std::time::Instant::now()) {
+                    super::open_link(&app, generation, url);
+                }
                 continue;
             }
             if let Some(action) = binding_call(&e, meeting) {
-                if !asks.allows(&page, std::time::Instant::now()) {
-                    continue;
-                }
-                match action.strip_prefix("open:") {
-                    Some(url) => super::open_link(url),
-                    None => super::requested(&app, generation, action),
+                if asks.allows(&page, std::time::Instant::now()) {
+                    super::requested(&app, generation, action);
                 }
                 continue;
             }
@@ -1092,6 +1243,7 @@ mod imp {
             let same_document = e.method == "Page.navigatedWithinDocument";
             if watch.ends(&url, std::time::Instant::now(), same_document) {
                 eprintln!("call: left the meeting, closing the window");
+                drop(events);
                 let _ = cdp.send("Browser.close", json!({}), None).await;
                 return;
             }
@@ -1103,16 +1255,30 @@ mod imp {
     /// of its number on a meeting host, `None` inside on any other. Each page the window goes to
     /// gets one before its scripts run.
     pub(super) fn main_context(e: &Event, target: &str) -> Option<Option<i64>> {
+        frame_context(e, target, None)
+    }
+
+    fn frame_context(e: &Event, target: &str, world: Option<&str>) -> Option<Option<i64>> {
         if e.method != "Runtime.executionContextCreated" {
             return None;
         }
         let context = e.params.get("context")?;
         let aux = context.get("auxData")?;
-        let main = aux.get("frameId")?.as_str()? == target && aux.get("isDefault")?.as_bool()?;
-        main.then(|| {
-            let origin = tauri::Url::parse(context.get("origin")?.as_str()?).ok()?;
-            let meeting = origin.scheme() == "https" && super::is_meeting_host(&origin);
-            meeting.then(|| context.get("id")?.as_i64()).flatten()
+        let default = aux.get("isDefault")?.as_bool()?;
+        let expected = match world {
+            None => default,
+            Some(name) => !default && context.get("name")?.as_str() == Some(name),
+        };
+        (expected && aux.get("frameId")?.as_str()? == target).then(|| {
+            // An isolated world's origin label can be empty. Its frame must also pass the
+            // meeting navigation check before any request is acted on.
+            if world.is_none() {
+                let origin = tauri::Url::parse(context.get("origin")?.as_str()?).ok()?;
+                if !super::is_meeting_origin(&origin) {
+                    return None;
+                }
+            }
+            context.get("id")?.as_i64()
         })
     }
 
@@ -1120,10 +1286,14 @@ mod imp {
     /// and every page of the window has the binding: only the context `meeting` of the meeting page
     /// itself is heard (#107).
     pub(super) fn binding_call(e: &Event, meeting: Option<i64>) -> Option<&str> {
+        bound_payload(e, super::BINDING, meeting)
+    }
+
+    fn bound_payload<'a>(e: &'a Event, binding: &str, context: Option<i64>) -> Option<&'a str> {
         let ours = e.method == "Runtime.bindingCalled"
-            && e.params.get("name").and_then(Value::as_str) == Some(super::BINDING)
-            && meeting.is_some()
-            && e.params.get("executionContextId").and_then(Value::as_i64) == meeting;
+            && e.params.get("name").and_then(Value::as_str) == Some(binding)
+            && context.is_some()
+            && e.params.get("executionContextId").and_then(Value::as_i64) == context;
         ours.then(|| e.params.get("payload")?.as_str()).flatten()
     }
 
@@ -1236,34 +1406,47 @@ mod imp {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
 
-    /// A fresh profile directory, readable only by the user. The session cookies end up in it
-    /// (see `cookies`), so it lives in `$XDG_RUNTIME_DIR`, in memory, where even a profile left
-    /// by a crash or a power cut does not stay: under `snap.<name>` there for a snap browser,
-    /// which may write nowhere else. Without a runtime directory it falls back to the app cache
-    /// (`~/snap/<name>/common` for a snap browser); `cleanup` removes leftovers in any case.
+    /// A fresh private profile on tmpfs, including for a Snap browser. No session cookies
+    /// go to the browser if the runtime directory is unavailable or backed by a disk.
     fn profile_dir(app: &AppHandle, browser: &Path, generation: u64) -> Result<PathBuf, String> {
-        // The pid keeps two running Mostik processes (a release and a dev build) apart.
-        let name = format!("{PROFILE_PREFIX}{}-{generation}", std::process::id());
-        let id = &app.config().identifier;
-        let parent = match (runtime_dir(), snap_name(browser)) {
-            (Some(runtime), Some(snap)) => runtime.join(format!("{SNAP_RUNTIME_PREFIX}{snap}")).join(id),
-            (Some(runtime), None) => runtime.join(id),
-            (None, Some(snap)) => std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("snap").join(snap).join("common"))
-                .ok_or("no home directory")?,
-            (None, None) => app
-                .path()
-                .app_cache_dir()
-                .map_err(|e| format!("no cache directory: {e}"))?,
+        let runtime = runtime_dir().ok_or("no runtime directory for the call profile")?;
+        if !private_tmpfs(&runtime) {
+            return Err("the runtime directory is not a private tmpfs".into());
+        }
+        let parent = match snap_name(browser) {
+            Some(snap) => runtime.join(format!("{SNAP_RUNTIME_PREFIX}{snap}")),
+            None => runtime,
         };
-        let dir = parent.join(name);
-        let _ = std::fs::remove_dir_all(&dir);
+        let name = format!("{PROFILE_PREFIX}{}-{generation}", std::process::id());
+        let dir = parent.join(&app.config().identifier).join(name);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        if !private_tmpfs(&dir) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err("the call profile is not on a private tmpfs".into());
+        }
         Ok(dir)
+    }
+
+    pub(super) fn private_tmpfs(path: &Path) -> bool {
+        let Ok(dir) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+        else {
+            return false;
+        };
+        // SAFETY: fd belongs to dir; fstatfs writes the result on success.
+        unsafe {
+            let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            dir.metadata()
+                .is_ok_and(|m| m.uid() == libc::geteuid() && m.mode() & 0o077 == 0)
+                && libc::fstatfs(dir.as_raw_fd(), fs.as_mut_ptr()) == 0
+                && fs.assume_init().f_type == libc::TMPFS_MAGIC
+        }
     }
 
     /// Snap name of a browser started through `/snap/bin` (Ubuntu's Chromium).
@@ -1399,6 +1582,20 @@ b{{color:#f8f8f8;font-size:17px}}
             let c = cookies(&jar);
             assert_eq!(c[0]["url"], "https://telemost.360.yandex.ru/");
             assert!(c[0].get("domain").is_none());
+        }
+
+        #[test]
+        fn call_profile_accepts_only_a_private_tmpfs_directory() {
+            assert!(!private_tmpfs(Path::new("/")));
+            assert!(!private_tmpfs(Path::new("/dev/shm")));
+            if let Ok(profile) = tempfile::tempdir_in("/dev/shm") {
+                std::fs::set_permissions(profile.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(private_tmpfs(profile.path()));
+                let link_dir = tempfile::tempdir().unwrap();
+                let link = link_dir.path().join("link");
+                std::os::unix::fs::symlink(profile.path(), &link).unwrap();
+                assert!(!private_tmpfs(&link));
+            }
         }
 
         #[test]
@@ -1543,7 +1740,7 @@ b{{color:#f8f8f8;font-size:17px}}
         }
 
         /// Drives a real browser in headless mode: the pipe, cookies and permissions work, and
-        /// WebRTC is there. Needs Chromium or Chrome and the network: `cargo test -- --ignored`.
+        /// WebRTC is there. Needs Chromium or Chrome: `cargo test -- --ignored`.
         #[tokio::test]
         #[ignore]
         async fn real_browser_round_trip() {
@@ -1551,13 +1748,15 @@ b{{color:#f8f8f8;font-size:17px}}
                 eprintln!("no Chromium-based browser, skipped");
                 return;
             };
-            let profile = tempdir();
+            let profile = tempdir().join("round-trip");
+            std::fs::create_dir_all(&profile).unwrap();
             let (pipe, mut child) = spawn(
                 &browser,
                 &profile,
                 "about:blank",
                 &[
                     "--headless=new",
+                    "--host-resolver-rules=MAP * ~NOTFOUND",
                     "--use-fake-ui-for-media-stream",
                     "--use-fake-device-for-media-stream",
                 ],
@@ -1568,6 +1767,7 @@ b{{color:#f8f8f8;font-size:17px}}
                 let _ = tx.send(());
             });
             let target = page_target(&cdp).await.unwrap();
+            cdp.track_main_frame(&target);
             let jar = CookieJar {
                 cookies: vec![mostik_yandex::session::StoredCookie {
                     name: "mostik_test".into(),
@@ -1646,6 +1846,11 @@ b{{color:#f8f8f8;font-size:17px}}
                 seen |= main_frame_url(&e, &target).is_some_and(|u| u.starts_with("data:text/html,<title>"));
             }
             assert!(seen, "no Page.frameNavigated for the main frame");
+            assert_eq!(eval("console.log('x'.repeat(3_000_000)); 42").await, 42);
+            while let Ok(event) = events.try_recv() {
+                assert_ne!(event.method, EVENTS_SKIPPED);
+            }
+
             // "Chat" and "Invite" of the meeting page, posted to the messenger around it, reach
             // Mostik; other messages do not. What the messenger would answer goes to the page's
             // store, found in React's tree: "Chat" stops its spinner, "Settings" opens the dialog.
@@ -1671,24 +1876,38 @@ b{{color:#f8f8f8;font-size:17px}}
                 eval("acts.join()").await,
                 "chat/setIsChatLoading=false,settingsModal/setIsOpened=true"
             );
-            // Links the page opens in a new window go to Mostik: a link with `target=_blank` and
-            // `window.open`; one the page has handled itself, opens in a named window or of Yandex
-            // does not.
-            // On another page, a company's sign-in, they open as the page means them to.
+            // External links use a binding in the isolated world. A real Chromium activation
+            // lets a click (including a link handled via window.open) through.
+            install_link_bridge(&cdp, &s).await.unwrap();
             let page = "<a id=a target=_blank href='https://t.me/share'>t</a>\
                 <a id=b target=_blank href='https://example.org/b'>b</a><script>\
                 b.addEventListener('click', e => e.preventDefault());\
-                setTimeout(() => a.click(), 100); setTimeout(() => b.click(), 200);\
-                setTimeout(() => window.open('https://example.org/w'), 300);\
-                setTimeout(() => window.open('https://example.org/n', 'named'), 400);\
-                setTimeout(() => window.open('https://id.yandex.ru/personal'), 500)</script>";
+                setTimeout(() => a.click(), 100);\
+                setTimeout(() => window.open('https://example.org/script'), 200)</script>";
             let opened = |events: Vec<Event>| -> Vec<String> {
-                let asked = |e: &Event| Some(binding_call(e, e.params["executionContextId"].as_i64())?.to_owned());
-                events.iter().filter_map(asked).collect()
+                events
+                    .iter()
+                    .filter_map(|e| {
+                        let id = e.params["executionContextId"].as_i64();
+                        bound_payload(e, LINK_BINDING, id).map(str::to_owned)
+                    })
+                    .collect()
             };
             let meeting = "https://telemost.360.yandex.ru/j/1";
-            let there = opened(show(&cdp, &mut events, &s, meeting, page).await);
-            assert_eq!(there, ["open:https://t.me/share", "open:https://example.org/w"]);
+            let unsolicited = opened(show(&cdp, &mut events, &s, meeting, page).await);
+            assert!(unsolicited.is_empty(), "{unsolicited:?}");
+            assert_eq!(eval("typeof window.__mostikOpenExternal").await, "undefined");
+            cdp.send(
+                "Runtime.evaluate",
+                json!({
+                    "userGesture": true,
+                    "expression": "a.click(); setTimeout(() => { b.click(); window.open('https://example.org/w'); window.open('https://example.org/n', 'named'); window.open('https://id.yandex.ru/personal'); }, 50)"
+                }),
+                Some(&s),
+            ).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let there = opened(std::iter::from_fn(|| events.try_recv().ok()).collect());
+            assert_eq!(there, ["https://t.me/share", "https://example.org/w"]);
             let page = "<a id=a target=_blank href='https://example.org/help'>?</a><script>\
                 addEventListener('click', e => { window.kept = !e.defaultPrevented; });\
                 setTimeout(() => a.click(), 100)</script>";
@@ -1727,7 +1946,16 @@ b{{color:#f8f8f8;font-size:17px}}
             };
             let profile = tempdir().join("heard");
             std::fs::create_dir_all(&profile).unwrap();
-            let (pipe, mut child) = spawn(&browser, &profile, "about:blank", &["--headless=new"]).unwrap();
+            let (pipe, mut child) = spawn(
+                &browser,
+                &profile,
+                "about:blank",
+                &[
+                    "--headless=new",
+                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
+                ],
+            )
+            .unwrap();
             let (cdp, mut events) = Cdp::start(pipe.0, pipe.1, || {});
             let target = page_target(&cdp).await.unwrap();
             let attach = json!({ "targetId": target, "flatten": true });
@@ -1892,7 +2120,7 @@ b{{color:#f8f8f8;font-size:17px}}
         /// the next three seconds.
         async fn show(
             cdp: &Arc<Cdp>,
-            events: &mut UnboundedReceiver<Event>,
+            events: &mut Receiver<Event>,
             session: &str,
             url: &'static str,
             page: &str,
@@ -1904,7 +2132,8 @@ b{{color:#f8f8f8;font-size:17px}}
             let (cdp2, s) = (cdp.clone(), session.to_owned());
             tokio::spawn(async move { cdp2.send("Page.navigate", json!({ "url": url }), Some(&s)).await });
             let body = base64::engine::general_purpose::STANDARD.encode(page);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut first_request = true;
+            let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             let mut seen = vec![];
             while let Ok(Some(e)) = tokio::time::timeout_at(deadline, events.recv()).await {
                 if e.method == "Fetch.requestPaused" {
@@ -1912,6 +2141,10 @@ b{{color:#f8f8f8;font-size:17px}}
                     let answer = json!({ "requestId": e.params["requestId"], "responseCode": 200,
                         "responseHeaders": html, "body": body });
                     cdp.send("Fetch.fulfillRequest", answer, Some(session)).await.unwrap();
+                    if first_request {
+                        first_request = false;
+                        deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    }
                 } else {
                     seen.push(e);
                 }
@@ -1933,14 +2166,17 @@ mod imp {
     use std::sync::Mutex;
 
     use mostik_yandex::session::CookieJar;
-    use tauri::webview::{Color, PermissionKind, PermissionResponse};
+    use tauri::webview::Color;
     use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
-        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT, ICoreWebView2_2, ICoreWebView2NewWindowRequestedEventArgs,
-        ICoreWebView2NewWindowRequestedEventArgs3,
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT, COREWEBVIEW2_FRAME_KIND, COREWEBVIEW2_FRAME_KIND_MAIN_FRAME,
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2_2,
+        ICoreWebView2FrameInfo2, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2NewWindowRequestedEventArgs3,
+        ICoreWebView2PermissionRequestedEventArgs3,
     };
-    use webview2_com::{NewWindowRequestedEventHandler, take_pwstr};
+    use webview2_com::{NewWindowRequestedEventHandler, PermissionRequestedEventHandler, take_pwstr};
     use windows_core::{BOOL, HSTRING, Interface, PWSTR};
 
     use super::{HEIGHT, NewWindow, WIDTH};
@@ -1958,6 +2194,7 @@ mod imp {
         title: &str,
         jar: &CookieJar,
         generation: u64,
+        cancel: &tokio::sync::watch::Receiver<()>,
     ) -> Result<Option<Handle>, String> {
         let meeting: tauri::Url = url.parse().map_err(|e| format!("meeting URL: {e}"))?;
         let blank = "about:blank".parse().map_err(|e| format!("{e}"))?;
@@ -1969,17 +2206,6 @@ mod imp {
         let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
             .title(title)
             .incognito(true)
-            // The user has asked for the call, so the meeting page gets the camera and the
-            // microphone without another prompt, as on Linux.
-            .on_permission_request(|webview, kind| {
-                let meeting = webview
-                    .url()
-                    .is_ok_and(|u| u.scheme() == "https" && super::is_meeting_host(&u));
-                match kind {
-                    PermissionKind::Microphone | PermissionKind::Camera if meeting => PermissionResponse::Allow,
-                    _ => PermissionResponse::Default,
-                }
-            })
             .initialization_script(super::page_script(title))
             // The end of the call, as on Linux (`EndWatch`). Routing inside the page does not
             // come here; on the bare meeting page the page script covers it with `ENDED_URL`.
@@ -2005,6 +2231,7 @@ mod imp {
             .map_err(|e| format!("could not open the call window: {e}"))?;
         crate::webview::harden(&window);
         watch_new_windows(&window, generation);
+        watch_permissions(&window);
         let app2 = app.clone();
         window.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
@@ -2012,28 +2239,80 @@ mod imp {
             }
         });
         // The cookies go in before the meeting loads, so the page sees the session at once.
-        if let Err(e) = set_cookies(&window, jar).await {
-            eprintln!("call: could not set the session cookies: {e}");
+        let prepared = super::until_cancelled(cancel, async {
+            if let Err(e) = set_cookies(&window, jar).await {
+                eprintln!("call: could not set the session cookies: {e}");
+            }
+            if !matches!(cancel.has_changed(), Ok(false)) {
+                return Err(super::SIGNED_OUT.into());
+            }
+            window
+                .navigate(meeting)
+                .map_err(|e| format!("could not open the meeting: {e}"))
+        })
+        .await;
+        if let Err(e) = prepared {
+            let _ = window.close();
+            return Err(e);
         }
-        window
-            .navigate(meeting)
-            .map_err(|e| format!("could not open the meeting: {e}"))?;
         Ok(Some(Handle { label }))
     }
 
-    /// Decides on the new windows the page asks for (see [`super::new_window`]), "Chat" and "Invite"
-    /// of the meeting page among them (see `page_script`). In the event itself, where WebView2 tells
-    /// whose window it is and whether the user's click or key did it, which Tauri does not pass on.
-    /// Its own handler comes first and, with no `on_new_window`, refuses them all: so it stays where
-    /// WebView2 does not tell.
+    fn watch_permissions(window: &WebviewWindow) {
+        let watched = window.with_webview(move |pw| {
+            let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                // SAFETY: event arguments live on this thread until the handler returns.
+                unsafe {
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    args.PermissionKind(&mut kind)?;
+                    if !matches!(
+                        kind,
+                        COREWEBVIEW2_PERMISSION_KIND_CAMERA | COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                    ) {
+                        return Ok(());
+                    }
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    if tauri::Url::parse(&uri).is_ok_and(|u| super::is_meeting_origin(&u)) {
+                        args.cast::<ICoreWebView2PermissionRequestedEventArgs3>()?
+                            .SetSavesInProfile(false)?;
+                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                    }
+                    Ok(())
+                }
+            }));
+            let mut token = 0;
+            // SAFETY: WebView2 COM calls on the webview's own thread.
+            let added = unsafe {
+                pw.controller()
+                    .CoreWebView2()
+                    .and_then(|webview| webview.add_PermissionRequested(&handler, &mut token))
+            };
+            if let Err(e) = added {
+                eprintln!("call: could not set automatic media permissions: {e}");
+            }
+        });
+        if let Err(e) = watched {
+            eprintln!("call: could not set automatic media permissions: {e}");
+        }
+    }
+
+    /// Uses WebView2's source frame and gesture information for new windows. Wry's earlier
+    /// handler denies popups by default. Yandex popups and HTTPS sign-in popups approved by
+    /// `new_window` reset that decision.
     fn watch_new_windows(window: &WebviewWindow, generation: u64) {
         let app = window.app_handle().clone();
         let watched = window.with_webview(move |pw| {
             let asks = Mutex::new(super::Asks::default());
             let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                let (url, source, by_user) = asked_for(&args)?;
-                let what = super::new_window(&url, &source, by_user);
+                // SAFETY: the arguments of the event, alive while it is handled.
+                unsafe { args.SetHandled(true)? };
+                let (url, source, main, by_user) = asked_for(&args)?;
+                let what = super::new_window(&url, &source, main, by_user);
                 if what == NewWindow::Opens {
                     // SAFETY: the arguments of the event, alive while it is handled.
                     return unsafe { args.SetHandled(false) };
@@ -2053,7 +2332,7 @@ mod imp {
                         match action {
                             Some(action) => super::requested(&app, generation, &action),
                             // Another site goes to the user's browser, as on Linux (see `elsewhere`).
-                            None => super::open_link(&url),
+                            None => super::open_link(&app, generation, &url),
                         }
                     });
                 }
@@ -2076,7 +2355,9 @@ mod imp {
     }
 
     /// The address of a new window, that of the frame that asks for it, and whether the user did it.
-    fn asked_for(args: &ICoreWebView2NewWindowRequestedEventArgs) -> windows_core::Result<(String, String, bool)> {
+    fn asked_for(
+        args: &ICoreWebView2NewWindowRequestedEventArgs,
+    ) -> windows_core::Result<(String, String, bool, bool)> {
         let (mut url, mut source, mut by_user) = (PWSTR::null(), PWSTR::null(), BOOL::default());
         // SAFETY: the arguments of the event, alive while it is handled; the strings are the
         // caller's to free, as `take_pwstr` does.
@@ -2087,8 +2368,14 @@ mod imp {
                 .OriginalSourceFrameInfo()?;
             frame.Source(&mut source)?;
             let source = take_pwstr(source);
+            let mut kind = COREWEBVIEW2_FRAME_KIND::default();
+            let main = frame
+                .cast::<ICoreWebView2FrameInfo2>()
+                .and_then(|frame| frame.FrameKind(&mut kind))
+                .is_ok()
+                && kind == COREWEBVIEW2_FRAME_KIND_MAIN_FRAME;
             args.Uri(&mut url)?;
-            Ok((take_pwstr(url), source, by_user.as_bool()))
+            Ok((take_pwstr(url), source, main, by_user.as_bool()))
         }
     }
 
@@ -2181,6 +2468,7 @@ mod imp {
         _title: &str,
         _jar: &CookieJar,
         _generation: u64,
+        _cancel: &tokio::sync::watch::Receiver<()>,
     ) -> Result<Option<Handle>, String> {
         Ok(None)
     }
@@ -2201,6 +2489,67 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opening_cancelled_by_shutdown_stays_cancelled() {
+        let state = CallState::default();
+        let receiver = state.cancel_opening.subscribe();
+        let mut opening = std::pin::pin!(until_cancelled(&receiver, std::future::pending::<Result<(), String>>()));
+        assert!(futures_util::poll!(&mut opening).is_pending());
+        cancel_startup(&state);
+        assert_eq!(opening.await.unwrap_err(), SIGNED_OUT);
+        assert_eq!(
+            until_cancelled(&receiver, async { Ok(1) }).await.unwrap_err(),
+            SIGNED_OUT
+        );
+        let next = state.cancel_opening.subscribe();
+        assert_eq!(until_cancelled(&next, async { Ok(2) }).await.unwrap(), 2);
+    }
+
+    #[test]
+    fn a_matching_end_is_consumed_even_for_duplicate_notifications() {
+        let url = "https://telemost.360.yandex.ru/j/1";
+        let other = "https://telemost.360.yandex.ru/j/2";
+        let mut ended = vec![
+            other.into(),
+            url.into(),
+            "https://telemost.yandex.ru/private-join/1".into(),
+        ];
+        assert!(take_ended(&mut ended, url));
+        assert!(!take_ended(&mut ended, url));
+        assert_eq!(ended, [other]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn media_permission_requires_an_exact_meeting_origin() {
+        for (url, allowed) in [
+            ("https://telemost.360.yandex.ru", true),
+            ("https://telemost.yandex.ru:443", true),
+            ("http://telemost.yandex.ru", false),
+            ("https://telemost.yandex.ru:8443", false),
+            ("https://example.telemost.yandex.ru", false),
+            ("https://telemost.yandex.ru.example.org", false),
+        ] {
+            assert_eq!(is_meeting_origin(&Url::parse(url).unwrap()), allowed, "{url}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn cookie_import_keeps_http_only_and_protects_legacy_sessions() {
+        use mostik_yandex::session::StoredCookie;
+        let old: StoredCookie =
+            serde_json::from_str(r#"{"name":"Session_id","value":"secret","domain":"yandex.ru"}"#).unwrap();
+        assert!(old.http_only);
+        for http_only in [false, true] {
+            let from_browser = tauri::webview::Cookie::build(("preference", "1"))
+                .http_only(http_only)
+                .build();
+            let cookie = StoredCookie::from_browser(&from_browser, true);
+            assert_eq!(cookie.http_only, http_only);
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
@@ -2239,18 +2588,18 @@ mod tests {
         }
     }
 
-    /// On Windows only the user's click in the meeting page asks Mostik for anything; a page on the
-    /// way to the meeting and a frame in it keep the windows the user opens there (#107).
+    /// Only the top-level meeting page may ask Mostik to open anything. A top-level sign-in
+    /// page can open its HTTPS popups inside WebView2, including those that start blank (#107).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn a_new_window_is_mostiks_only_from_the_meeting() {
         let meeting = "https://telemost.360.yandex.ru/private-join/1?theme=dark";
         let chat = format!("{ACTION_URL}chat");
         let link = "https://t.me/share";
-        assert_eq!(new_window(&chat, meeting, true), NewWindow::Action("chat"));
-        assert_eq!(new_window(link, meeting, true), NewWindow::Link);
+        assert_eq!(new_window(&chat, meeting, true, true), NewWindow::Action("chat"));
+        assert_eq!(new_window(link, meeting, true, true), NewWindow::Link);
         for url in [&chat, link] {
-            assert_eq!(new_window(url, meeting, false), NewWindow::Refused, "a script");
+            assert_eq!(new_window(url, meeting, true, false), NewWindow::Refused, "a script");
         }
         for source in [
             "https://sso.example/",
@@ -2258,12 +2607,32 @@ mod tests {
             "https://telemost.yandex.ru/",
             "",
         ] {
-            assert_eq!(new_window(&chat, source, true), NewWindow::Refused, "{source}");
-            assert_eq!(new_window(link, source, true), NewWindow::Opens, "{source}");
-            assert_eq!(new_window(link, source, false), NewWindow::Refused, "{source}");
+            assert_eq!(new_window(&chat, source, true, true), NewWindow::Refused, "{source}");
+            let expected = if source.starts_with("https://") {
+                NewWindow::Opens
+            } else {
+                NewWindow::Refused
+            };
+            assert_eq!(new_window(link, source, true, true), expected, "{source}");
+            assert_eq!(new_window(link, source, false, true), NewWindow::Refused, "{source}");
+            assert_eq!(new_window("http://id.example/", source, true, true), NewWindow::Refused);
+            assert_eq!(new_window(link, source, true, false), NewWindow::Refused, "{source}");
+        }
+        for blank in ["", "about:blank"] {
+            let sign_in = "https://sso.example/";
+            assert_eq!(new_window(blank, sign_in, true, true), NewWindow::Opens);
+            assert_eq!(new_window(blank, sign_in, false, true), NewWindow::Refused);
+            assert_eq!(new_window(blank, sign_in, true, false), NewWindow::Refused);
+            assert_eq!(new_window(blank, "http://sso.example/", true, true), NewWindow::Refused);
+            assert_eq!(new_window(blank, meeting, true, true), NewWindow::Refused);
         }
         let yandex = "https://id.yandex.ru/personal";
-        assert_eq!(new_window(yandex, meeting, false), NewWindow::Opens);
+        assert_eq!(new_window(yandex, meeting, true, false), NewWindow::Opens);
+        assert_eq!(new_window(link, meeting, false, true), NewWindow::Refused);
+        assert_eq!(new_window(&chat, meeting, false, true), NewWindow::Refused);
+        for unsafe_url in ["http://id.yandex.ru/personal", "file:///tmp/test", "javascript:void(0)"] {
+            assert_eq!(new_window(unsafe_url, meeting, true, true), NewWindow::Refused);
+        }
     }
 
     /// A call ringing in a chat whose other call is open is not that one: "Accept" must not take it
@@ -2319,6 +2688,7 @@ mod tests {
         assert!(!is_meeting_url("https://telemost.yandex.ru/"));
         assert!(!is_meeting_url("https://telemost.yandex.ru/j/"));
         assert!(!is_meeting_url("http://telemost.yandex.ru/j/1"));
+        assert!(!is_meeting_url("https://telemost.yandex.ru:8443/j/1"));
         assert!(!is_meeting_url("https://telemost.yandex.ru.evil.example/j/1"));
         assert!(!is_meeting_url("https://example.org/j/1"));
         assert!(is_meeting_url(

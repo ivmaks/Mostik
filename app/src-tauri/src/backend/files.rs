@@ -577,11 +577,21 @@ async fn save_file_as(
                 return Err(STOPPED.into());
             }
             let dir = app.path().download_dir().map_err(|e| e.to_string())?;
-            let (path, file) = crate::downloads::create_new(&dir, &crate::downloads::safe_name(&name))
+            let staging = dir.clone();
+            let save_failed = |e: std::io::Error| {
+                eprintln!("could not save the file: {e}");
+                cmd::DOWNLOAD_SAVE_FAILED.to_owned()
+            };
+            let (file, staged) = tokio::task::spawn_blocking(move || crate::downloads::stage(&staging))
                 .await
-                .map_err(|e| format!("could not save the file: {e}"))?;
-            download_to(app, &live, (&file_id, download), file, &path, rule.limit, stopped).await?;
-            crate::downloads::mark_from_internet(&path);
+                .map_err(|e| e.to_string())?
+                .map_err(save_failed)?;
+            download_to(app, &live, (&file_id, download), file.into(), rule.limit, stopped).await?;
+            let safe = crate::downloads::safe_name(&name);
+            let path = tokio::task::spawn_blocking(move || crate::downloads::publish(staged, &dir, &safe))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(save_failed)?;
             if let Ok(mut known) = state.known_files.lock() {
                 known.saved(&file_id, &name, path.clone());
             }
@@ -662,15 +672,14 @@ impl<W: tokio::io::AsyncWrite + Unpin, F: FnMut(u64) + Unpin> tokio::io::AsyncWr
 /// What a save stopped by [`cancel_download`] fails with.
 const STOPPED: &str = "the download was cancelled";
 
-/// Writes attachment `file_id` into `file`, just created at `path`, as it arrives, up to `limit`
+/// Writes attachment `file_id` into the staging `file`, as it arrives, up to `limit`
 /// bytes, telling the UI how far download `download` has got ([`DOWNLOAD_EVENT`]), until `stopped`
-/// says to stop ([`cancel_download`]); a failed or stopped download leaves no file behind.
+/// says to stop ([`cancel_download`]). The caller publishes the staging file on success.
 async fn download_to(
     app: &AppHandle,
     live: &Live,
     (file_id, download): (&str, u64),
     file: tokio::fs::File,
-    path: &std::path::Path,
     limit: u64,
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
@@ -690,16 +699,10 @@ async fn download_to(
         got: 0,
         report,
     };
-    let downloaded = tokio::select! {
-        done = live.web.download(file_id, &mut out, limit) => done.map_err(|e| e.to_string()),
+    tokio::select! {
+        done = live.web.download(file_id, &mut out, limit) => done.map(drop).map_err(|e| e.to_string()),
         Ok(()) = stopped => Err(STOPPED.to_owned()),
-    };
-    drop(out);
-    if let Err(e) = downloaded {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(e);
     }
-    Ok(())
 }
 
 /// × on the card of a download going on: it stops, and the part saved goes.

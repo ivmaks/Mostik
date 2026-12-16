@@ -22,6 +22,9 @@ const FIRST_CHECK: Duration = Duration::from_secs(10);
 const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// How long a check may wait for GitHub. (The updater's own timeout would also cut the download.)
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
+const MAX_ARTIFACT: usize = 256 * 1024 * 1024;
 
 /// What the UI shows in the top bar and in Preferences → Updates.
 pub use mostik_ipc::UpdateStatus;
@@ -114,7 +117,7 @@ pub fn start(app: &AppHandle) {
 }
 
 fn updater(app: &AppHandle) -> Result<Updater, String> {
-    let builder = app.updater_builder();
+    let builder = app.updater_builder().configure_client(release_redirects);
     #[cfg(target_os = "linux")]
     let builder = builder.target(linux_target());
     builder.build().map_err(|e| e.to_string())
@@ -217,6 +220,92 @@ pub async fn check_update(app: AppHandle) -> Result<Out<cmd::CheckUpdate>, Strin
     })
 }
 
+/// Releases start at Mostik's GitHub repository. GitHub serves the assets through its
+/// release CDN, including redirects from the configured latest.json endpoint.
+fn release_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host_str() {
+            Some("github.com") => {
+                let p = url.path().to_ascii_lowercase();
+                ["/mostik-dev/mostik", "/tsarev-i/mostik"].iter().any(|repo| {
+                    p.strip_prefix(repo).is_some_and(|path| {
+                        path.starts_with("/releases/download/") || path.starts_with("/releases/latest/download/")
+                    })
+                })
+            }
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
+            _ => false,
+        }
+}
+
+fn release_redirect_allowed(url: &reqwest::Url, previous: usize) -> bool {
+    previous < 5 && release_url(url)
+}
+
+fn release_redirects(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|hop| {
+            if !release_redirect_allowed(hop.url(), hop.previous().len()) {
+                hop.error("unapproved update redirect")
+            } else {
+                hop.follow()
+            }
+        }))
+}
+
+async fn download_artifact(update: &Update, progress: impl FnMut(usize, Option<u64>)) -> Result<Vec<u8>, String> {
+    if !release_url(&update.download_url) {
+        return Err("unapproved update URL".into());
+    }
+    let tls = mostik_yandex::net::http_tls().map_err(|e| e.to_string())?;
+    let client = release_redirects(reqwest::Client::builder())
+        .tls_backend_preconfigured(tls)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .read_timeout(DOWNLOAD_STALL)
+        .user_agent(concat!("Mostik/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .get(update.download_url.clone())
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .map_err(download_error)?;
+    if !response.status().is_success() {
+        return Err(format!("update download returned {}", response.status()));
+    }
+    artifact_bytes(response, MAX_ARTIFACT, progress).await
+}
+
+fn download_error(error: reqwest::Error) -> String {
+    error.without_url().to_string()
+}
+
+async fn artifact_bytes(
+    mut response: reqwest::Response,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>),
+) -> Result<Vec<u8>, String> {
+    let total = response.content_length();
+    let too_large = || "the update exceeds the download size limit".to_owned();
+    if total.is_some_and(|len| len > limit as u64) {
+        return Err(too_large());
+    }
+    let mut buffer = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(download_error)? {
+        if chunk.len() > limit - buffer.len() {
+            return Err(too_large());
+        }
+        buffer.extend_from_slice(&chunk);
+        progress(chunk.len(), total);
+    }
+    Ok(buffer)
+}
+
 /// Downloads and installs the update found by the last check, then restarts Mostik.
 /// On Windows the NSIS setup takes over: the app exits and the setup starts it again.
 #[tauri::command]
@@ -257,7 +346,18 @@ pub async fn install_update(app: AppHandle) -> Result<Out<cmd::InstallUpdate>, S
             },
         );
     };
-    match update.download_and_install(progress, || {}).await {
+    let result = match download_artifact(&update, progress).await {
+        Ok(bytes) => {
+            let installer = update.clone();
+            // The updater verifies both the bundle signature and the signed version in install().
+            tokio::task::spawn_blocking(move || installer.install(bytes))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|result| result.map_err(|e| e.to_string()))
+        }
+        Err(e) => Err(e),
+    };
+    match result {
         Ok(()) => {
             // The new process runs while this one is still exiting: it must not hand over to it.
             crate::instance::release();
@@ -279,10 +379,8 @@ pub async fn install_update(app: AppHandle) -> Result<Out<cmd::InstallUpdate>, S
             *found = Some(update);
             set_status(&app, UpdateStatus::Available { version });
             drop(found);
-            Err(format!(
-                "{}: {e}",
-                crate::backend::text(&app, "Не удалось обновить Мостик", "Could not update Mostik")
-            ))
+            eprintln!("update failed: {e}");
+            Err(mostik_ipc::cmd::UPDATE_FAILED.into())
         }
     }
 }
@@ -329,7 +427,92 @@ fn close_fds_on_exec() {
 
 #[cfg(test)]
 mod tests {
+    use super::{artifact_bytes, release_redirect_allowed, release_url};
     use serde_json::Value;
+
+    #[test]
+    fn only_approved_https_release_urls_are_used() {
+        for (url, allowed) in [
+            (
+                "https://github.com/tsarev-i/Mostik/releases/latest/download/latest.json",
+                true,
+            ),
+            ("https://github.com/tsarev-i/Mostik/releases/download/v1/bundle", true),
+            ("https://github.com/mostik-dev/MoStIk/releases/download/v1/bundle", true),
+            (
+                "https://github.com/mostik-dev/Mostik/releases/latest/download/latest.json",
+                true,
+            ),
+            (
+                "https://github.com/mostik-dev/Mostik-other/releases/download/v1/bundle",
+                false,
+            ),
+            ("https://release-assets.githubusercontent.com/file?signature=test", true),
+            ("https://objects.githubusercontent.com/file", true),
+            ("https://github.com/another/project/releases/download/v1/bundle", false),
+            (
+                "https://github.com/tsarev-i/Mostik/releases/download/../../../other",
+                false,
+            ),
+            ("https://release-assets.githubusercontent.com.example.org/file", false),
+            ("http://release-assets.githubusercontent.com/file", false),
+            ("https://release-assets.githubusercontent.com:8443/file", false),
+            ("https://name@release-assets.githubusercontent.com/file", false),
+        ] {
+            assert_eq!(release_url(&url.parse().unwrap()), allowed, "{url}");
+        }
+    }
+
+    #[test]
+    fn release_redirect_can_follow_the_repository_move() {
+        let old = "https://github.com/tsarev-i/Mostik/releases/latest/download/latest.json"
+            .parse()
+            .unwrap();
+        let new = "https://github.com/mostik-dev/Mostik/releases/latest/download/latest.json"
+            .parse()
+            .unwrap();
+        let cdn = "https://release-assets.githubusercontent.com/asset".parse().unwrap();
+        let other = "https://github.com/other/Mostik/releases/latest/download/latest.json"
+            .parse()
+            .unwrap();
+        assert!(release_url(&old));
+        assert!(release_redirect_allowed(&new, 1));
+        assert!(release_redirect_allowed(&cdn, 2));
+        assert!(!release_redirect_allowed(&other, 1));
+        assert!(!release_redirect_allowed(&new, 5));
+    }
+
+    #[tokio::test]
+    async fn artifact_download_rejects_excess_streamed_bytes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (socket, _) = server.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+        let mut received = 0;
+        assert!(artifact_bytes(response, 4, |n, _| received += n).await.is_err());
+        assert_eq!(received, 3);
+        served.await.unwrap();
+    }
 
     /// The updater installs only what its signature vouches for: the version in the signed
     /// trusted comment must be the one `latest.json` announces, so a tampered `latest.json`
@@ -344,10 +527,9 @@ mod tests {
         assert!(updater["pubkey"].as_str().is_some_and(|k| !k.is_empty()));
         let endpoints = updater["endpoints"].as_array().expect("endpoints");
         assert!(!endpoints.is_empty());
-        assert!(
-            endpoints
-                .iter()
-                .all(|e| e.as_str().is_some_and(|u| u.starts_with("https://")))
-        );
+        assert!(endpoints.iter().all(|e| {
+            e.as_str()
+                .is_some_and(|u| u.starts_with("https://") && u.parse().is_ok_and(|url| release_url(&url)))
+        }));
     }
 }

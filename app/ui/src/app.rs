@@ -53,7 +53,7 @@ pub(crate) use downloads::progress as download_progress;
 pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
-pub use state::{ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
+pub use state::{BootRetry, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
 pub(crate) use voice::ended as voice_ended;
 
 use avatar::HoverTip;
@@ -636,7 +636,7 @@ pub fn App() -> impl IntoView {
 
     if live {
         ops::subscribe(c);
-        spawn_local(async move { ops::apply_boot(c, bridge::bootstrap().await) });
+        ops::bootstrap(c, true);
     } else {
         #[cfg(feature = "demo")]
         show_demo(c);
@@ -653,7 +653,7 @@ pub fn App() -> impl IntoView {
             match phase {
             Phase::Ready => view! { <Workspace/> }.into_any(),
             Phase::Loading(text) => view! { <Splash text=text/> }.into_any(),
-            Phase::Login { reason } => view! { <LoginScreen reason=reason/> }.into_any(),
+            Phase::Login { reason, retry } => view! { <LoginScreen reason=reason can_retry=retry.is_some()/> }.into_any(),
             }
         }}
         <HoverTip/>
@@ -751,9 +751,12 @@ fn Splash(text: &'static str) -> impl IntoView {
 }
 
 #[component]
-fn LoginScreen(reason: Option<String>) -> impl IntoView {
+fn LoginScreen(reason: Option<String>, can_retry: bool) -> impl IntoView {
     let c = ctx();
     let start = move |_| {
+        if !matches!(c.phase.get_untracked(), Phase::Login { .. }) {
+            return;
+        }
         c.phase.set(Phase::Loading(tr().finish_login));
         spawn_local(async move { ops::apply_boot(c, bridge::login().await) });
     };
@@ -764,6 +767,9 @@ fn LoginScreen(reason: Option<String>) -> impl IntoView {
                 <h1>{tr().app_name}</h1>
                 <p class="login-sub">{tr().unofficial_client}</p>
                 {reason.map(|r| view! { <p class="login-error">{r}</p> })}
+                {can_retry.then(|| view! {
+                    <button class="btn login-retry" on:click=move |_| ops::bootstrap(c, false)>{tr().login_try_again}</button>
+                })}
                 <button class="login-btn" on:click=start>{tr().login_button}</button>
                 <p class="login-note">
                     {tr().login_note_password}

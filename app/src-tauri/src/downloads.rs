@@ -71,10 +71,64 @@ fn shorten(name: &str) -> String {
     format!("{}{ext}", stem[..end].trim_end_matches(['.', ' ']))
 }
 
-/// Creates a new file `name` (from [`safe_name`]) in `dir`; if that name is taken, `name (1)`,
-/// `name (2)` and so on. The file is created only if it does not exist, in the same step, so
-/// nothing that appears meanwhile is overwritten. Returns its path and the file to write.
-pub async fn create_new(dir: &Path, name: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+pub struct Staged {
+    path: tempfile::TempPath,
+    #[cfg(unix)]
+    _private: tempfile::TempDir,
+}
+
+/// Opens a temporary file on the same filesystem as its eventual name.
+pub fn stage(dir: &Path) -> std::io::Result<(std::fs::File, Staged)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".mostik-download-");
+    // A private directory keeps the unfinished file private while the file itself receives
+    // the same mode (including umask and inherited ACLs) as a normal saved attachment.
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::PermissionsExt;
+        builder
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)?
+    };
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        private.path()
+    };
+    let staged = builder.tempfile_in(dir)?;
+    #[cfg(windows)]
+    hide_staging_file(staged.path())?;
+    let (file, path) = staged.into_parts();
+    Ok((
+        file,
+        Staged {
+            path,
+            #[cfg(unix)]
+            _private: private,
+        },
+    ))
+}
+
+#[cfg(windows)]
+fn hide_staging_file(path: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_TEMPORARY, SetFileAttributesW};
+    use windows::core::HSTRING;
+
+    let path = HSTRING::from(path.as_os_str());
+    // SAFETY: path is a NUL-terminated Windows string that lives through the call.
+    unsafe { SetFileAttributesW(&path, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY) }
+        .map_err(std::io::Error::other)
+}
+
+/// Marks a complete attachment and publishes it without replacing anything already there.
+pub fn publish(staged: Staged, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    mark_from_internet(&staged.path)?;
+    publish_marked(staged, dir, name)
+}
+
+fn publish_marked(mut staged: Staged, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    inside(dir, name)?;
     let (stem, ext) = split_ext(name);
     for n in 0..10_000 {
         let candidate = if n == 0 {
@@ -83,10 +137,10 @@ pub async fn create_new(dir: &Path, name: &str) -> std::io::Result<(PathBuf, tok
             format!("{stem} ({n}){ext}")
         };
         let path = inside(dir, &candidate)?;
-        match tokio::fs::File::create_new(&path).await {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        match staged.path.persist_noclobber(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => staged.path = e.path,
+            Err(e) => return Err(e.error),
         }
     }
     Err(std::io::Error::new(
@@ -112,36 +166,59 @@ fn inside(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 /// Marks a saved file as downloaded from the internet (the `Zone.Identifier` stream browsers
 /// write), so Windows warns before running a program or script from it and Office opens it in
-/// Protected View. A file system without streams (FAT) just keeps the file unmarked.
+/// Protected View. Volumes without named streams save the file without the mark.
 #[cfg(windows)]
-pub fn mark_from_internet(path: &Path) {
+fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
-    if let Err(e) = std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
-        eprintln!("could not mark {} as downloaded: {e}", path.display());
+    match std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+        Err(_) if matches!(supports_named_streams(path), Ok(false)) => {
+            eprintln!("download: the destination volume has no named streams");
+            Ok(())
+        }
+        result => result,
     }
+}
+
+#[cfg(windows)]
+fn supports_named_streams(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
+
+    let file = std::fs::File::open(path)?;
+    let mut flags = 0;
+    // SAFETY: the file handle and the writable flags variable live through the call.
+    unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, Some(&mut flags), None) }
+        .map_err(std::io::Error::other)?;
+    Ok(flags & FILE_NAMED_STREAMS != 0)
 }
 
 /// Marks a saved file as downloaded from the internet (the `com.apple.quarantine` attribute
 /// browsers set), so Gatekeeper checks a program or script before it runs from it.
 #[cfg(target_os = "macos")]
-pub fn mark_from_internet(path: &Path) {
+fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let marked = std::process::Command::new("xattr")
         .args(["-w", "com.apple.quarantine", &format!("0081;{now:x};Mostik;")])
         .arg(path)
-        .status();
-    if !marked.is_ok_and(|s| s.success()) {
-        eprintln!("could not mark {} as downloaded", path.display());
+        .status()?;
+    if marked.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("could not quarantine the downloaded file"))
     }
 }
 
 /// Linux has no common mark for downloaded files: what runs is up to its execute bit, which a
 /// saved file does not get.
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn mark_from_internet(_path: &Path) {}
+fn mark_from_internet(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// Shows a saved file in its folder, selected, as Slack does, instead of opening it: an attachment
 /// comes from someone else, and opening `invoice.pdf.exe` would run it.
@@ -220,7 +297,7 @@ fn file_uri(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
+    use std::io::Write;
 
     use super::*;
 
@@ -296,30 +373,81 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn copies_are_numbered_and_nothing_is_overwritten() {
-        let dir = std::env::temp_dir().join(format!("mostik-downloads-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let save = |name: &'static str, body: &'static str| {
-            let dir = dir.clone();
-            async move {
-                let (path, mut file) = create_new(&dir, name).await.unwrap();
-                file.write_all(body.as_bytes()).await.unwrap();
-                file.flush().await.unwrap();
-                path
-            }
+    #[test]
+    fn copies_are_numbered_and_nothing_is_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let save = |name: &str, body: &str| {
+            let (mut file, staged) = stage(dir).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            drop(file);
+            publish_marked(staged, dir, name).unwrap()
         };
-        let first = save("a.txt", "1").await;
-        let second = save("a.txt", "2").await;
-        let bare = save("README", "3").await;
-        let bare2 = save("README", "4").await;
+        let first = save("a.txt", "1");
+        let second = save("a.txt", "2");
+        let bare = save("README", "3");
+        let bare2 = save("README", "4");
         assert_eq!(first, dir.join("a.txt"));
         assert_eq!(second, dir.join("a (1).txt"));
         assert_eq!(bare, dir.join("README"));
         assert_eq!(bare2, dir.join("README (1)"));
         assert_eq!(std::fs::read(&first).unwrap(), b"1");
         assert_eq!(std::fs::read(&second).unwrap(), b"2");
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_attachment_has_normal_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let plain = std::fs::File::create(dir.join("plain.txt")).unwrap();
+        let mode = plain.metadata().unwrap().permissions().mode() & 0o777;
+        let (file, staged) = stage(dir).unwrap();
+        let private = staged.path.parent().unwrap().to_owned();
+        assert_eq!(std::fs::metadata(&private).unwrap().permissions().mode() & 0o077, 0);
+        drop(file);
+        let path = publish_marked(staged, dir, "download.txt").unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, mode);
+        assert!(!private.exists());
+    }
+
+    #[test]
+    fn a_staged_attachment_is_published_only_after_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let final_path = dir.join("attachment.txt");
+        let (mut file, staged) = stage(dir).unwrap();
+        let stage_path = staged.path.to_path_buf();
+        file.write_all(b"partial").unwrap();
+        assert!(!final_path.exists());
+        drop((file, staged));
+        assert!(!stage_path.exists());
+        assert!(!final_path.exists());
+
+        let (mut file, staged) = stage(dir).unwrap();
+        file.write_all(b"complete").unwrap();
+        drop(file);
+        assert_eq!(publish(staged, dir, "attachment.txt").unwrap(), final_path);
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"complete");
+        #[cfg(windows)]
+        if supports_named_streams(&final_path).unwrap() {
+            assert!(
+                std::fs::read_to_string(final_path.with_file_name("attachment.txt:Zone.Identifier"))
+                    .unwrap()
+                    .contains("ZoneId=3")
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(final_path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     }
 }

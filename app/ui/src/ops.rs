@@ -46,7 +46,7 @@ pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,
 };
-pub use session::{apply_boot, install_update, sign_out, subscribe};
+pub use session::{apply_boot, bootstrap, install_update, sign_out, subscribe};
 pub use sidebar::{
     add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
 };
@@ -90,6 +90,9 @@ pub fn in_own_words(why: &str) -> String {
     }
     if why == mostik_ipc::cmd::MESSAGE_TOO_LONG {
         return crate::i18n::tr().message_too_long.to_owned();
+    }
+    if why == mostik_ipc::cmd::DOWNLOAD_SAVE_FAILED {
+        return crate::i18n::tr().err_download.to_owned();
     }
     if why == mostik_ipc::cmd::DOWNLOADS_BUSY {
         return crate::i18n::tr().err_downloads_busy.to_owned();

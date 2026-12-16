@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use mostik_core::*;
 
-use crate::app::{Ctx, Phase};
+use crate::app::{BootRetry, Ctx, Phase};
 use crate::bridge::{self, LiveEvent};
 use crate::i18n::tr;
 
@@ -15,7 +15,43 @@ use super::people::refresh_presence;
 use super::snapshot::{keep_known, recount_loaded};
 use super::threads::{load_thread, load_threads};
 
+/// Startup retries the password store once after a pause. A click on either login action
+/// changes the phase immediately and cancels that pending attempt.
+pub fn bootstrap(c: Ctx, auto_retry: bool) {
+    if !auto_retry && !matches!(c.phase.get_untracked(), Phase::Login { retry: Some(_), .. }) {
+        return;
+    }
+    c.phase.set(Phase::Loading(tr().connecting));
+    spawn_local(async move {
+        apply_boot_result(c, bridge::bootstrap().await, auto_retry);
+        if waiting_to_retry(&c.phase.get_untracked()) {
+            set_timeout(
+                move || {
+                    if c.phase.try_with_untracked(waiting_to_retry) == Some(true) {
+                        bootstrap(c, false);
+                    }
+                },
+                std::time::Duration::from_secs(4),
+            );
+        }
+    });
+}
+
+fn waiting_to_retry(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Login {
+            retry: Some(BootRetry::Automatic),
+            ..
+        }
+    )
+}
+
 pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
+    apply_boot_result(c, boot, false);
+}
+
+fn apply_boot_result(c: Ctx, boot: Result<bridge::Boot, String>, auto_retry: bool) {
     match boot {
         Ok(bridge::Boot::Ready { mut snapshot }) => {
             // Another account than the one `localStorage` is of (a session expired and someone
@@ -38,6 +74,9 @@ pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
             observe_notes(c, &snapshot.messages, false);
             c.snap.set(*snapshot);
             c.phase.set(Phase::Ready);
+            if let Some(note) = sign_out_note(false) {
+                c.error.set(Some(note));
+            }
             c.online.set(true);
             check_calls(c);
             refresh_presence(c);
@@ -59,9 +98,46 @@ pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
             }
         }
         Ok(bridge::Boot::NeedLogin { reason }) => c.phase.set(Phase::Login {
-            reason: reason.or_else(take_sign_out_note),
+            reason: sign_out_note(false).or(reason),
+            retry: None,
         }),
-        Err(e) => c.phase.set(Phase::Login { reason: Some(e) }),
+        Err(e) => {
+            let store_unavailable = e == mostik_ipc::cmd::SESSION_STORE_UNAVAILABLE;
+            c.phase.set(failed_boot(
+                session_note(e),
+                sign_out_note(store_unavailable),
+                store_unavailable,
+                auto_retry,
+            ));
+        }
+    }
+}
+
+fn failed_boot(error: String, note: Option<String>, store_unavailable: bool, auto_retry: bool) -> Phase {
+    // If signing out failed, let the user decide whether to reopen the saved session.
+    let retry = store_unavailable.then_some(if auto_retry && note.is_none() {
+        BootRetry::Automatic
+    } else {
+        BootRetry::Manual
+    });
+    let reason = match note {
+        Some(note) if store_unavailable => format!("{note} {error}"),
+        Some(note) => note,
+        None => error,
+    };
+    Phase::Login {
+        reason: Some(reason),
+        retry,
+    }
+}
+
+fn session_note(reason: String) -> String {
+    match reason.as_str() {
+        mostik_ipc::cmd::SESSION_STORE_UNAVAILABLE => tr().session_store_unavailable.into(),
+        mostik_ipc::cmd::SESSION_DELETE_FAILED => tr().session_delete_failed.into(),
+        mostik_ipc::cmd::SAVED_SESSION_CORRUPT => tr().saved_session_corrupt.into(),
+        mostik_ipc::cmd::SAVED_SESSION_MISSING => tr().saved_session_missing.into(),
+        _ => reason,
     }
 }
 
@@ -205,22 +281,27 @@ fn forget_account_keys() {
 pub fn sign_out(c: Ctx) {
     c.phase.set(Phase::Loading(tr().signing_out));
     spawn_local(async move {
-        let problem = bridge::logout().await.err();
+        let problem = bridge::logout().await.err().map(session_note);
         forget_account_keys();
         if let (Some(problem), Some(session)) = (&problem, window().session_storage().ok().flatten()) {
             let _ = session.set_item(SIGN_OUT_NOTE, problem);
         }
         if window().location().reload().is_err() {
-            c.phase.set(Phase::Login { reason: problem });
+            c.phase.set(Phase::Login {
+                reason: problem,
+                retry: None,
+            });
         }
     });
 }
 
-/// The problem the last sign-out left for the login screen, once.
-fn take_sign_out_note() -> Option<String> {
+/// Keep the sign-out warning across password-store retries until startup has a definitive result.
+fn sign_out_note(keep: bool) -> Option<String> {
     let session = window().session_storage().ok().flatten()?;
     let note = session.get_item(SIGN_OUT_NOTE).ok().flatten()?;
-    let _ = session.remove_item(SIGN_OUT_NOTE);
+    if !keep {
+        let _ = session.remove_item(SIGN_OUT_NOTE);
+    }
     Some(note)
 }
 
@@ -288,7 +369,10 @@ pub fn subscribe(c: Ctx) {
             // What plugins offered for the chats, and a notice of the session's, go with it.
             c.offers.set(vec![]);
             c.notice.set(None);
-            c.phase.set(Phase::Login { reason: Some(reason) });
+            c.phase.set(Phase::Login {
+                reason: Some(session_note(reason)),
+                retry: None,
+            });
         })
         .await;
         bridge::listen(bridge::PLUGINS_EVENT, move |ev: bridge::PluginEvent| {
@@ -416,7 +500,12 @@ fn merge_fresh(
 pub fn install_update(c: Ctx) {
     spawn_local(async move {
         if let Err(e) = bridge::install_update().await {
-            c.error.set(Some(e));
+            let message = if e == mostik_ipc::cmd::UPDATE_FAILED {
+                tr().update_failed.into()
+            } else {
+                e
+            };
+            c.error.set(Some(message));
         }
     });
 }
@@ -424,6 +513,24 @@ pub fn install_update(c: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_store_shows_the_sign_out_warning_and_offers_retries() {
+        let failed = |automatic| failed_boot("Store locked.".into(), Some("Sign-out failed.".into()), true, automatic);
+        assert!(waiting_to_retry(&failed_boot("Store locked.".into(), None, true, true)));
+        assert!(!waiting_to_retry(&failed(true)));
+        assert!(!waiting_to_retry(&failed(false)));
+        assert!(!waiting_to_retry(&Phase::Loading("Connecting")));
+        assert!(matches!(failed(false), Phase::Login {
+            reason: Some(text), retry: Some(BootRetry::Manual),
+        } if text == "Sign-out failed. Store locked."));
+    }
+
+    #[test]
+    fn other_boot_errors_keep_the_sign_out_warning_without_a_retry() {
+        let phase = failed_boot("Network error.".into(), Some("Sign-out failed.".into()), false, true);
+        assert!(matches!(phase, Phase::Login { reason: Some(text), retry: None } if text == "Sign-out failed."));
+    }
 
     fn message(ts: Timestamp, seq_no: u64, text: &str) -> Message {
         Message {

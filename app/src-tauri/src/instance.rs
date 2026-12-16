@@ -31,7 +31,7 @@ pub fn release() {}
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
@@ -105,13 +105,25 @@ mod imp {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut line = String::new();
-                if BufReader::new(stream).read_line(&mut line).is_ok() && line.trim() == SHOW {
+                if asks_to_show(stream) {
                     let app2 = app.clone();
                     let _ = app.run_on_main_thread(move || crate::show_main(&app2));
                 }
             }
         });
+    }
+
+    fn asks_to_show(stream: impl Read) -> bool {
+        let mut line = String::new();
+        BufReader::new(stream.take(16)).read_line(&mut line).is_ok() && line.ends_with('\n') && line.trim() == SHOW
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn show_request_must_fit_on_one_short_line() {
+        assert!(asks_to_show(&b"show\n"[..]));
+        assert!(!asks_to_show(&b"show            \n"[..]));
+        assert!(!asks_to_show(&b"show"[..]));
     }
 
     /// In the user's runtime directory, named after the data directory: a socket path is limited

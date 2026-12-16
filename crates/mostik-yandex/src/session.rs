@@ -225,6 +225,15 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_cookie_keeps_its_http_only_flag() {
+        let mut jar = CookieJar::default();
+        let host = "telemost.360.yandex.ru";
+        jar.set_cookie(host, "/", "Session_id=fresh; HttpOnly; Secure");
+        assert!(jar.cookies[0].http_only);
+        assert_eq!(jar.header_for(host, "/"), "Session_id=fresh");
+    }
+
+    #[test]
     fn set_cookie_ignores_foreign_domains() {
         let mut jar = CookieJar::default();
         jar.set_cookie("telemost.360.yandex.ru", "/", "a=1; Domain=.example.com");

@@ -320,6 +320,14 @@ pub const CALL_NOT_MEMBER: &str = "you are not in this chat";
 /// rather than show a failed download.
 pub const DOWNLOADS_BUSY: &str = "several files are downloading already";
 
+/// Errors and sign-out reasons that the UI displays in its own language.
+pub const SESSION_STORE_UNAVAILABLE: &str = "the password store is unavailable";
+pub const SESSION_DELETE_FAILED: &str = "could not delete the saved session";
+pub const SAVED_SESSION_CORRUPT: &str = "the saved session is corrupt";
+pub const SAVED_SESSION_MISSING: &str = "the saved session was removed";
+pub const DOWNLOAD_SAVE_FAILED: &str = "could not save the downloaded file";
+pub const UPDATE_FAILED: &str = "could not install the update";
+
 /// [`CancelUpload`] stops one file in progress, or discards the retry state of a failed
 /// send when the user removes the whole message (`path` is absent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

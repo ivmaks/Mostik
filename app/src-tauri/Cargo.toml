@@ -72,7 +72,8 @@ tauri-plugin-notification = "2"
 # No TLS feature of its own: its `rustls-tls` adds the ring provider next to reqwest's aws-lc-rs,
 # and rustls then panics without a process default. reqwest is shared with mostik-yandex, so the
 # updater uses the same rustls setup.
-tauri-plugin-updater = { version = "2", default-features = false, features = ["system-proxy"] }
+tauri-plugin-updater = { version = "~2.14.1", default-features = false, features = ["system-proxy"] }
+tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
@@ -98,12 +99,14 @@ windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Shell",

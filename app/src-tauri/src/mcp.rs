@@ -57,7 +57,7 @@ mod imp {
     use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
     use serde_json::{Map, Value};
     use tokio::io::{AsyncWriteExt, BufReader};
-    use tokio::sync::{Mutex, mpsc, oneshot, watch};
+    use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
 
     use super::wire::{self, Op, Request, Response};
 
@@ -82,6 +82,8 @@ mod imp {
     /// or that dropped it, none is made.
     const PAUSE: Duration = Duration::from_secs(5);
 
+    const MAX_IN_FLIGHT: usize = 16;
+
     type Waiting = Arc<StdMutex<BTreeMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
     /// A connection to the running Mostik.
@@ -89,11 +91,16 @@ mod imp {
         out: mpsc::Sender<Vec<u8>>,
         waiting: Waiting,
         next: AtomicU64,
+        admitted: Semaphore,
+        disconnect: Arc<Notify>,
     }
 
     impl Link {
         /// Asks `op`; `None` when the connection is gone.
         async fn ask(&self, op: Op) -> Option<Result<Value, String>> {
+            let Ok(_slot) = self.admitted.try_acquire() else {
+                return Some(Err("too many requests in progress".into()));
+            };
             let id = self.next.fetch_add(1, Ordering::Relaxed);
             let line = wire::line(&Request { id, op });
             if line.len() > wire::MAX_REQUEST {
@@ -101,10 +108,43 @@ mod imp {
             }
             let (tell, answer) = oneshot::channel();
             self.waiting.lock().ok()?.insert(id, tell);
-            let _forget = Forget { link: self, id };
+            let mut forget = Forget {
+                link: self,
+                id,
+                sent: false,
+            };
             self.out.send(line).await.ok()?;
+            forget.sent = true;
             answer.await.ok()
         }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn admission_is_held_until_reply_or_cancellation() {
+        let (out, mut lines) = mpsc::channel(16);
+        let link = Link {
+            out,
+            waiting: Waiting::default(),
+            next: AtomicU64::new(1),
+            admitted: Semaphore::new(1),
+            disconnect: Arc::new(Notify::new()),
+        };
+        let mut first = std::pin::pin!(link.ask(Op::List));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(lines.try_recv().is_ok());
+        assert!(link.ask(Op::List).await.unwrap().is_err());
+        let tell = link.waiting.lock().unwrap().remove(&1).unwrap();
+        tell.send(Ok(Value::Null)).unwrap();
+        assert_eq!(first.await, Some(Ok(Value::Null)));
+
+        let mut second = Box::pin(link.ask(Op::List));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(lines.try_recv().is_ok());
+        drop(second);
+        assert!(link.waiting.lock().unwrap().is_empty());
+        assert_eq!(link.admitted.available_permits(), 1);
+        assert!(lines.try_recv().is_ok(), "cancel sent");
     }
 
     /// Takes an answer no one waits for any more (the agent cancelled its call) off the list, and
@@ -112,17 +152,19 @@ mod imp {
     struct Forget<'a> {
         link: &'a Link,
         id: u64,
+        sent: bool,
     }
 
     impl Drop for Forget<'_> {
         fn drop(&mut self) {
             let waited = self.link.waiting.lock().is_ok_and(|mut w| w.remove(&self.id).is_some());
-            if waited {
+            if waited && self.sent {
                 let cancel = Op::Cancel { request: self.id };
-                let (out, line) = (self.link.out.clone(), wire::line(&Request { id: 0, op: cancel }));
-                tokio::spawn(async move {
-                    let _ = out.send(line).await;
-                });
+                let line = wire::line(&Request { id: 0, op: cancel });
+                if self.link.out.try_send(line).is_err() {
+                    // A blocked socket must not leave uncancelled requests or extra senders.
+                    self.link.disconnect.notify_one();
+                }
             }
         }
     }
@@ -245,10 +287,13 @@ mod imp {
         // Set once the hello is taken: the end of a connection that was not is no news.
         let taken = Arc::new(AtomicBool::new(false));
         let was_taken = taken.clone();
+        let disconnect = Arc::new(Notify::new());
         let link = Link {
             out,
             waiting,
             next: AtomicU64::new(1),
+            admitted: Semaphore::new(MAX_IN_FLIGHT),
+            disconnect: disconnect.clone(),
         };
         tokio::spawn(async move {
             // Ends with either direction: the sender then finds its channel closed.
@@ -278,6 +323,7 @@ mod imp {
             tokio::select! {
                 () = send => {}
                 () = receive => {}
+                () = disconnect.notified() => {}
             }
             lines.close();
             // Those who wait learn that no answer comes; the tools are gone with the connection.

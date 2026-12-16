@@ -205,7 +205,7 @@ pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
         .on_page_load(move |win, payload| {
             let finished = payload.event() == PageLoadEvent::Finished;
             on_load.note(json!({ if finished { "finished" } else { "started" }: bare(payload.url()) }));
-            if !finished || payload.url().host_str() != Some(RETURN_HOST) {
+            if !finished || !is_return_url(payload.url()) {
                 return;
             }
             let (tx, trace) = (tx.clone(), on_load.clone());
@@ -245,6 +245,10 @@ pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
         }
     });
     Ok(rx)
+}
+
+fn is_return_url(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some(RETURN_HOST)
 }
 
 /// A page of the login window that fails to load, for example over a connection the server has
@@ -287,8 +291,24 @@ fn retry_failed_loads(window: &tauri::WebviewWindow, trace: Trace) {
 #[cfg(not(target_os = "linux"))]
 fn retry_failed_loads(_window: &tauri::WebviewWindow, _trace: Trace) {}
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_on_the_return_host_finishes_sign_in() {
+        for (scheme_host, expected) in [
+            ("https://telemost.360.yandex.ru", true),
+            ("http://telemost.360.yandex.ru", false),
+            ("https://telemost.360.yandex.ru.example.org", false),
+        ] {
+            assert_eq!(is_return_url(&Url::parse(scheme_host).unwrap()), expected);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod browser_tests {
     use super::*;
     use tauri::webview::Cookie;
 

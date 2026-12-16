@@ -542,8 +542,17 @@ impl ViewMode {
 #[derive(Clone, PartialEq)]
 pub enum Phase {
     Loading(&'static str),
-    Login { reason: Option<String> },
+    Login {
+        reason: Option<String>,
+        retry: Option<BootRetry>,
+    },
     Ready,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BootRetry {
+    Manual,
+    Automatic,
 }
 
 pub(super) fn ctx() -> Ctx {
