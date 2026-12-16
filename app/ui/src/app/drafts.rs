@@ -161,10 +161,10 @@ pub fn change_options(c: Ctx, key: &DraftKey, change: impl FnOnce(&mut SendOptio
 }
 
 /// Esc: ends the reply of the field in focus; with the focus outside both fields, of the open
-/// chat's composer, or else of the open thread's field. Returns whether there was one.
+/// chat's composer, or else of the field of the thread shown. Returns whether there was one.
 pub fn cancel_reply(c: Ctx) -> bool {
     let chat = c.current.get_untracked();
-    let thread = c.thread.get_untracked().map(|t| DraftKey::Thread(chat.clone(), t));
+    let thread = crate::ops::visible_thread(c).map(|t| DraftKey::Thread(chat.clone(), t));
     let field = document()
         .active_element()
         .and_then(|a| a.closest(".composer-wrap").ok().flatten())

@@ -12,10 +12,10 @@ use super::chats::open_chat;
 use super::snapshot::sort_sections;
 use super::{failed, now_mcs};
 
-/// Opens the "Profile" panel (in place of the thread, as in Slack) and loads data from the directory.
+/// Opens the "Profile" panel (over the thread or the details, which come back when it closes) and
+/// loads data from the directory.
 pub fn open_profile(c: Ctx, user: UserId) {
-    c.thread.set(None);
-    c.profile.set(Some(user.clone()));
+    super::nav::open_profile(c, user.clone());
     if !c.live || c.profiles.with_untracked(|p| p.contains_key(&user)) {
         return;
     }
@@ -41,8 +41,12 @@ pub fn message_user(c: Ctx, user: UserId) {
             })
             .map(|ch| ch.id.clone())
     });
-    c.profile.set(None);
     if let Some(id) = existing {
+        // In the direct chat itself the profile closes: the field is under it. Opened elsewhere,
+        // it stays with the chat it was opened in, to go back to.
+        if c.current.with_untracked(|cur| *cur == id) && c.profile.with_untracked(|p| p.as_ref() == Some(&user)) {
+            super::nav::close_profile(c);
+        }
         return open_chat(c, id);
     }
     if !c.live {

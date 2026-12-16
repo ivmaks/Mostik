@@ -331,6 +331,17 @@ fn reconnected(c: Ctx, fresh: Snapshot) {
     let open = c.profile.get_untracked();
     c.profiles.update(|p| p.retain(|id, _| Some(id) == open.as_ref()));
     let deleted = c.deleted.get_untracked();
+    // Chats the user is no longer in: nothing kept of them (their place, a search found in them).
+    let gone: Vec<ChatId> = c.snap.with_untracked(|s| {
+        s.chats
+            .iter()
+            .filter(|ch| !fresh.chats.is_empty() && fresh.chat(&ch.id).is_none())
+            .map(|ch| ch.id.clone())
+            .collect()
+    });
+    for id in &gone {
+        super::nav::forget(id);
+    }
     c.kept_unread
         .with_untracked(|kept| c.snap.update(|s| merge_fresh(s, fresh, &deleted, kept)));
     check_calls(c);
@@ -386,8 +397,12 @@ fn merge_fresh(
         .filter(|m| !deleted.contains(&(m.chat_id.clone(), m.ts)))
         .map(|m| keep_known(m, &old))
         .collect();
+    // Not those of a chat the user is no longer in (left or removed while offline): search would
+    // still find them. An empty chat list is more likely a failure than an account without chats.
+    let known: std::collections::HashSet<ChatId> = fresh.chats.iter().map(|ch| ch.id.clone()).collect();
+    let gone = |m: &Message| !known.is_empty() && !known.contains(&m.chat_id);
     for m in old {
-        if !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
+        if !gone(&m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
             messages.push(m);
         }
     }
@@ -491,5 +506,26 @@ mod tests {
         merge_fresh(&mut s, fresh, &Default::default(), &kept);
         let ch = s.chat(&general).unwrap();
         assert_eq!((ch.unread, ch.mentions, ch.seen_seq), (2, 1, Some(7)));
+    }
+
+    /// The messages of a chat the user left or was removed from while offline go with it after a
+    /// reconnection: search would find them still.
+    #[test]
+    fn a_chat_lost_while_offline_takes_its_messages_along() {
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.messages = vec![message(700, 7, "private plans")];
+        let mut fresh = mostik_core::mock::demo(1_794_300_000_000_000);
+        fresh.chats.retain(|ch| ch.id != general);
+        fresh.messages = vec![];
+        merge_fresh(&mut s, fresh, &Default::default(), &Default::default());
+        assert!(s.messages.iter().all(|m| m.chat_id != general));
+        // Still in the chat: what was loaded stays.
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.messages = vec![message(700, 7, "plans")];
+        let mut fresh = mostik_core::mock::demo(1_794_300_000_000_000);
+        fresh.messages = vec![];
+        merge_fresh(&mut s, fresh, &Default::default(), &Default::default());
+        assert_eq!(s.messages.len(), 1);
     }
 }

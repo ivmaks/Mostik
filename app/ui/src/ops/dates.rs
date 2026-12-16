@@ -26,6 +26,56 @@ thread_local! {
     static TOKEN: Cell<u64> = const { Cell::new(0) };
     /// Newer pages that failed in a row: the next is asked for after a pause.
     static NEWER_FAILS: Cell<u32> = const { Cell::new(0) };
+    /// The thread opened from the stretch open, by its chat and parent: it goes with the stretch
+    /// (#84). Any other thread stays as the stretch goes (#104).
+    static ON_DATE: RefCell<Option<(ChatId, Timestamp)>> = const { RefCell::new(None) };
+}
+
+/// The thread of message `parent` opens in chat `id`, from the stretch open there when `on_date`;
+/// `same` when it was open already.
+pub(super) fn thread_opened(id: &ChatId, parent: Timestamp, on_date: bool, same: bool) {
+    ON_DATE.with_borrow_mut(|d| *d = origin(d.take(), id, parent, on_date, same));
+}
+
+/// What [`ON_DATE`] becomes, from `was`, as the thread of message `parent` of chat `id` opens: of
+/// the date when opened from it; not when opened another way, even if it was open already, from
+/// the date (#104); the same thread opened again from the date stays what it was.
+fn origin(
+    was: Option<(ChatId, Timestamp)>,
+    id: &ChatId,
+    parent: Timestamp,
+    on_date: bool,
+    same: bool,
+) -> Option<(ChatId, Timestamp)> {
+    match (on_date, same) {
+        (false, _) => None,
+        (true, true) => was,
+        (true, false) => Some((id.clone(), parent)),
+    }
+}
+
+/// Whether message `parent` of chat `id` is one of the stretch open there: a thread opened from it
+/// goes with the stretch.
+pub(super) fn on_date(c: Ctx, id: &ChatId, parent: Timestamp) -> bool {
+    stretch_of(c, id).is_some_and(|to| parent <= to)
+}
+
+/// The parent of the thread open in chat `id` (or left open there) that stays however the feed
+/// around it goes: a thread opened from the latest messages, from "Threads" or at start, not one
+/// opened from a stretch of history.
+pub(super) fn kept_parent(c: Ctx, id: &ChatId) -> Option<Timestamp> {
+    let parent = if c.current.with_untracked(|cur| cur == id) {
+        c.thread.get_untracked()
+    } else {
+        super::nav::left_thread(id)
+    };
+    ON_DATE.with_borrow(|on_date| not_of_date(id, parent, on_date.as_ref()))
+}
+
+/// The parent of thread `parent` open in chat `id`, unless it is the thread opened from the
+/// stretch, `on_date`.
+fn not_of_date(id: &ChatId, parent: Option<Timestamp>, on_date: Option<&(ChatId, Timestamp)>) -> Option<Timestamp> {
+    parent.filter(|p| on_date.is_none_or(|(chat, of)| chat != id || of != p))
 }
 
 /// Drops the jump or newer page being asked for, with its spinner.
@@ -156,16 +206,34 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
 /// page back to it. Returns whether the message is there to be shown: not if it is gone, the
 /// page failed or the jump has been dropped.
 pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> bool {
+    open_from(c, id, ts, token, true).await.is_some()
+}
+
+/// [`open_message`] for a place the user left the chat at: a message deleted meanwhile opens at
+/// the next one the page has. Returns the message opened at.
+pub(super) async fn open_near(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Option<Timestamp> {
+    open_from(c, id, ts, token, false).await
+}
+
+/// Opens the history of chat `id` at its feed message `ts`, or, unless `exact`, at the next one if
+/// it is gone; returns the message opened at.
+async fn open_from(c: Ctx, id: &ChatId, ts: Timestamp, token: u64, exact: bool) -> Option<Timestamp> {
     let after = ts.saturating_sub(1);
-    let Some(page) = page_after(c, id, after, token, tr().err_jump_message).await else {
-        return false;
-    };
-    // A deleted message opens nothing.
-    if !page.messages.iter().any(|m| m.ts == ts && m.thread_parent.is_none()) {
-        return false;
-    }
+    let page = page_after(c, id, after, token, tr().err_jump_message).await?;
+    // A deleted message opens nothing, but for a place left.
+    let at = landing(&page.messages, ts, exact)?;
     open_at(c, id, after, page);
-    true
+    Some(at)
+}
+
+/// Of the feed messages of a page from message `ts` on, the one to open at: `ts` itself, or, unless
+/// `exact`, the first after it.
+fn landing(page: &[Message], ts: Timestamp, exact: bool) -> Option<Timestamp> {
+    let feed = page.iter().filter(|m| m.thread_parent.is_none()).map(|m| m.ts);
+    if exact {
+        return feed.into_iter().find(|&at| at == ts);
+    }
+    feed.filter(|&at| at >= ts).min()
 }
 
 /// Asks for the page of chat `id` after `after` for the jump `token`, with a spinner over the
@@ -261,13 +329,17 @@ fn open_at(c: Ctx, id: &ChatId, after: Timestamp, page: bridge::HistoryPage) -> 
 }
 
 /// Removes the feed messages of chat `id` older than `start`, where its latest part begins: those
-/// of a stretch, and any that pushes put between the two.
+/// of a stretch, and any that pushes put between the two; not the parent of a thread that stays.
 fn drop_before(c: Ctx, id: &ChatId, start: Option<Timestamp>) {
     let Some(start) = start else { return };
-    c.snap.update(|s| {
-        s.messages
-            .retain(|m| &m.chat_id != id || m.thread_parent.is_some() || m.ts >= start)
-    });
+    let kept = kept_parent(c, id);
+    c.snap.update(|s| s.messages.retain(|m| stays(m, id, start, kept)));
+}
+
+/// Whether message `m` stays when the feed of chat `id` loses what is older than `start`: a
+/// message of another chat, a reply, a newer message, or `kept`, the parent of a thread that stays.
+fn stays(m: &Message, id: &ChatId, start: Timestamp, kept: Option<Timestamp>) -> bool {
+    &m.chat_id != id || m.thread_parent.is_some() || m.ts >= start || kept == Some(m.ts)
 }
 
 /// Once the feed of chat `id` has lost messages to a stretch closed or replaced: the thread of one
@@ -282,7 +354,7 @@ fn close_gone(c: Ctx, id: &ChatId) {
         })
     };
     if c.current.with_untracked(|cur| cur == id) && c.thread.get_untracked().is_some_and(|parent| !there(parent)) {
-        c.thread.set(None);
+        super::nav::drop_thread(c);
     }
     let edit_gone = c.editing.with_untracked(|e| {
         e.as_ref()
@@ -302,6 +374,7 @@ fn leave_stretch(c: Ctx) -> Option<ChatId> {
     LATEST.with_borrow_mut(|l| *l = None);
     stop_older(c, &chat);
     drop_before(c, &chat, start);
+    ON_DATE.set(None);
     set_cursor(&chat, start);
     c.exhausted.update(|e| {
         if whole {
@@ -336,6 +409,7 @@ pub(super) fn forget_stretch(c: Ctx, id: &ChatId) -> bool {
     LATEST.with_borrow_mut(|l| *l = None);
     c.detached.set(None);
     close_gone(c, id);
+    ON_DATE.set(None);
     true
 }
 
@@ -414,4 +488,101 @@ pub fn load_newer(c: Ctx) {
             c.detached.set(Some(Detached { chat: id, to: newest }));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(ts: Timestamp, thread_parent: Option<Timestamp>) -> Message {
+        Message {
+            chat_id: ChatId("c".into()),
+            ts,
+            author: UserId("u".into()),
+            text: String::new(),
+            thread_parent,
+            edited: false,
+            important: false,
+            reactions: vec![],
+            thread: None,
+            seq_no: 0,
+            attachments: vec![],
+            forwarded: vec![],
+            call: None,
+            system: None,
+            media: None,
+            reads: None,
+        }
+    }
+
+    /// The stretch of a date goes, and a thread opened from it with it (#84); a thread opened
+    /// another way, from "Threads" with a parent older than the latest messages, stays (#104).
+    #[test]
+    fn leaving_a_date_keeps_the_parent_of_a_thread_not_opened_from_it() {
+        let id = ChatId("c".into());
+        let feed = [m(5, None), m(8, None), m(9, Some(5)), m(20, None)];
+        let left = |kept| -> Vec<Timestamp> {
+            feed.iter()
+                .filter(|msg| stays(msg, &id, 10, kept))
+                .map(|msg| msg.ts)
+                .collect()
+        };
+        // From "Threads": its parent 5 stays with its reply and the latest messages.
+        assert_eq!(left(Some(5)), [5, 9, 20]);
+        // From the date, or none open: the date goes whole.
+        assert_eq!(left(None), [9, 20]);
+        // Another chat's messages stay.
+        let mut other = m(1, None);
+        other.chat_id = ChatId("d".into());
+        assert!(stays(&other, &id, 10, None));
+        // Which parent stays: not that of the thread opened from the date.
+        let from_date = (id.clone(), 5);
+        assert_eq!(not_of_date(&id, Some(5), Some(&from_date)), None);
+        assert_eq!(not_of_date(&id, Some(5), None), Some(5));
+        assert_eq!(not_of_date(&id, Some(7), Some(&from_date)), Some(7));
+        assert_eq!(not_of_date(&ChatId("d".into()), Some(5), Some(&from_date)), Some(5));
+        assert_eq!(not_of_date(&id, None, None), None);
+    }
+
+    /// A jump opens at its message only; a place left, deleted meanwhile, at the next one.
+    #[test]
+    fn a_place_left_opens_at_the_next_message_if_it_is_gone() {
+        let page = [m(12, None), m(13, Some(12)), m(15, None)];
+        assert_eq!(landing(&page, 12, true), Some(12));
+        assert_eq!(landing(&page, 11, true), None);
+        assert_eq!(landing(&page, 11, false), Some(12));
+        assert_eq!(landing(&page, 14, false), Some(15));
+        assert_eq!(landing(&page, 16, false), None);
+    }
+
+    /// Whether a thread goes with the date as it closes, however it was opened: what stays of the
+    /// feed given where the thread was opened from, in turn.
+    #[test]
+    fn a_thread_goes_with_the_date_only_if_last_opened_from_it() {
+        let id = ChatId("c".into());
+        let feed = [m(5, None), m(20, None)];
+        // The thread of message 5 opened in turn from: the date (true) or "Threads" (false).
+        let after = |opens: &[bool]| -> Vec<Timestamp> {
+            let mut on_date = None;
+            let mut open = None;
+            for &from_date in opens {
+                on_date = origin(on_date, &id, 5, from_date, open == Some(5));
+                open = Some(5);
+            }
+            let kept = not_of_date(&id, open, on_date.as_ref());
+            feed.iter()
+                .filter(|msg| stays(msg, &id, 10, kept))
+                .map(|msg| msg.ts)
+                .collect()
+        };
+        // #84: opened from the date, it goes with it.
+        assert_eq!(after(&[true]), [20]);
+        // #104: opened from "Threads", it stays; also when it was opened from the date before.
+        assert_eq!(after(&[false]), [5, 20]);
+        assert_eq!(after(&[true, false]), [5, 20]);
+        // Opened from "Threads", then again from the date: it stays.
+        assert_eq!(after(&[false, true]), [5, 20]);
+        // Another thread opened from the date is of the date.
+        assert_eq!(origin(None, &id, 7, true, false), Some((id.clone(), 7)));
+    }
 }

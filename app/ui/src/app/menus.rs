@@ -493,7 +493,7 @@ fn chat_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
             <button on:click=move |_| {
                 close_menus(c);
                 ops::open_chat(c, open_id.clone());
-                c.details.set(Some(DetailsTab::About));
+                ops::open_details(c, DetailsTab::About);
             }>{tr().view_channel_details}</button>
         }
         .into_any(),
@@ -553,7 +553,7 @@ fn header_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
     let call_link = c.active_calls.with_untracked(|a| a.get(&id).cloned());
     let details = move || {
         let tab = move |tab, label| {
-            view! { <button on:click=move |_| { close_menus(c); c.details.set(Some(tab)); }>{label}</button> }
+            view! { <button on:click=move |_| { close_menus(c); ops::open_details(c, tab); }>{label}</button> }
         };
         view! { {tab(DetailsTab::About, tr().view_channel_details)}{tab(DetailsTab::Members, tr().members)} }.into_any()
     };

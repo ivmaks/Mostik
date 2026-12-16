@@ -52,7 +52,7 @@ pub(crate) use downloads::progress as download_progress;
 pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
-pub use state::{ChatTab, Ctx, Detached, DetailsTab, ListPlace, Phase, ViewMode};
+pub use state::{ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
 pub(crate) use voice::ended as voice_ended;
 
 use avatar::HoverTip;
@@ -98,8 +98,11 @@ pub fn App() -> impl IntoView {
         })
     });
     let settings = RwSignal::new(Settings::load());
-    // The layout of the right pane, for what is drawn and what is read alike.
-    let (thread, profile) = (RwSignal::new(None), RwSignal::new(None));
+    // What lies over the current chat on the right, and the layout of the right pane, for what is
+    // drawn and what is read alike.
+    let panes = RwSignal::new(Vec::new());
+    let thread = Memo::new(move |_| panes.with(|p| Pane::thread(p)));
+    let profile = Memo::new(move |_| panes.with(|p| Pane::profile(p)));
     let sidebar_w = RwSignal::new(stored_width("mostik.sidebar_w", 270.0));
     let thread_w = RwSignal::new(stored_width("mostik.thread_w", 400.0));
     let win_w = RwSignal::new(window_width());
@@ -108,6 +111,7 @@ pub fn App() -> impl IntoView {
     let c = Ctx {
         snap,
         current: RwSignal::new(ChatId(String::new())),
+        panes,
         thread,
         collapsed: RwSignal::new(crate::opened::load_collapsed()),
         sb_query: RwSignal::new(String::new()),
@@ -159,7 +163,7 @@ pub fn App() -> impl IntoView {
         outbox: RwSignal::new(drafts::load_outbox()),
         new_message: RwSignal::new(false),
         creating_channel: RwSignal::new(None),
-        details: RwSignal::new(None),
+        details: Memo::new(move |_| panes.with(|p| Pane::details(p))),
         view: RwSignal::new(ViewMode::Home),
         drafts: RwSignal::new(drafts::load()),
         profile,
@@ -277,11 +281,12 @@ pub fn App() -> impl IntoView {
             crate::opened::save_open(&crate::opened::Open { chat, thread });
         }
     });
-    // An edit opened in the thread pane ends when the pane closes or shows another thread: its
-    // editor is gone, and an invisible edit would keep Esc from cancelling a reply. Its text stays
-    // in the drafts, as when another editor opens.
+    // An edit opened in the thread pane ends when the pane closes, shows another thread or a
+    // profile over it: its editor is gone, and an invisible edit would keep Esc from cancelling a
+    // reply. Its text stays in the drafts, as when another editor opens.
     Effect::new(move |_| {
-        let (thread, chat) = (c.thread.get(), c.current.get());
+        let thread = c.profile.with(Option::is_none).then(|| c.thread.get()).flatten();
+        let chat = c.current.get();
         if !c.editing_in_thread.get_untracked() {
             return;
         }
@@ -370,28 +375,43 @@ pub fn App() -> impl IntoView {
     });
 
     // Jump to a message: scroll to it (once rendered) and remove the highlight after a few seconds.
+    // It is looked for where the jump shows it (the thread pane or the feed) and only while that is
+    // on screen; neither scrolling nor the end of the highlight outlives the jump.
     Effect::new(move |_| {
         let Some((_, ts)) = c.highlight.get() else { return };
-        fn scroll_to(ts: Timestamp, tries: u32) {
-            let found = document()
-                .query_selector_all(&format!(".msg[data-ts=\"{ts}\"]"))
+        let (jump, in_thread) = ops::last_jump();
+        fn scroll_to(c: Ctx, jump: u64, list: &'static str, ts: Timestamp, tries: u32) {
+            if ops::last_jump().0 != jump || c.highlight.with_untracked(Option::is_none) {
+                return;
+            }
+            let shown = document()
+                .query_selector(list)
                 .ok()
-                .and_then(|list| list.item(list.length().saturating_sub(1)))
-                .and_then(|n| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(n).ok());
-            match found {
+                .flatten()
+                .filter(|list| list.client_height() > 0)
+                .and_then(|list| list.query_selector(&format!(".msg[data-ts=\"{ts}\"]")).ok().flatten());
+            match shown {
                 Some(el) => {
                     let opts = web_sys::ScrollIntoViewOptions::new();
                     opts.set_block(web_sys::ScrollLogicalPosition::Center);
                     el.scroll_into_view_with_scroll_into_view_options(&opts);
                 }
-                None if tries < 25 => set_timeout(move || scroll_to(ts, tries + 1), Duration::from_millis(200)),
+                None if tries < 25 => set_timeout(
+                    move || scroll_to(c, jump, list, ts, tries + 1),
+                    Duration::from_millis(200),
+                ),
                 None => {}
             }
         }
-        request_animation_frame(move || scroll_to(ts, 0));
+        let list = if in_thread {
+            ".thread-pane .tp-scroll"
+        } else {
+            ".chat-feed"
+        };
+        request_animation_frame(move || scroll_to(c, jump, list, ts, 0));
         set_timeout(
             move || {
-                if c.highlight.get_untracked().is_some_and(|(_, t)| t == ts) {
+                if ops::last_jump().0 == jump && c.highlight.with_untracked(Option::is_some) {
                     c.highlight.set(None)
                 }
             },
@@ -505,9 +525,10 @@ pub fn App() -> impl IntoView {
             c.me_menu.set(false);
             return;
         }
-        // An emoji picker or a nested dialog closes itself, leaving the dialog under it open.
+        // An emoji picker, a nested dialog or the search results close themselves, leaving the
+        // dialog or pane under them open.
         if document()
-            .query_selector(".emoji-picker, .modal-backdrop.nested")
+            .query_selector(".emoji-picker, .modal-backdrop.nested, .search-results")
             .ok()
             .flatten()
             .is_some()
@@ -534,8 +555,8 @@ pub fn App() -> impl IntoView {
             c.new_message.set(false);
         } else if c.creating_channel.get_untracked().is_some() {
             c.creating_channel.set(None);
-        } else if c.details.get_untracked().is_some() {
-            c.details.set(None);
+        } else if c.panes.with_untracked(|p| matches!(p.last(), Some(Pane::Details(_)))) {
+            ops::close_details(c);
         } else if c.prefs.get_untracked() {
             c.prefs.set(false);
         } else if c.about.get_untracked() {
@@ -546,7 +567,15 @@ pub fn App() -> impl IntoView {
             c.call_link.set(None);
         } else if c.date_picker.with_untracked(Option::is_some) {
             c.date_picker.set(None);
-        } else if c.editing.with_untracked(Option::is_none) && drafts::cancel_reply(c) {
+        } else if c.panes.with_untracked(|p| matches!(p.last(), Some(Pane::Profile(_)))) {
+            // Back to the thread or the details under the profile, as with its "×".
+            ops::close_profile(c);
+        } else if c.editing.with_untracked(Option::is_some) {
+            return;
+        } else if drafts::cancel_reply(c) {
+        } else if c.panes.with_untracked(|p| matches!(p.as_slice(), [Pane::Thread(_)])) {
+            // Nothing else to close: the thread, as with its "×". What was typed stays in the drafts.
+            ops::close_thread(c);
         } else {
             return;
         }
@@ -579,13 +608,14 @@ pub fn App() -> impl IntoView {
         }
     });
     scoped_window_listener(ev::blur, move |_| c.ctx_menu.set(None));
-    // The open chat is read once its messages are on screen; back from a page of the Home view,
-    // it is visited anew.
+    // The open chat is read once its messages are on screen, and its thread once that shows; back
+    // from a page of the Home view, the chat is visited anew.
     Effect::new(move |was: Option<ops::Front>| {
         c.current.track();
         c.view.track();
         c.chat_tab.track();
         c.pane_full.track();
+        c.panes.track();
         let now = ops::front(c);
         ops::front_changed(c, was.as_ref(), &now);
         now
@@ -635,7 +665,15 @@ pub fn App() -> impl IntoView {
         {move || c.audience.get().map(|m| view! { <AudienceDialog msg=m/> })}
         {move || c.browsing.get().then(|| view! { <BrowseChannelsDialog/> })}
         {move || c.status_dialog.get().then(|| view! { <StatusDialog/> })}
-        {move || c.details.get().map(|tab| view! { <ChannelDetailsDialog initial=tab/> })}
+        // The current chat's details: hidden, not closed, while a profile opened from them is over them.
+        {
+            let open = Memo::new(move |_| c.details.with(Option::is_some));
+            let covered = move || c.panes.with(|p| !matches!(p.last(), Some(Pane::Details(_))));
+            move || {
+                c.current.track();
+                open.get().then(|| view! { <div hidden=covered><ChannelDetailsDialog/></div> })
+            }
+        }
         {move || {
             // Recreate the dialog when the language changes, and only then: another preference keeps
             // the focus on its control. The selected section is kept in `pref_tab`.

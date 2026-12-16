@@ -11,7 +11,7 @@ use super::threads::track_thread;
 
 /// Inserts or replaces a message; keeps the thread and unread counters up to date.
 pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
-    let open_thread = c.thread.get_untracked();
+    let open_thread = super::nav::visible_thread(c);
     let viewing = reading(c, &m.chat_id);
     let start = loaded_from(&m);
     let mut shown = true;
@@ -406,9 +406,10 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
         }
         None => list.retain(|t| !(&t.parent.chat_id == chat && t.parent.ts == ts)),
     });
-    if parent.is_none() && c.thread.get_untracked() == Some(ts) && c.current.with_untracked(|cur| cur == chat) {
-        c.thread.set(None);
+    if parent.is_none() {
+        super::nav::thread_gone(c, chat, ts);
     }
+    super::nav::message_gone(chat, ts);
 }
 
 /// A message Telemost sent again, with the thread details and the call length this session

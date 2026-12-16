@@ -24,7 +24,11 @@ pub type Place = (ChatId, Option<Timestamp>);
 pub struct Ctx {
     pub snap: RwSignal<Snapshot>,
     pub current: RwSignal<ChatId>,
-    pub thread: RwSignal<Option<Timestamp>>,
+    /// What lies over the current chat on the right, bottom first (see [`Pane`]). The ops change it
+    /// (see `ops::nav`); `thread`, `profile` and `details` say what it shows.
+    pub panes: RwSignal<Vec<Pane>>,
+    /// The current chat's thread: in the right pane, or under a profile or the details over it.
+    pub thread: Memo<Option<Timestamp>>,
     pub collapsed: RwSignal<HashSet<String>>,
     /// "Find a conversation" above the sidebar sections: while it has text, the sections show
     /// only the conversations whose name has it.
@@ -120,13 +124,14 @@ pub struct Ctx {
     pub new_message: RwSignal<bool>,
     /// The "Create a channel" dialog.
     pub creating_channel: RwSignal<Option<NewChannel>>,
-    pub details: RwSignal<Option<DetailsTab>>,
+    /// The chat's details dialog, hidden while a profile opened from it is over it.
+    pub details: Memo<Option<DetailsTab>>,
     /// What is selected in the rail and sidebar: home, direct messages or "Drafts & sent".
     pub view: RwSignal<ViewMode>,
     /// What every message field has not sent yet: text, caret and reply (see [`super::drafts`]).
     pub drafts: RwSignal<super::drafts::Drafts>,
-    /// Profile open in the right panel and the loaded profiles.
-    pub profile: RwSignal<Option<UserId>>,
+    /// The profile the right pane shows (over the thread, if one is open) and the loaded profiles.
+    pub profile: Memo<Option<UserId>>,
     pub profiles: RwSignal<std::collections::HashMap<UserId, UserProfile>>,
     pub pref_tab: RwSignal<PrefTab>,
     /// The plugin whose page Preferences open at, with the chats that may be of use to its agent.
@@ -218,6 +223,8 @@ pub enum ListPlace {
     Day(Timestamp),
     /// The bottom, with the latest messages.
     Bottom,
+    /// This message this far below the top of the view: where the user left the chat.
+    At(Timestamp, f64),
 }
 
 /// What the section name dialog does.
@@ -383,10 +390,9 @@ pub(super) const SIDEBAR_RANGE: (f64, f64) = (200.0, 480.0);
 pub(super) const THREAD_MIN: f64 = 320.0;
 pub(super) const MAIN_MIN: f64 = 380.0;
 
-/// The width of the right pane (thread or profile) in a window `win_w` wide, the sidebar `sidebar_w`
-/// wide and the pane wanted `thread_w` wide. The pane gives way to the messages down to MAIN_MIN, then
-/// down to THREAD_MIN itself; when even that does not fit (a narrow window), it takes the whole column
-/// in place of the chat: `None`.
+/// The width of the right pane beside the chat in a window `win_w` wide: the pane gives way to the
+/// messages down to [`MAIN_MIN`], then down to [`THREAD_MIN`] itself. `None` when even that does
+/// not fit (a narrow window): the pane takes the whole column in place of the chat.
 pub(super) fn pane_width(win_w: f64, sidebar_w: f64, thread_w: f64) -> Option<f64> {
     // The card's margin and the two resizers.
     let room = win_w - RAIL_W - sidebar_w - 12.0;
@@ -400,11 +406,11 @@ pub(super) fn pane_width(win_w: f64, sidebar_w: f64, thread_w: f64) -> Option<f6
 }
 
 /// The pane's width ([`pane_width`]) and whether it takes the whole column ([`Ctx::pane_full`]), from
-/// the thread and profile open and the widths: derived, so they are current as soon as any of these
-/// changes, for the layout and for what is read alike.
+/// the thread and profile shown (see [`Pane`]) and the widths: derived, so they are current as soon
+/// as any of these changes, for the layout, for what is read and for a jump to a message alike.
 pub(super) fn pane_layout(
-    thread: RwSignal<Option<Timestamp>>,
-    profile: RwSignal<Option<UserId>>,
+    thread: Memo<Option<Timestamp>>,
+    profile: Memo<Option<UserId>>,
     win_w: RwSignal<f64>,
     sidebar_w: RwSignal<f64>,
     thread_w: RwSignal<f64>,
@@ -457,12 +463,49 @@ pub fn enter_sends() -> bool {
     use_context::<Ctx>().is_none_or(|c| c.settings.with_untracked(|s| s.enter_sends))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailsTab {
     About,
     Members,
     /// "Members" with adding people open over it, for "Invite" in the call window.
     AddPeople,
+}
+
+/// What lies over a chat on the right, as in Slack: its thread, a person's profile, the chat's
+/// details (a dialog over the window). One opened goes over those there, and closing it shows the
+/// one under it again: a profile opened from the thread or from the members goes back to them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pane {
+    /// The thread of this message: always the bottom one.
+    Thread(Timestamp),
+    Profile(UserId),
+    Details(DetailsTab),
+}
+
+impl Pane {
+    /// The thread under `panes`, shown or not.
+    pub fn thread(panes: &[Pane]) -> Option<Timestamp> {
+        match panes.first() {
+            Some(Pane::Thread(ts)) => Some(*ts),
+            _ => None,
+        }
+    }
+
+    /// The profile the right pane shows: the last one opened, over the thread.
+    pub fn profile(panes: &[Pane]) -> Option<UserId> {
+        panes.iter().rev().find_map(|p| match p {
+            Pane::Profile(user) => Some(user.clone()),
+            _ => None,
+        })
+    }
+
+    /// The details open among `panes`, on top or under a profile opened from them.
+    pub fn details(panes: &[Pane]) -> Option<DetailsTab> {
+        panes.iter().rev().find_map(|p| match p {
+            Pane::Details(tab) => Some(*tab),
+            _ => None,
+        })
+    }
 }
 
 /// The tabs of the chat header, as in Slack: the messages, the pinned message, the files.
@@ -524,23 +567,37 @@ pub(super) fn empty_snapshot() -> Snapshot {
 mod tests {
     use super::*;
 
+    /// The pane keeps its width while the chat has room, narrows down to its least, then takes the
+    /// chat's place.
+    #[test]
+    fn the_pane_gives_way_then_takes_the_chat_s_place() {
+        let side = 270.0;
+        let wide = RAIL_W + side + 12.0 + MAIN_MIN + 400.0;
+        assert_eq!(pane_width(wide, side, 400.0), Some(400.0));
+        assert_eq!(pane_width(wide - 50.0, side, 400.0), Some(350.0));
+        let least = RAIL_W + side + 12.0 + MAIN_MIN + THREAD_MIN;
+        assert_eq!(pane_width(least, side, 400.0), Some(THREAD_MIN));
+        assert_eq!(pane_width(least - 1.0, side, 400.0), None);
+    }
+
     /// A thread opened in a narrow window covers the chat at once: what reads the chat sees it so
     /// before anything else runs.
     #[test]
     fn a_pane_over_the_whole_column_shows_at_once() {
-        let (thread, profile) = (RwSignal::new(None), RwSignal::new(None));
+        let panes = RwSignal::new(Vec::new());
+        let thread = Memo::new(move |_| panes.with(|p| Pane::thread(p)));
+        let profile = Memo::new(move |_| panes.with(|p| Pane::profile(p)));
         let (win_w, sidebar_w, thread_w) = (RwSignal::new(700.0), RwSignal::new(270.0), RwSignal::new(400.0));
         let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
         assert_eq!(pane_w.get_untracked(), None);
         assert!(!pane_full.get_untracked());
-        thread.set(Some(42));
+        panes.set(vec![Pane::Thread(42)]);
         assert!(pane_full.get_untracked());
         // A wide window has room for both.
         win_w.set(1600.0);
         assert!(!pane_full.get_untracked());
         assert_eq!(pane_w.get_untracked(), Some(400.0));
-        thread.set(None);
-        profile.set(Some(UserId("u".into())));
+        panes.set(vec![Pane::Profile(UserId("u".into()))]);
         win_w.set(700.0);
         assert!(pane_full.get_untracked());
     }

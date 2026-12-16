@@ -7,6 +7,7 @@ mod dates;
 mod events;
 mod links;
 mod messages;
+mod nav;
 mod people;
 mod plugins;
 mod session;
@@ -24,8 +25,9 @@ use crate::bridge;
 
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
-    Front, front, front_changed, history_loaded, jump_to_message, leave_chat, load_older, mark_chat_read, navigate,
-    open_chat, pinned_message, read_in_sight, recount_soon, stop_older,
+    Front, front, front_changed, history_loaded, history_start, jump_pending, jump_thread, jump_to_message, last_jump,
+    leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_in_sight, recount_soon,
+    resume_feed, stop_older,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
@@ -33,6 +35,11 @@ pub use messages::{
     KeptUnread, Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
     forget_outgoing, forward, has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send,
     start_reply, toggle_important, toggle_reaction, typing, upload_progress,
+};
+pub use nav::{
+    Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
+    keep_search, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot, unmeasured,
+    visible_thread,
 };
 pub use people::{expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
 pub use plugins::{

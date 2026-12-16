@@ -329,7 +329,7 @@ pub(super) fn ProfilePane() -> impl IntoView {
         <aside class="thread-pane">
             <header class="tp-header">
                 <div class="tp-title">{tr().profile}</div>
-                <button class="icon-btn" title=tr().close on:click=move |_| c.profile.set(None)><Icon icon=I::X/></button>
+                <button class="icon-btn" title=tr().close on:click=move |_| ops::close_profile(c)><Icon icon=I::X/></button>
             </header>
             <div class="tp-scroll">
                 {move || data.get().map(|(id, user, profile, me)| {

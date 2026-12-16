@@ -27,6 +27,26 @@ enum Hit {
     Message(Box<Message>, String),
 }
 
+impl Hit {
+    /// What the result is, whatever its place in the list: results that come move it.
+    fn key(&self) -> String {
+        match self {
+            Hit::Chat(id, _, _) => format!("c:{}", id.0),
+            Hit::Person(u) => format!("p:{}", u.id.0),
+            Hit::Message(m, _) => format!("m:{}:{}", m.chat_id.0, m.ts),
+        }
+    }
+}
+
+/// Of the result rows of a list, by what each is and where it is from the top of the list's view
+/// to where it ends (`(key, top, bottom)`, in order), the one at the top of the view and how far
+/// below the top it starts (less than zero: partly hidden above).
+fn top_hit(rows: &[(String, f64, f64)]) -> Option<(String, f64)> {
+    rows.iter()
+        .find(|(_, _, bottom)| *bottom > 0.0)
+        .map(|(key, top, _)| (key.clone(), *top))
+}
+
 #[component]
 pub(super) fn TopBar() -> impl IntoView {
     let c = ctx();
@@ -37,6 +57,50 @@ pub(super) fn TopBar() -> impl IntoView {
     let hits: RwSignal<Vec<Hit>> = RwSignal::new(vec![]);
     // What found messages must be besides having the words: from whom, important.
     let filter: RwSignal<bridge::SearchFilter> = RwSignal::new(Default::default());
+    // What the server found, kept while the results are closed: they open again as they were.
+    let found: RwSignal<ops::Found> = RwSignal::new(Default::default());
+    // How far the results are scrolled, and the result at the top of their view.
+    let results_top = StoredValue::new(0);
+    let results_at = StoredValue::new(None::<(String, f64)>);
+    // The result to pick once the results are there again, by what it is.
+    let pick = StoredValue::new(None::<String>);
+    // When the results last closed by a press outside them, or by picking one in another chat.
+    let left_at = StoredValue::new(None::<f64>);
+    // Changes as a search comes back with its chat: the results go back to where they were scrolled.
+    let back_to = RwSignal::new(0u64);
+    // The search goes with the chat it was made in, as the rest of what a chat shows (see
+    // `ops::Search`): leaving the chat keeps it, and coming back puts it back as it was, the results
+    // open again if they were in use: open, or closed by the very press that went to another chat.
+    Effect::new(move |prev: Option<ChatId>| {
+        let id = c.current.get();
+        if let Some(prev) = prev.filter(|prev| *prev != id) {
+            let just_left = left_at
+                .get_value()
+                .is_some_and(|at| js_sys::Date::now() - at < LEFT_FROM_MS);
+            let left = ops::Search {
+                query: c.search.get_untracked(),
+                filter: filter.get_untracked(),
+                found: found.get_untracked(),
+                selected: hits.with_untracked(|h| h.get(selected.get_untracked()).map(Hit::key)),
+                top: results_top.get_value(),
+                at: results_at.get_value(),
+                open: open.get_untracked() || just_left,
+            };
+            ops::keep_search(c, &prev, left);
+            let back = ops::take_search(&id).unwrap_or_default();
+            left_at.set_value(None);
+            results_top.set_value(back.top);
+            results_at.set_value(back.at);
+            pick.set_value(back.selected);
+            c.search.set(back.query);
+            filter.set(back.filter);
+            found.set(back.found);
+            selected.set(0);
+            open.set(back.open);
+            back_to.update(|n| *n += 1);
+        }
+        id
+    });
     let placeholder = move || tr().search_in(&org_name(c));
     // The quick switcher (Ctrl+K, Cmd+K on macOS), back and forward (Alt+← / Alt+→, Cmd+[ / Cmd+]
     // on macOS), as in Slack, or the keys the user gave them (see [`keys`]).
@@ -49,6 +113,9 @@ pub(super) fn TopBar() -> impl IntoView {
             }
         } else if e.key() == "Escape" && history_open.get_untracked() {
             history_open.set(false);
+        } else if e.key() == "Escape" && open.get_untracked() {
+            // Results open again with their chat, the field not in focus: in focus, it has Esc.
+            open.set(false);
         } else if keys::pressed(&e, Action::Back) {
             e.prevent_default();
             ops::navigate(c, true);
@@ -65,17 +132,30 @@ pub(super) fn TopBar() -> impl IntoView {
                 .and_then(|el| el.closest(sel).ok().flatten())
                 .is_some()
         };
-        if !inside(".search-wrap") {
+        if !inside(".search-wrap") && open.get_untracked() {
+            left_at.set_value(Some(js_sys::Date::now()));
             open.set(false);
         }
         if !inside(".history-wrap") {
             history_open.set(false);
         }
     });
+    // A result picked: the search stays, to go back to. Picked in another chat, it stays with
+    // this one, open.
     let activate = move |hit: Hit| {
+        let here = c.current.get_untracked();
+        // Not a chat the user is no longer in.
+        let gone = |id: &ChatId| c.snap.with_untracked(|s| s.chat(id).is_none());
+        if matches!(&hit, Hit::Chat(id, _, _) if gone(id)) || matches!(&hit, Hit::Message(m, _) if gone(&m.chat_id)) {
+            return;
+        }
+        let away = match &hit {
+            Hit::Chat(id, _, _) => *id != here,
+            Hit::Person(_) => false,
+            Hit::Message(m, _) => m.chat_id != here,
+        };
         open.set(false);
-        c.search.set(String::new());
-        filter.set(Default::default());
+        left_at.set_value(away.then(js_sys::Date::now));
         if let Some(el) = input.get_untracked() {
             let _ = el.blur();
         }
@@ -149,7 +229,7 @@ pub(super) fn TopBar() -> impl IntoView {
                     <span class="kbd">{move || c.settings.with(|s| keys::shown(&s.shortcuts, Action::Search)).replace('+', " ")}</span>
                 </label>
                 <Show when=move || open.get()>
-                    <SearchResults hits=hits selected=selected filter=filter on_pick=Callback::new(activate)/>
+                    <SearchResults hits=hits selected=selected filter=filter remote=found top=results_top at=results_at pick=pick back_to=back_to on_pick=Callback::new(activate)/>
                 </Show>
             </div>
             <div class="topbar-right">
@@ -161,6 +241,10 @@ pub(super) fn TopBar() -> impl IntoView {
         </header>
     }
 }
+
+/// How soon after the search results closed the chat the user goes to counts as gone to from
+/// them: the press outside them that closes them is the click that opens another chat.
+const LEFT_FROM_MS: f64 = 1000.0;
 
 /// "Update" in the top bar, as in Slack: shown when a new release is out; a click installs it
 /// and restarts the app.
@@ -231,18 +315,43 @@ fn HistoryMenu(on_close: Callback<()>) -> impl IntoView {
     }
 }
 
+/// The search results. `remote`: the server results, messages from all chats and people from the
+/// directory (app only), for the words and the filter they were asked with. `top`: how far the
+/// results are scrolled, kept as they close; `back_to` changes as a search comes back with its
+/// chat, to be scrolled there again.
 #[component]
 fn SearchResults(
     hits: RwSignal<Vec<Hit>>,
     selected: RwSignal<usize>,
     filter: RwSignal<bridge::SearchFilter>,
+    remote: RwSignal<ops::Found>,
+    top: StoredValue<i32>,
+    at: StoredValue<Option<(String, f64)>>,
+    pick: StoredValue<Option<String>>,
+    back_to: RwSignal<u64>,
     on_pick: Callback<Hit>,
 ) -> impl IntoView {
     let c = ctx();
-    // Server results: messages from all chats and people from the directory (app only), for the
-    // words and the filter they were asked with.
-    type Remote = (String, bridge::SearchFilter, Vec<Message>, Vec<User>);
-    let remote: RwSignal<Remote> = RwSignal::new((String::new(), Default::default(), vec![], vec![]));
+    let results = NodeRef::<html::Div>::new();
+    // Back where they were scrolled as they open, and as a search comes back with its chat while
+    // they are open: once the rows are there.
+    Effect::new(move |_| {
+        back_to.track();
+        request_animation_frame(move || {
+            let Some(el) = results.try_get_untracked().flatten() else {
+                return;
+            };
+            // The result that was at the top, where it was; else as far down as it was.
+            let row = at.try_get_value().flatten().and_then(|(key, offset)| {
+                let row = el.query_selector(&format!("[data-hit=\"{key}\"]")).ok()??;
+                Some(row.get_bounding_client_rect().top() - el.get_bounding_client_rect().top() - offset)
+            });
+            match row {
+                Some(shift) => el.set_scroll_top(el.scroll_top() + shift.round() as i32),
+                None => el.set_scroll_top(top.try_get_value().unwrap_or(0)),
+            }
+        });
+    });
     let loading = RwSignal::new(false);
     let seq = RwSignal::new(0u32);
     // Where the pointer last was, anywhere in the window. Results that come in move rows under a resting pointer,
@@ -255,13 +364,19 @@ fn SearchResults(
     Effect::new(move |_| {
         let q = c.search.get().trim().to_owned();
         let f = filter.get();
-        // A filter alone is a search too: all the important messages.
-        if !c.live || (q.chars().count() < 2 && f.is_empty()) {
+        // Whatever changes (the words, the filter, the chat the search is of, the organization),
+        // an answer asked for before is not taken.
+        let chat = c.current.get();
+        c.org_now.track();
+        let org = super::org::search_org(c);
+        let n = seq.get_untracked() + 1;
+        seq.set(n);
+        // A filter alone is a search too: all the important messages. Not asked again when the
+        // results open again on what was found.
+        if !c.live || (q.chars().count() < 2 && f.is_empty()) || remote.with_untracked(|r| r.answers(&q, &f, org)) {
             loading.set(false);
             return;
         }
-        let n = seq.get_untracked() + 1;
-        seq.set(n);
         loading.set(true);
         // The search may close before the timer fires or the answer comes: its signals are gone then.
         set_timeout(
@@ -272,7 +387,6 @@ fn SearchResults(
                 spawn_local(async move {
                     // Without an organization the server searches one chat at a time: the current
                     // one and the most recent ones.
-                    let org = super::org::search_org(c);
                     let chats: Vec<String> = c.snap.with_untracked(|s| {
                         let cur = c.current.get_untracked();
                         let mut list: Vec<&Chat> = s.chats.iter().filter(|ch| ch.id != cur).collect();
@@ -289,7 +403,13 @@ fn SearchResults(
                         true => bridge::search_people(&q, None).await,
                         false => Ok(vec![]),
                     };
-                    if seq.try_get_untracked() != Some(n) {
+                    let asked = (Some(n), chat, org);
+                    if (
+                        seq.try_get_untracked(),
+                        c.current.get_untracked(),
+                        super::org::search_org(c),
+                    ) != asked
+                    {
                         return;
                     }
                     let mut users = found.as_ref().map(|f| f.users.clone()).unwrap_or_default();
@@ -304,7 +424,13 @@ fn SearchResults(
                     if let Err(e) = &found {
                         leptos::logging::warn!("search: {e}");
                     }
-                    remote.try_set((q, f, found.map(|f| f.messages).unwrap_or_default(), people));
+                    remote.try_set(ops::Found {
+                        query: q,
+                        filter: f,
+                        org,
+                        messages: found.map(|f| f.messages).unwrap_or_default(),
+                        people,
+                    });
                     loading.try_set(false);
                 });
             },
@@ -317,8 +443,19 @@ fn SearchResults(
         if q.is_empty() && f.is_empty() {
             return hits.set(vec![]);
         }
+        c.org_now.track();
+        let org = super::org::search_org(c);
         let passes =
             |m: &Message| (!f.important || m.important) && f.sender.as_ref().is_none_or(|who| &m.author == who);
+        // Not one deleted since, nor a reply of a thread whose parent was, nor one of a chat the
+        // user is no longer in.
+        let gone = |s: &Snapshot, m: &Message| {
+            s.chat(&m.chat_id).is_none()
+                || c.deleted.with(|d| {
+                    d.contains(&(m.chat_id.clone(), m.ts))
+                        || m.thread_parent.is_some_and(|p| d.contains(&(m.chat_id.clone(), p)))
+                })
+        };
         let list = c.snap.with(|s| {
             // Chats and people are found by name: not with a filter on.
             let by_name = f.is_empty();
@@ -337,9 +474,9 @@ fn SearchResults(
                 .filter(|u| by_name && !u.is_robot && u.display_name.to_lowercase().contains(&q))
                 .cloned()
                 .collect();
-            remote.with(|(rq, rf, _, rp)| {
-                if rq.to_lowercase() == q && *rf == f {
-                    for u in rp {
+            remote.with(|r| {
+                if r.answers(&q, &f, org) {
+                    for u in &r.people {
                         if !people.iter().any(|p| p.id == u.id) {
                             people.push(u.clone());
                         }
@@ -350,14 +487,15 @@ fn SearchResults(
             let mut messages: Vec<Message> = s.mention_names().with(|who| {
                 s.messages
                     .iter()
-                    .filter(|m| passes(m) && mostik_core::markup::plain(&m.text, who).to_lowercase().contains(&q))
+                    .filter(|m| passes(m) && !gone(s, m))
+                    .filter(|m| mostik_core::markup::plain(&m.text, who).to_lowercase().contains(&q))
                     .cloned()
                     .collect()
             });
-            remote.with(|(rq, rf, rm, _)| {
-                if rq.to_lowercase() == q && *rf == f {
-                    for m in rm {
-                        if !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
+            remote.with(|r| {
+                if r.answers(&q, &f, org) {
+                    for m in &r.messages {
+                        if !gone(s, m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
                             messages.push(m.clone());
                         }
                     }
@@ -370,7 +508,10 @@ fn SearchResults(
             }));
             out
         });
-        if selected.get_untracked() >= list.len() {
+        // The result picked before the search came back with its chat, wherever it is now.
+        if let Some(key) = pick.try_update_value(Option::take).flatten() {
+            selected.set(list.iter().position(|h| h.key() == key).unwrap_or(0));
+        } else if selected.get_untracked() >= list.len() {
             selected.set(0);
         }
         hits.set(list);
@@ -403,11 +544,12 @@ fn SearchResults(
             </div>
         }
     };
-    move || {
+    // One scroll box for all that shows in it: it keeps where it is scrolled as the rows change.
+    let rows = move || {
         let q = c.search.get();
         // Nothing asked yet: only the filters, so a search can start from one of them.
         if q.trim().is_empty() && filter.with(bridge::SearchFilter::is_empty) {
-            return view! { <div class="search-results">{chips.clone()}</div> }.into_any();
+            return view! { <>{chips.clone()}</> }.into_any();
         }
         let list = hits.get();
         let sel = selected.get();
@@ -451,8 +593,9 @@ fn SearchResults(
                     Hit::Person(u) => Some(u.id.clone()),
                     _ => None,
                 };
+                let key = picked.key();
                 let row = view! {
-                    <button class=msg_cls
+                    <button class=msg_cls data-hit=key
                         on:mousemove=move |e: ev::MouseEvent| {
                             let at = (e.screen_x(), e.screen_y());
                             let moved = pointer.get_value().is_some_and(|was| was != at);
@@ -480,13 +623,55 @@ fn SearchResults(
             .collect_view();
         let empty = hits.with(Vec::is_empty);
         view! {
-            <div class="search-results">
+            <>
                 {chips.clone()}
                 {rows}
                 {move || loading.get().then(|| view! { <div class="sr-empty">{tr().searching}</div> })}
                 {move || (empty && !loading.get()).then(|| view! { <div class="sr-empty">{tr().nothing_found}</div> })}
-            </div>
+            </>
         }
         .into_any()
+    };
+    view! {
+        <div class="search-results" node_ref=results on:scroll=move |_| {
+            if let Some(el) = results.get_untracked() {
+                top.set_value(el.scroll_top());
+                at.set_value(top_of(&el));
+            }
+        }>
+            {rows}
+        </div>
+    }
+}
+
+/// The result at the top of the view of the results `list` ([`top_hit`]).
+fn top_of(list: &web_sys::Element) -> Option<(String, f64)> {
+    let edge = list.get_bounding_client_rect().top();
+    let all = list.query_selector_all("[data-hit]").ok()?;
+    let rows: Vec<(String, f64, f64)> = (0..all.length())
+        .filter_map(|i| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(all.item(i)?).ok())
+        .filter_map(|el| {
+            let rect = el.get_bounding_client_rect();
+            Some((el.get_attribute("data-hit")?, rect.top() - edge, rect.bottom() - edge))
+        })
+        .collect();
+    top_hit(&rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The results go back to the one that was at the top of their view: the first that ends below
+    /// the top, even partly hidden above it.
+    #[test]
+    fn the_result_at_the_top_is_the_first_ending_below_it() {
+        let rows = |list: &[(&str, f64, f64)]| -> Vec<(String, f64, f64)> {
+            list.iter().map(|(k, t, b)| (k.to_string(), *t, *b)).collect()
+        };
+        let list = rows(&[("m:a:1", -80.0, -40.0), ("m:a:2", -40.0, 10.0), ("m:b:3", 10.0, 60.0)]);
+        assert_eq!(top_hit(&list), Some(("m:a:2".into(), -40.0)));
+        assert_eq!(top_hit(&rows(&[("c:x", -50.0, 0.0)])), None);
+        assert_eq!(top_hit(&[]), None);
     }
 }
