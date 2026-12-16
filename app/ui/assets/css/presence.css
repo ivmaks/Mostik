@@ -84,7 +84,7 @@
 .me-submenu button { width: 100%; padding: 6px 20px; text-align: left; white-space: nowrap; }
 .me-submenu button:hover { background: var(--highlight); color: #fff; }
 .details-title { display: flex; min-width: 0; align-items: center; gap: 6px; }
-.details-title > :not(.truncate) { flex: none; }
+.details-title > :not(.fit-name) { flex: none; }
 .member-search { margin-bottom: 8px; }
 .add-people-row .dm-name { color: var(--text-strong); font-weight: 700; }
 .modal-backdrop.nested { z-index: 11; background: rgba(0, 0, 0, 0.3); }

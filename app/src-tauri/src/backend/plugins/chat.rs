@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{
-    AppState, Inner, PLUGINS_EVENT, Place, account_known, changed, dir, lang, live, lock, plugins_still_held,
-    read_bounded, real_plugin_dir, refuse_in_safe_mode, run, t, write_atomic,
+    AppState, Inner, PLUGINS_EVENT, Place, PluginStorage, STORAGE, account_known, changed, dir, lang, live, lock,
+    plugins_still_held, read_bounded, real_plugin_dir, refuse_in_safe_mode, run, t, write_atomic, write_together,
 };
 
 #[path = "conversations.rs"]
@@ -45,7 +45,7 @@ pub(super) const CHAT: &str = "chat.json";
 pub(super) const WAKES: &str = "wakes.json";
 /// The largest a chat is written (its oldest messages go first) and read: a chat written is always read.
 const MAX_CHAT_WRITTEN: usize = 8 * 1024 * 1024;
-const MAX_CHAT_FILE: usize = 2 * MAX_CHAT_WRITTEN;
+pub(super) const MAX_CHAT_FILE: usize = 2 * MAX_CHAT_WRITTEN;
 const MAX_WAKES_FILE: usize = 64 * 1024;
 /// How often the wake-ups due are looked for.
 const TICK: Duration = Duration::from_secs(30);
@@ -125,6 +125,9 @@ struct Conv {
     /// A turn of it began and did not end yet: kept here, as its answer may be trimmed of the chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     asking: bool,
+    /// Its answer, by its number: kept so too, and none of it in a conversation made again under this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer: Option<u64>,
 }
 
 /// What became of an agent's answer, and where it is in the agent's session.
@@ -233,6 +236,9 @@ impl Post {
 /// The wake-ups a plugin waits for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Wakes {
+    /// The approval they were asked under. None in a file of before it was noted: the plugin's of now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install: Option<u64>,
     #[serde(default)]
     wakes: Vec<WakeAt>,
 }
@@ -316,6 +322,17 @@ impl ChatFile {
         false
     }
 
+    /// The texts of the plugin's messages that were not there `before`, as they are now: one put and taken back
+    /// or changed since is not told as it was.
+    fn added_since(&self, before: &ChatFile) -> Vec<String> {
+        let first = before.next_n();
+        self.posts
+            .iter()
+            .filter(|p| p.n >= first && p.author == PostAuthor::Plugin)
+            .map(|p| shown_text(&p.pieces))
+            .collect()
+    }
+
     /// Adds a message, the oldest going past [`limits::MAX_CHAT_KEPT`]; its number.
     fn push(&mut self, ts: u64, author: PostAuthor, key: Option<String>, pieces: Vec<Piece>) -> u64 {
         self.push_in(None, ts, author, key, pieces)
@@ -391,6 +408,34 @@ fn read_kept<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, m
     serde_json::from_slice(&bytes).map_err(|e| format!("{} does not read: {e}", path.display()))
 }
 
+/// The wake-ups at `path` of the plugin under approval `install`: those of another, left by an update that was
+/// cut short, are none of it.
+fn wakes_of(path: &Path, install: u64) -> Wakes {
+    let kept: Wakes = read(path, MAX_WAKES_FILE);
+    let its = kept.install.is_none_or(|i| i == install);
+    Wakes {
+        install: Some(install),
+        wakes: if its { kept.wakes } else { vec![] },
+    }
+}
+
+/// Notes in the file of wake-ups in plugin directory `dir`, when it tells no approval (it is of before that was
+/// noted), that they are of `install`. One that does not read goes: it may be such a one, and read later. An
+/// error when neither can be done: another approval would get them.
+pub(super) fn bind_wakes(dir: &Path, install: u64) -> Result<(), String> {
+    let path = dir.join(WAKES);
+    let mut kept: Wakes = match read_kept(&path, MAX_WAKES_FILE) {
+        Ok(kept) => kept,
+        Err(_) if super::removed(&path) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if kept.install.is_some() || kept.wakes.is_empty() {
+        return Ok(());
+    }
+    kept.install = Some(install);
+    write_atomic(&path, &serde_json::to_vec(&kept).map_err(|e| e.to_string())?)
+}
+
 /// `chat` as written: within [`MAX_CHAT_WRITTEN`], its oldest messages going first.
 fn chat_bytes(chat: &mut ChatFile) -> Result<Vec<u8>, String> {
     loop {
@@ -447,37 +492,61 @@ fn change<R>(
     by: By,
     f: impl FnOnce(&mut Lazy, &mut Wakes) -> Result<R, String>,
 ) -> Result<R, String> {
+    change_with(app, id, generation, by, None, f)
+}
+
+/// [`change`] that writes the plugin's storage too, as it is in `storage`: nothing of the three is in place
+/// before all are on the disk, and the storage comes last. What a plugin keeps says how far it came: should
+/// Mostik stop in between, it does the last of it again rather than take it for done.
+fn change_with<R>(
+    app: &AppHandle,
+    id: &str,
+    generation: u64,
+    by: By,
+    storage: Option<&PluginStorage>,
+    f: impl FnOnce(&mut Lazy, &mut Wakes) -> Result<R, String>,
+) -> Result<R, String> {
     let state = app.state::<AppState>();
     let base = dir(app)?;
     let (chat_path, wakes_path) = paths(app, id)?;
-    let files = lock(&state.plugins.files);
+    let storage_path = chat_path.with_file_name(STORAGE);
+    let held = lock(&state.plugins.files);
     let mut inner = lock(&state.plugins.inner);
     let there = match by {
-        By::Run(install) => inner.current(id, install).is_some(),
-        By::User => inner.entry(id).is_some(),
+        By::Run(install) => inner.current(id, install),
+        By::User => inner.entry(id),
     };
-    if !state.session.is_current(generation)
-        || inner.account != Some(generation)
-        || !there
-        || !plugins_still_held(&base)
-    {
+    let there = there.map(|e| e.record.install).filter(|_| {
+        state.session.is_current(generation) && inner.account == Some(generation) && plugins_still_held(&base)
+    });
+    let Some(install) = there else {
         return Err("the plugin was turned off, removed or changed, or the session ended".into());
-    }
+    };
     let mut chat = Lazy {
         path: &chat_path,
         chat: None,
     };
-    let mut wakes: Wakes = read(&wakes_path, MAX_WAKES_FILE);
+    let mut wakes = wakes_of(&wakes_path, install);
     let wakes_before = wakes.clone();
     let out = f(&mut chat, &mut wakes)?;
+    let mut changed_chat = chat.chat.filter(|(before, chat)| chat != before);
+    let mut files = vec![];
+    if let Some((_, chat)) = &mut changed_chat {
+        files.push((chat_path.clone(), chat_bytes(chat)?));
+    }
     if wakes != wakes_before {
-        write_atomic(&wakes_path, &serde_json::to_vec(&wakes).map_err(|e| e.to_string())?)?;
+        files.push((wakes_path, serde_json::to_vec(&wakes).map_err(|e| e.to_string())?));
+    }
+    if let Some(storage) = storage {
+        files.push((storage_path, storage.to_bytes()));
+    }
+    if let Err(e) = write_together(&files) {
+        // Put back as it was, if it could be: what is known of the chat is read of it anew.
+        inner.chats.remove(id);
+        return Err(e);
     }
     let (mut gone, mut upto) = (vec![], 0);
-    if let Some((before, mut chat)) = chat.chat
-        && chat != before
-    {
-        write_atomic(&chat_path, &chat_bytes(&mut chat)?)?;
+    if let Some((before, chat)) = changed_chat {
         inner.chats.insert(id.to_owned(), chat.meta());
         upto = chat.next_n();
         // Conversations that went with this write (closed, made room for, a thread with its answer trimmed off):
@@ -491,7 +560,7 @@ fn change<R>(
     }
     // Outside the locks: the turns' lock comes before the files' everywhere.
     drop(inner);
-    drop(files);
+    drop(held);
     for key in gone {
         super::talk::halt(app, id, &key, super::talk::Halt::Gone(upto));
     }
@@ -639,7 +708,7 @@ pub(super) fn split(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
 
 /// Why `own` effects of a run of plugin `id` (see [`split`]) cannot all be carried out, if they cannot: too
 /// many wake-ups would wait. Checked before anything of the run is written; [`commit`] checks it again.
-pub(super) fn fits(app: &AppHandle, id: &str, generation: u64, own: &[Effect]) -> Result<(), String> {
+pub(super) fn fits(app: &AppHandle, id: &str, install: u64, generation: u64, own: &[Effect]) -> Result<(), String> {
     if !own.iter().any(|e| matches!(e, Effect::Wake { .. })) {
         return Ok(());
     }
@@ -650,11 +719,7 @@ pub(super) fn fits(app: &AppHandle, id: &str, generation: u64, own: &[Effect]) -
         if lock(&state.plugins.inner).account != Some(generation) {
             return Err("the session ended".into());
         }
-        read::<Wakes>(&path, MAX_WAKES_FILE)
-            .wakes
-            .into_iter()
-            .map(|w| w.tag)
-            .collect()
+        wakes_of(&path, install).wakes.into_iter().map(|w| w.tag).collect()
     };
     for e in own {
         match e {
@@ -670,30 +735,27 @@ pub(super) fn fits(app: &AppHandle, id: &str, generation: u64, own: &[Effect]) -
 }
 
 /// Carries out `own` effects of a run of plugin `id` under approval `install` (see [`split`]): all of them
-/// or, when one cannot be (too many wake-ups), none. The texts of the messages it added, and whether its chat
-/// changed (a message put again as it was changes nothing).
+/// or, when one cannot be (too many wake-ups), none; and writes with them the `storage` the run changed (see
+/// [`change_with`]). The texts of the messages it added, as its chat has them now, and whether its chat changed
+/// (a message put again as it was changes nothing).
 pub(super) fn commit(
     app: &AppHandle,
     id: &str,
     install: u64,
     generation: u64,
     own: Vec<Effect>,
+    storage: Option<&PluginStorage>,
 ) -> Result<(Vec<String>, bool), String> {
-    if own.is_empty() {
+    if own.is_empty() && storage.is_none() {
         return Ok((vec![], false));
     }
     let seen = seen_chats(app, id, install, generation);
     let now = now_us();
-    let (added, posted) = change(app, id, generation, By::Run(install), |chat, wakes| {
-        let mut added = vec![];
+    let (added, posted) = change_with(app, id, generation, By::Run(install), storage, |chat, wakes| {
         for effect in own {
             match effect {
                 Effect::Post { key, text } => {
-                    let pieces = pieces_of(&text, &seen);
-                    let shown = shown_text(&pieces);
-                    if chat.get()?.put(now, key, pieces) {
-                        added.push(shown);
-                    }
+                    chat.get()?.put(now, key, pieces_of(&text, &seen));
                 }
                 Effect::Unpost { key } => chat
                     .get()?
@@ -711,8 +773,10 @@ pub(super) fn commit(
         if wakes.wakes.len() > limits::MAX_WAKES {
             return Err(format!("more than {} wake-ups waiting", limits::MAX_WAKES));
         }
-        let posted = chat.chat.as_ref().is_some_and(|(before, after)| before != after);
-        Ok((added, posted))
+        Ok(match &chat.chat {
+            Some((before, after)) => (after.added_since(before), before != after),
+            None => (vec![], false),
+        })
     })?;
     if posted {
         let _ = app.emit(
@@ -1192,7 +1256,7 @@ pub async fn plugin_chat_send(
     };
     let place = Place::Own(n, conversation.as_deref());
     if let Err(e) = run(&app, &id, install, call, "message", place, generation).await {
-        conversations::say(&app, &id, generation, conversation.as_deref(), &e);
+        conversations::say(&app, (&id, install, generation), conversation.as_deref(), &e);
     }
     changed(&app);
     shown_now(&app, &id)
@@ -1334,6 +1398,15 @@ struct On {
     chat: bool,
 }
 
+/// Run `what` of plugin `id` failed, for the log. Why only in a debug build, as the plugin's own lines: its
+/// words may be of the chats it reads.
+fn log_failed(id: &str, what: &str, why: &str) {
+    match cfg!(debug_assertions) {
+        true => eprintln!("plugin {id}: {what}: {why}"),
+        false => eprintln!("plugin {id}: {what} failed"),
+    }
+}
+
 /// One look: of each plugin on with its own chat, its welcome when due; of each that may wake, its start or
 /// its earliest wake-up due; one run of each.
 async fn tick(app: &AppHandle, schedule: &mut Schedule) {
@@ -1419,7 +1492,7 @@ async fn tick(app: &AppHandle, schedule: &mut Schedule) {
                 lang: lang(app),
             };
             if let Err(e) = run(app, &id, install, call, "hello", Place::Hello, generation).await {
-                eprintln!("plugin {id}: hello: {e}");
+                log_failed(&id, "hello", &e);
                 // Again at a next look (this one found no place for it, say), while the approval lasts.
                 let mut inner = lock(&state.plugins.inner);
                 if inner.current(&id, install).is_some() {
@@ -1451,9 +1524,9 @@ async fn tick(app: &AppHandle, schedule: &mut Schedule) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            let wakes: Wakes = {
+            let wakes = {
                 let _files = lock(&state.plugins.files);
-                read(&path, MAX_WAKES_FILE)
+                wakes_of(&path, install)
             };
             wakes
                 .wakes
@@ -1474,7 +1547,7 @@ async fn tick(app: &AppHandle, schedule: &mut Schedule) {
         };
         match run(app, &id, install, call, "wake", Place::Wake, generation).await {
             Ok(added) => notify(app, (&id, install, generation), &name, &added).await,
-            Err(e) => eprintln!("plugin {id}: wake: {e}"),
+            Err(e) => log_failed(&id, "wake", &e),
         }
     }
 }
@@ -1605,6 +1678,58 @@ mod tests {
             (1, Some(3), 1)
         );
         assert!(chat.put(4, None, text("more")));
+    }
+
+    #[test]
+    fn only_what_stays_of_a_run_is_told_of() {
+        let key = |k: &str| Some(k.to_owned());
+        let mut chat = ChatFile::default();
+        chat.put(1, key("old"), text("old"));
+        chat.push(1, PostAuthor::User, None, text("mine"));
+        let before = chat.clone();
+        assert_eq!(chat.added_since(&before), [""; 0]);
+        chat.put(2, key("old"), text("changed"));
+        chat.put(2, key("gone"), text("secret"));
+        chat.put(2, key("draft"), text("first words"));
+        chat.put(2, key("draft"), text("last words"));
+        chat.put(2, None, text("plain"));
+        chat.posts.retain(|p| p.key.as_deref() != Some("gone"));
+        assert_eq!(chat.added_since(&before), ["last words", "plain"]);
+    }
+
+    #[test]
+    fn wake_ups_are_of_the_approval_they_were_asked_under() {
+        let dir = std::env::temp_dir().join(format!("mostik-wakes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(WAKES);
+        let tags = |install: u64| -> Vec<String> {
+            let wakes = wakes_of(&path, install);
+            assert_eq!(wakes.install, Some(install));
+            wakes.wakes.into_iter().map(|w| w.tag).collect()
+        };
+        assert!(tags(7).is_empty());
+        // Written before the approval was noted: kept.
+        std::fs::write(&path, br#"{"wakes":[{"tag":"daily","at":5}]}"#).unwrap();
+        assert_eq!(tags(7), ["daily"]);
+        let mut wakes = wakes_of(&path, 7);
+        wakes.wakes[0].at = 6;
+        std::fs::write(&path, serde_json::to_vec(&wakes).unwrap()).unwrap();
+        assert_eq!(tags(7), ["daily"]);
+        // An update was cut short before it removed them.
+        assert!(tags(8).is_empty());
+        // Also one of a file of before the approval was noted: the update notes it first, once.
+        std::fs::write(&path, br#"{"wakes":[{"tag":"daily","at":5}]}"#).unwrap();
+        bind_wakes(&dir, 7).unwrap();
+        bind_wakes(&dir, 8).unwrap();
+        assert!(tags(8).is_empty());
+        assert_eq!(tags(7), ["daily"]);
+        // One that does not read goes before the update; when it cannot, there is no update.
+        std::fs::write(&path, "{").unwrap();
+        bind_wakes(&dir, 7).unwrap();
+        assert!(super::super::missing(&path));
+        std::fs::create_dir(&path).unwrap();
+        assert!(bind_wakes(&dir, 7).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

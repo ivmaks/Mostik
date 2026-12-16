@@ -14,7 +14,9 @@ mod session;
 mod sidebar;
 mod snapshot;
 mod thread_check;
+mod thread_pages;
 mod threads;
+mod unread;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -25,37 +27,57 @@ use crate::bridge;
 
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
-    Front, front, front_changed, history_loaded, history_start, jump_pending, jump_thread, jump_to_message, last_jump,
-    leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_in_sight, recount_soon,
-    resume_feed, stop_older,
+    Front, drop_resume, front, front_changed, history_loaded, history_start, jump_pending, jump_thread,
+    jump_to_message, last_jump, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end,
+    recount_soon, resume_feed, saw_first_new, stop_older, take_renewed,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
 pub use messages::{
-    KeptUnread, Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
-    forget_outgoing, forward, has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send,
-    start_reply, toggle_important, toggle_reaction, typing, upload_progress,
+    EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete, detach_file,
+    drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, mark_unread, picked_error, pin_message,
+    remove_failed_file, retry_upload, send, start_reply, toggle_important, toggle_reaction, typing, upload_progress,
 };
 pub use nav::{
     Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
-    keep_search, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot, unmeasured,
-    visible_thread,
+    keep_search, keep_short_of_end, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot,
+    unmeasured, visible_thread,
 };
-pub use people::{expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
+pub use people::{
+    PRESENCE_EVERY, StatusChange, expire_presence, message_user, open_profile, refresh_me, refresh_presence,
+    set_status, status_ended, watch_new_people,
+};
 pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,
 };
-pub use session::{apply_boot, install_update, sign_out, subscribe};
+pub use session::{bootstrap, install_update, login, sign_out, subscribe};
+pub(crate) use sidebar::FolderEdits;
 pub use sidebar::{
-    add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
+    add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, migrate_folders, set_notify_level,
+    toggle_star,
 };
 pub use snapshot::add_channel;
+pub(crate) use snapshot::{document_visible, in_sight};
 pub use thread_check::check_thread;
+pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.
 #[cfg(feature = "demo")]
 pub use threads::load_threads;
-pub use threads::{open_followed_thread, open_thread};
+pub use threads::{Thread, follows_thread, load_replies, open_followed_thread, open_thread, saw_first_new_reply};
+pub use unread::{
+    First, Mark, Part, chat_part, dismiss_new, first_new, forget_new, jump_to_new, new_mark, see_new, watch_new,
+};
+
+/// The state of a page without the backend, for the tests of what changes it.
+#[cfg(test)]
+pub(crate) fn test_ctx() -> Ctx {
+    // The signals live as long as the test.
+    let owner = Owner::new();
+    owner.set();
+    std::mem::forget(owner);
+    crate::app::new_ctx(false, 1280.0, 0.0)
+}
 
 /// Shows an error in the error bar and the console.
 pub fn report(c: Ctx, e: String) {
@@ -91,8 +113,21 @@ pub fn in_own_words(why: &str) -> String {
     if why == mostik_ipc::cmd::MESSAGE_TOO_LONG {
         return crate::i18n::tr().message_too_long.to_owned();
     }
+    if why == mostik_ipc::cmd::DOWNLOAD_SAVE_FAILED {
+        return crate::i18n::tr().err_download.to_owned();
+    }
     if why == mostik_ipc::cmd::DOWNLOADS_BUSY {
         return crate::i18n::tr().err_downloads_busy.to_owned();
+    }
+    match why {
+        mostik_ipc::cmd::EMOJI_IMAGE_TOO_LARGE => return crate::i18n::tr().emoji_image_too_large.to_owned(),
+        mostik_ipc::cmd::EMOJI_ORG_UNVERIFIED => return crate::i18n::tr().emoji_org_unverified.to_owned(),
+        mostik_ipc::cmd::FILE_NOT_SELECTED => return crate::i18n::tr().file_not_selected.to_owned(),
+        mostik_ipc::cmd::UPLOAD_BUSY => return crate::i18n::tr().upload_busy.to_owned(),
+        mostik_ipc::cmd::FILE_REATTACH => return crate::i18n::tr().file_reattach.to_owned(),
+        mostik_ipc::cmd::TOO_MANY_ATTACHMENTS => return crate::i18n::tr().attachment_limit.to_owned(),
+        mostik_ipc::cmd::FILE_CHANGED => return crate::i18n::tr().file_changed.to_owned(),
+        _ => {}
     }
     if why == mostik_ipc::cmd::CALL_BUSY {
         return crate::i18n::tr().err_call_busy.to_owned();
@@ -102,6 +137,12 @@ pub fn in_own_words(why: &str) -> String {
     }
     if why == mostik_ipc::cmd::CALL_NOT_MEMBER {
         return crate::i18n::tr().err_call_not_member.to_owned();
+    }
+    if why == mostik_ipc::cmd::CALL_NOT_LOADED {
+        return crate::i18n::tr().err_call_not_loaded.to_owned();
+    }
+    if why == mostik_ipc::cmd::CALL_CLOSED {
+        return crate::i18n::tr().err_call_closed.to_owned();
     }
     why.to_owned()
 }
@@ -129,7 +170,7 @@ pub fn play_sound(c: Ctx, id: String) {
 #[cfg(test)]
 mod tests {
     use super::chats::{older_page_before, page_start};
-    use super::links::split_message_link;
+    use super::links::{link_to, split_message_link, split_reply};
     use super::snapshot::add_new;
     use super::*;
 
@@ -152,6 +193,7 @@ mod tests {
             more: true,
             oldest,
             peer_seen: 0,
+            replies: None,
         }
     }
 
@@ -160,7 +202,7 @@ mod tests {
         let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
         s.messages = messages;
         for ch in &mut s.chats {
-            (ch.unread, ch.mentions) = (0, 0);
+            (ch.unread, ch.mentions, ch.personal_mentions) = (0, 0, Default::default());
         }
         s
     }
@@ -182,6 +224,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -237,6 +280,341 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_page_keeps_older_group_mentions_until_an_exact_recount() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::All);
+        s.read_chat(&id);
+        let numbered = |seq_no, text| Message {
+            seq_no,
+            ..message(seq_no * 100, text)
+        };
+        s.messages = (1..=60)
+            .map(|seq| numbered(seq, if seq == 1 { "@all" } else { "news" }))
+            .collect();
+        s.chats[0].last_seq = 60;
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (60, 1));
+        s.messages.retain(|m| m.seq_no > 10);
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (60, 1));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        // The missing page reveals that the original mention was edited away.
+        s.messages.extend((1..=10).map(|seq| numbered(seq, "news")));
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (60, 0));
+    }
+
+    #[test]
+    fn a_recount_after_my_own_message_drops_the_earlier_personal_mention() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        s.read_chat(&id);
+        let mention = Message {
+            seq_no: 1,
+            personal_mention: true,
+            ..message(100, "@Ivan Petrov")
+        };
+        let mine = Message {
+            seq_no: 2,
+            author: s.me.clone(),
+            ..message(200, "forwarded")
+        };
+        assert!(add_new(&mut s, &mention, false, None));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert!(add_new(&mut s, &mine, false, None));
+        // A later gap still leaves enough information to remove the known read mention.
+        let mut partial = s.clone();
+        partial.chats[0].last_seq = 3;
+        snapshot::recount_chat(&mut partial, &id, &[]);
+        assert_eq!(counters(&partial), (1, 0));
+        assert!(partial.chats[0].personal_mentions.is_empty());
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (0, 0));
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+    }
+
+    #[test]
+    fn edits_outside_the_loaded_page_count_only_changes_to_personal_mentions() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![message(900, "last")]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].seen_seq = Some(7);
+        s.chats[0].unread = 2;
+        let edit = |s: &mut Snapshot, text, personal_mention| {
+            let m = Message {
+                seq_no: 8,
+                edited: true,
+                personal_mention,
+                ..message(800, text)
+            };
+            snapshot::edit_mention(s, None, &m);
+            assert!(!add_new(s, &m, false, None));
+        };
+        for text in ["@all one", "@all two", "@all three"] {
+            edit(&mut s, text, false);
+        }
+        assert_eq!(counters(&s), (2, 0));
+        edit(&mut s, "@Ivan Petrov", true);
+        edit(&mut s, "@Ivan Petrov again", true);
+        assert_eq!(counters(&s), (2, 1));
+        assert_eq!(s.chats[0].personal_mentions, [800].into());
+        edit(&mut s, "@all", false);
+        assert_eq!(counters(&s), (2, 0));
+        assert!(s.chats[0].personal_mentions.is_empty());
+    }
+
+    #[test]
+    fn muted_feed_counts_personal_mentions_across_pushes_and_recounts() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        s.read_chat(&id);
+        let numbered = |seq_no, text| Message {
+            seq_no,
+            ..message(seq_no * 100, text)
+        };
+        let personal = Message {
+            personal_mention: true,
+            ..numbered(3, "@all **@Ivan Petrov**")
+        };
+        for m in [numbered(1, "@all"), numbered(2, "@general"), personal.clone()] {
+            assert!(add_new(&mut s, &m, false, None));
+        }
+        let reply = Message {
+            thread_parent: Some(100),
+            personal_mention: true,
+            ..numbered(4, "@Ivan Petrov")
+        };
+        assert!(add_new(&mut s, &reply, false, None));
+        assert_eq!(counters(&s), (3, 3));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        s.chats[0].personal_mentions.clear();
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
+        // Startup or reconnect with a gap in history: the loaded message supplies the mention here.
+        s.chats[0].last_seq = 5;
+        s.chats[0].unread = 5;
+        s.chats[0].personal_mentions.clear();
+        snapshot::recount_loaded(&mut s);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        s.messages.retain(|m| m.ts != personal.ts);
+        snapshot::deleted_unseen(&mut s, &personal);
+        assert_eq!(counters(&s), (4, 2));
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+        assert!(s.chats[0].unread_muted());
+        s.chats[0].set_notify_level(NotifyLevel::All);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 2));
+    }
+
+    #[test]
+    fn editing_an_unread_mention_changes_only_its_attention_counts() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        s.read_chat(&id);
+        let typed = Message {
+            seq_no: 1,
+            ..message(100, "@Ivan Petrov")
+        };
+        assert!(add_new(&mut s, &typed, false, None));
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+        let edit = |s: &mut Snapshot, text, personal_mention| {
+            let m = Message {
+                edited: true,
+                personal_mention,
+                ..message(100, text)
+            };
+            snapshot::edit_mention(s, Some(0), &m);
+            s.messages[0].text = m.text;
+            s.messages[0].personal_mention = personal_mention;
+        };
+        edit(&mut s, "@Ivan Petrov", true);
+        edit(&mut s, "@Ivan Petrov", true);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert_eq!(counters(&s), (1, 1));
+        edit(&mut s, "removed", false);
+        assert_eq!(counters(&s), (1, 0));
+        assert!(s.chats[0].unread_muted());
+        edit(&mut s, "@all", false);
+        assert_eq!(counters(&s), (1, 1));
+        assert_eq!(s.chats[0].counted_mentions(), 0);
+        edit(&mut s, "@all and @Ivan Petrov", true);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
+        s.read_chat(&id);
+        edit(&mut s, "@Ivan Petrov", true);
+        assert_eq!(counters(&s), (0, 0));
+        assert_eq!(s.chats[0].counted_mentions(), 0);
+    }
+
+    #[test]
+    fn refused_mark_unread_restores_personal_mentions_and_counts_new_ones() {
+        let first = Message {
+            seq_no: 1,
+            personal_mention: true,
+            ..message(100, "@Ivan Petrov")
+        };
+        let second = Message {
+            seq_no: 2,
+            ..message(200, "@all")
+        };
+        let mut s = snapshot(vec![first.clone(), second.clone()]);
+        let id = &first.chat_id;
+        s.chats.retain(|ch| &ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        let mut kept = KeptUnread::new();
+        messages::mark_unread_in(&mut s, &mut kept, &first, 1);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
+        messages::mark_unread_in(&mut s, &mut kept, &second, 2);
+        assert_eq!(s.chats[0].counted_mentions(), 0);
+        let new = Message {
+            seq_no: 3,
+            personal_mention: true,
+            ..message(300, "@Ivan Petrov")
+        };
+        assert!(add_new(&mut s, &new, false, None));
+        assert!(messages::unread_refused(&mut s, &mut kept, id, 2, &[]));
+        assert_eq!(counters(&s), (3, 3));
+        assert_eq!(s.chats[0].counted_mentions(), 2);
+    }
+
+    /// In an open chat or thread scrolled up, what comes is unread until the user is at its end.
+    #[test]
+    fn what_comes_below_the_view_is_unread_until_its_end_is_reached() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(0);
+        let sample = s.messages.iter().find(|m| m.author != s.me).cloned().unwrap();
+        s.messages.clear();
+        let ch = s.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq, ch.seen_ts) = (0, 0, 5, Some(5), 500);
+        let parent = Message {
+            chat_id: general.clone(),
+            ts: 500,
+            seq_no: 5,
+            thread_parent: None,
+            thread: None,
+            ..sample
+        };
+        c.threads.set(vec![FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
+            parent: parent.clone(),
+            unread: 0,
+            last_ts: 500,
+            last_seq: 0,
+            seen_seq: Some(0),
+            seen_ts: 0,
+        }]);
+        s.messages.push(parent.clone());
+        c.snap.set(s);
+        c.current.set(general.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(500)]);
+        let come = |ts, seq_no, thread_parent| {
+            let m = Message {
+                ts,
+                seq_no,
+                thread_parent,
+                ..parent.clone()
+            };
+            snapshot::upsert(c, m, None);
+        };
+        let unread = || {
+            let chat = c.snap.with_untracked(|s| s.chat(&general).unwrap().unread);
+            (chat, c.threads.with_untracked(|t| t[0].unread))
+        };
+        come(600, 6, None);
+        come(610, 1, Some(500));
+        assert_eq!(unread(), (0, 0));
+        keep_feed_spot(&general, Some((500, 0.0)));
+        keep_thread_spot(&general, 500, Spot::At(500, 0.0));
+        come(700, 7, None);
+        come(710, 2, Some(500));
+        read_end(c);
+        assert_eq!(unread(), (1, 1));
+        keep_feed_spot(&general, None);
+        read_end(c);
+        assert_eq!(unread(), (0, 1));
+        keep_thread_spot(&general, 500, Spot::Bottom);
+        read_end(c);
+        assert_eq!(unread(), (0, 0));
+        // Where they started stays marked.
+        let new = |thread| untrack(|| new_mark(c, &(general.clone(), thread))).map(|m| (m.seq, m.count, m.read));
+        assert_eq!((new(None), new(Some(500))), (Some((6, 1, true)), Some((1, 1, true))));
+    }
+
+    /// Back in a chat left further up, what is below the place left stays unread, in the feed and in its
+    /// thread, till the user gets there; a chat opened at its bottom is read at once.
+    #[test]
+    fn coming_back_to_a_place_left_up_a_chat_reads_nothing_below_it() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(0);
+        let sample = s.messages.iter().find(|m| m.author != s.me).cloned().unwrap();
+        s.messages.clear();
+        let ch = s.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq, ch.seen_ts) = (2, 0, 7, Some(5), 500);
+        let parent = Message {
+            chat_id: general.clone(),
+            ts: 500,
+            seq_no: 5,
+            thread_parent: None,
+            thread: None,
+            ..sample
+        };
+        c.threads.set(vec![FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
+            parent: parent.clone(),
+            unread: 1,
+            last_ts: 510,
+            last_seq: 1,
+            seen_seq: Some(0),
+            seen_ts: 0,
+        }]);
+        s.messages.extend([
+            parent.clone(),
+            Message {
+                ts: 600,
+                seq_no: 6,
+                ..parent.clone()
+            },
+            Message {
+                ts: 700,
+                seq_no: 7,
+                ..parent.clone()
+            },
+        ]);
+        c.snap.set(s);
+        c.current.set(general.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(500)]);
+        let unread = || {
+            let chat = c.snap.with_untracked(|s| s.chat(&general).unwrap().unread);
+            (chat, c.threads.with_untracked(|t| t[0].unread))
+        };
+        let away = Front {
+            chat: ChatId("random".into()),
+            covered: false,
+            feed: true,
+            thread: None,
+        };
+        keep_feed_spot(&general, Some((500, 0.0)));
+        keep_thread_spot(&general, 500, Spot::At(500, 0.0));
+        front_changed(c, Some(&away), &front(c));
+        assert_eq!(unread(), (2, 1));
+        // At the bottom of each.
+        keep_feed_spot(&general, None);
+        keep_thread_spot(&general, 500, Spot::Bottom);
+        front_changed(c, Some(&away), &front(c));
+        assert_eq!(unread(), (0, 0));
+    }
+
+    #[test]
     fn a_new_message_deleted_after_it_came_is_unread_no_more() {
         let general = ChatId("general".into());
         let numbered = |ts, seq_no, text| Message {
@@ -281,7 +659,7 @@ mod tests {
         let mut s = snapshot(vec![numbered(1100, 11)]);
         s.read_chat(&general);
         // Read on another device up to 12, which is not here yet.
-        assert!(s.read_chat_to(&general, 12, &[]));
+        assert!(s.read_chat_to(&general, 12, 1200, &[]));
         assert!(add_new(&mut s, &numbered(1200, 12), false, None));
         assert_eq!(counters(&s), (0, 0));
         assert!(add_new(&mut s, &numbered(1300, 13), false, None));
@@ -337,6 +715,19 @@ mod tests {
         assert!(add_new(&mut s, &reply(780, false), false, None));
         assert_eq!(count(&s), Some(4));
         assert_eq!(counters(&s), (0, 0));
+    }
+
+    /// A link to a reply leads to it, and to its thread where only the route is read.
+    #[test]
+    fn a_link_to_a_reply_names_it_and_its_thread() {
+        let read = |url: &str| {
+            let (link, reply) = split_reply(url);
+            split_message_link(link).map(|(chat, ts)| (chat.to_owned(), ts, reply))
+        };
+        assert_eq!(read(&link_to("a_b", 9, Some(7))), Some(("a_b".into(), 7, Some(9))));
+        assert_eq!(read(&link_to("a_b", 7, None)), Some(("a_b".into(), 7, None)));
+        let other = "https://messenger.360.yandex.ru/chats/a_b/7?x=1&reply=no";
+        assert_eq!(read(other), Some(("a_b".into(), 7, None)));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use futures_util::future::join;
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
@@ -11,7 +12,7 @@ use mostik_core::*;
 use crate::i18n::tr;
 use crate::icons::{I, Icon};
 use crate::keys::{self, Action};
-use crate::{bridge, ops, time};
+use crate::{bridge, ops, time, word_forms};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon};
 use super::dialogs::profile_face;
@@ -315,6 +316,115 @@ fn HistoryMenu(on_close: Callback<()>) -> impl IntoView {
     }
 }
 
+/// Most messages a search brings with an organization, and from each chat without one, as the backend
+/// asks for them: one more may be there unasked.
+const FOUND_MAX: usize = 100;
+const FOUND_IN_CHAT_MAX: usize = 10;
+
+/// Whether message `m`, found by a search, is not to be shown: `deleted` since, a reply of a thread
+/// whose parent was, or of a chat the user is no longer in.
+fn gone(s: &Snapshot, deleted: &std::collections::VecDeque<(ChatId, Timestamp)>, m: &Message) -> bool {
+    let is_deleted = |ts| deleted.contains(&(m.chat_id.clone(), ts));
+    s.chat(&m.chat_id).is_none() || is_deleted(m.ts) || m.thread_parent.is_some_and(is_deleted)
+}
+
+/// Messages with the words of `query`; if none of them is to be shown, those with other forms of them,
+/// as they show (mentions by name), and whether more of those may be there than came. Those are not
+/// asked for once the search is no longer `current`.
+async fn search_messages(
+    c: crate::app::Ctx,
+    query: &str,
+    chats: Vec<String>,
+    org: Option<u64>,
+    filter: bridge::SearchFilter,
+    current: impl Fn() -> bool,
+) -> (bridge::FoundMessages, bool) {
+    let found = bridge::search_messages(query, chats.clone(), org, filter.clone()).await;
+    let shown = c.snap.with_untracked(|s| {
+        c.deleted
+            .with_untracked(|d| found.messages.iter().any(|m| !gone(s, d, m)))
+    });
+    if shown || found.error.is_some() {
+        return (found, false);
+    }
+    let forms = word_forms::Forms::new(query);
+    let Some(wider) = forms.wider().filter(|_| current()) else {
+        return (found, false);
+    };
+    let mut found = bridge::search_messages(&wider, chats, org, filter).await;
+    let partial = match org {
+        Some(_) => found.messages.len() >= FOUND_MAX,
+        None => {
+            let mut per_chat = std::collections::HashMap::<&ChatId, usize>::new();
+            for m in &found.messages {
+                *per_chat.entry(&m.chat_id).or_default() += 1;
+            }
+            per_chat.values().any(|n| *n >= FOUND_IN_CHAT_MAX)
+        }
+    };
+    let mut names = c.snap.with_untracked(Snapshot::mention_names);
+    let named = found.users.iter().filter(|u| u.has_name());
+    names
+        .ids
+        .extend(named.map(|u| (u.id.0.clone(), u.display_name.clone())));
+    names.with(|who| {
+        found
+            .messages
+            .retain(|m| forms.in_text(&mostik_core::markup::plain(&m.text, who)))
+    });
+    (found, partial)
+}
+
+/// Results from the part that succeeded stay visible, but only a complete answer is cached.
+#[derive(Debug)]
+struct SearchFailure {
+    reason: String,
+    messages: Vec<Message>,
+    people: Vec<User>,
+}
+
+fn search_answer(
+    snap: RwSignal<Snapshot>,
+    query: String,
+    filter: bridge::SearchFilter,
+    org: Option<u64>,
+    (found, partial): (bridge::FoundMessages, bool),
+    profiles: Result<Vec<UserProfile>, String>,
+) -> Result<ops::Found, SearchFailure> {
+    let bridge::FoundMessages { messages, users, error } = found;
+    let (people, people_error) = match profiles {
+        Ok(list) => (list.iter().map(profile_face).collect::<Vec<_>>(), None),
+        Err(e) => (vec![], Some(e)),
+    };
+    if !users.is_empty() || !people.is_empty() {
+        snap.update(|s| {
+            for u in users.into_iter().chain(people.iter().cloned()) {
+                if s.user(&u.id).is_none() {
+                    s.users.push(u);
+                }
+            }
+        });
+    }
+    let failure = error
+        .map(|e| (tr().err_search_messages, e))
+        .or_else(|| people_error.map(|e| (tr().err_search, e)));
+    if let Some((what, e)) = failure {
+        return Err(SearchFailure {
+            reason: format!("{what}: {}", ops::in_own_words(&e)),
+            messages,
+            people,
+        });
+    }
+    Ok(ops::Found {
+        query,
+        filter,
+        org,
+        messages,
+        people,
+        partial,
+    })
+}
+
 /// The search results. `remote`: the server results, messages from all chats and people from the
 /// directory (app only), for the words and the filter they were asked with. `top`: how far the
 /// results are scrolled, kept as they close; `back_to` changes as a search comes back with its
@@ -353,6 +463,8 @@ fn SearchResults(
         });
     });
     let loading = RwSignal::new(false);
+    let failed = RwSignal::new(None::<SearchFailure>);
+    let retry = Trigger::new();
     let seq = RwSignal::new(0u32);
     // Where the pointer last was, anywhere in the window. Results that come in move rows under a resting pointer,
     // and WebKit tells the row under it as if the mouse moved: only a pointer that did move picks a row. A row
@@ -362,6 +474,8 @@ fn SearchResults(
         pointer.set_value(Some((e.screen_x(), e.screen_y())))
     });
     Effect::new(move |_| {
+        retry.track();
+        failed.set(None);
         let q = c.search.get().trim().to_owned();
         let f = filter.get();
         // Whatever changes (the words, the filter, the chat the search is of, the organization),
@@ -373,7 +487,8 @@ fn SearchResults(
         seq.set(n);
         // A filter alone is a search too: all the important messages. Not asked again when the
         // results open again on what was found.
-        if !c.live || (q.chars().count() < 2 && f.is_empty()) || remote.with_untracked(|r| r.answers(&q, &f, org)) {
+        let answered = remote.with_untracked(|r| r.answers(&q, &f, org) && !r.partial);
+        if !c.live || (q.chars().count() < 2 && f.is_empty()) || answered {
             loading.set(false);
             return;
         }
@@ -397,40 +512,28 @@ fn SearchResults(
                             .take(20)
                             .collect()
                     });
-                    let found = bridge::search_messages(&q, chats, org, f.clone()).await;
                     // People are found by name, not by a filter.
-                    let people = match q.chars().count() >= 2 && f.is_empty() {
-                        true => bridge::search_people(&q, None).await,
-                        false => Ok(vec![]),
+                    let people = async {
+                        match q.chars().count() >= 2 && f.is_empty() {
+                            true => bridge::search_people(&q, None).await,
+                            false => Ok(vec![]),
+                        }
                     };
-                    let asked = (Some(n), chat, org);
-                    if (
-                        seq.try_get_untracked(),
-                        c.current.get_untracked(),
-                        super::org::search_org(c),
-                    ) != asked
-                    {
+                    // Not after the words, the chat or the organization have changed, or the search has closed.
+                    let current = move || {
+                        seq.try_get_untracked() == Some(n)
+                            && c.current.with_untracked(|cur| *cur == chat)
+                            && super::org::search_org(c) == org
+                    };
+                    let messages = search_messages(c, &q, chats, org, f.clone(), current.clone());
+                    let (found, people) = join(messages, people).await;
+                    if !current() {
                         return;
                     }
-                    let mut users = found.as_ref().map(|f| f.users.clone()).unwrap_or_default();
-                    let people: Vec<User> = people.unwrap_or_default().iter().map(profile_face).collect();
-                    c.snap.update(|s| {
-                        for u in users.drain(..).chain(people.iter().cloned()) {
-                            if s.user(&u.id).is_none() {
-                                s.users.push(u);
-                            }
-                        }
-                    });
-                    if let Err(e) = &found {
-                        leptos::logging::warn!("search: {e}");
+                    match search_answer(c.snap, q, f, org, found, people) {
+                        Ok(answer) => remote.set(answer),
+                        Err(e) => failed.set(Some(e)),
                     }
-                    remote.try_set(ops::Found {
-                        query: q,
-                        filter: f,
-                        org,
-                        messages: found.map(|f| f.messages).unwrap_or_default(),
-                        people,
-                    });
                     loading.try_set(false);
                 });
             },
@@ -449,13 +552,7 @@ fn SearchResults(
             |m: &Message| (!f.important || m.important) && f.sender.as_ref().is_none_or(|who| &m.author == who);
         // Not one deleted since, nor a reply of a thread whose parent was, nor one of a chat the
         // user is no longer in.
-        let gone = |s: &Snapshot, m: &Message| {
-            s.chat(&m.chat_id).is_none()
-                || c.deleted.with(|d| {
-                    d.contains(&(m.chat_id.clone(), m.ts))
-                        || m.thread_parent.is_some_and(|p| d.contains(&(m.chat_id.clone(), p)))
-                })
-        };
+        let gone = |s: &Snapshot, m: &Message| c.deleted.with(|d| gone(s, d, m));
         let list = c.snap.with(|s| {
             // Chats and people are found by name: not with a filter on.
             let by_name = f.is_empty();
@@ -474,15 +571,18 @@ fn SearchResults(
                 .filter(|u| by_name && !u.is_robot && u.display_name.to_lowercase().contains(&q))
                 .cloned()
                 .collect();
-            remote.with(|r| {
-                if r.answers(&q, &f, org) {
-                    for u in &r.people {
-                        if !people.iter().any(|p| p.id == u.id) {
-                            people.push(u.clone());
-                        }
-                    }
+            let cached = remote.read();
+            let partial = failed.read();
+            let (extra_people, extra_messages) = match partial.as_ref() {
+                Some(r) => (&r.people[..], &r.messages[..]),
+                None if cached.answers(&q, &f, org) => (&cached.people[..], &cached.messages[..]),
+                None => (&[][..], &[][..]),
+            };
+            for u in extra_people {
+                if !people.iter().any(|p| p.id == u.id) {
+                    people.push(u.clone());
                 }
-            });
+            }
             out.extend(people.into_iter().take(6).map(Hit::Person));
             let mut messages: Vec<Message> = s.mention_names().with(|who| {
                 s.messages
@@ -492,15 +592,11 @@ fn SearchResults(
                     .cloned()
                     .collect()
             });
-            remote.with(|r| {
-                if r.answers(&q, &f, org) {
-                    for m in &r.messages {
-                        if !gone(s, m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
-                            messages.push(m.clone());
-                        }
-                    }
+            for m in extra_messages {
+                if !gone(s, m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
+                    messages.push(m.clone());
                 }
-            });
+            }
             messages.sort_by_key(|m| std::cmp::Reverse(m.ts));
             out.extend(messages.into_iter().take(10).map(|m| {
                 let chat = s.chat(&m.chat_id).map(|ch| display_title(s, ch)).unwrap_or_default();
@@ -625,9 +721,16 @@ fn SearchResults(
         view! {
             <>
                 {chips.clone()}
+                {move || failed.with(|f| f.as_ref().map(|e| view! {
+                    <div class="sr-empty">
+                        {e.reason.clone()}" "
+                        <button class="link" on:mousedown=|e: ev::MouseEvent| e.prevent_default()
+                            on:click=move |_| retry.notify()>{tr().retry}</button>
+                    </div>
+                }))}
                 {rows}
                 {move || loading.get().then(|| view! { <div class="sr-empty">{tr().searching}</div> })}
-                {move || (empty && !loading.get()).then(|| view! { <div class="sr-empty">{tr().nothing_found}</div> })}
+                {move || (empty && !loading.get() && failed.with(Option::is_none)).then(|| view! { <div class="sr-empty">{tr().nothing_found}</div> })}
             </>
         }
         .into_any()
@@ -661,6 +764,36 @@ fn top_of(list: &web_sys::Element) -> Option<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_search_can_answer_the_same_query_again() {
+        Owner::new().with(|| {
+            let snap = RwSignal::new(mostik_core::mock::demo(0));
+            let answer = |found, people| search_answer(snap, "hello".into(), Default::default(), None, found, people);
+            let offline = bridge::FoundMessages {
+                error: Some("offline".into()),
+                ..Default::default()
+            };
+            assert!(
+                answer((offline, false), Ok(vec![]))
+                    .unwrap_err()
+                    .reason
+                    .contains("offline")
+            );
+            let hit = bridge::FoundMessages {
+                messages: vec![snap.with(|s| s.messages[0].clone())],
+                ..Default::default()
+            };
+            let partial = answer((hit, false), Err("busy".into())).unwrap_err();
+            assert!(partial.reason.contains("busy"));
+            assert_eq!(partial.messages.len(), 1);
+            let retried = answer(Default::default(), Ok(vec![])).unwrap();
+            assert!(retried.answers("hello", &Default::default(), None) && !retried.partial);
+            // Other forms of the words, maybe more of them than came: shown, but asked for again.
+            let widened = answer((Default::default(), true), Ok(vec![])).unwrap();
+            assert!(widened.partial);
+        });
+    }
 
     /// The results go back to the one that was at the top of their view: the first that ends below
     /// the top, even partly hidden above it.

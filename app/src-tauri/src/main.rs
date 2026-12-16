@@ -231,6 +231,10 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
     let saved = window_size::load(app, min);
     let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+    #[cfg(debug_assertions)]
+    if let Some(origin) = mostik_yandex::endpoints::stand_origin() {
+        builder = builder.initialization_script(format!("window.__MOSTIK_STAND_ORIGIN__ = {origin:?};"));
+    }
     if let Some(size) = saved {
         builder = builder.inner_size(size.width, size.height);
     }
@@ -242,6 +246,11 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
                     "main window: refused to leave the app for {}",
                     url.origin().ascii_serialization()
                 );
+                // `cargo tauri dev` without the flag serves the UI over its own HTTP server.
+                #[cfg(debug_assertions)]
+                if url.host_str() == Some("127.0.0.1") {
+                    eprintln!("hint: start Mostik with `cargo tauri dev --no-dev-server`");
+                }
             }
             own
         })
@@ -261,6 +270,43 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// A debug build holds the interface from the last `scripts/ui.sh build`: `cargo run` does not
+/// build it (`cargo tauri dev --no-dev-server` does). Older than its sources, it may not fit the backend.
+#[cfg(debug_assertions)]
+fn warn_stale_ui() {
+    use std::path::Path;
+    use std::time::SystemTime;
+    fn newest(path: &Path) -> Option<SystemTime> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return meta.modified().ok();
+        }
+        std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .filter_map(|e| newest(&e.path()))
+            .max()
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let Some(built) = newest(&root.join("app/ui/dist/mostik_ui_bg.wasm")) else {
+        return;
+    };
+    let sources = [
+        "app/ui/src",
+        "app/ui/assets",
+        "app/ui/index.html",
+        "app/ui/Cargo.toml",
+        "crates/mostik-core/src",
+        "crates/mostik-ipc/src",
+        "crates/mostik-plugin-api/src",
+    ];
+    if sources.iter().filter_map(|s| newest(&root.join(s))).any(|t| t > built) {
+        eprintln!(
+            "warning: app/ui/dist is older than the UI sources; run `cargo tauri dev --no-dev-server` or `scripts/ui.sh build`"
+        );
+    }
+}
+
 fn main() {
     // Started again as the voice message decoder (see `voice::decode_apart`): no app, no window.
     if let Some(code) = voice::child_main() {
@@ -270,11 +316,36 @@ fn main() {
     if let Some(code) = mcp::child_main() {
         std::process::exit(code);
     }
+    #[cfg(debug_assertions)]
+    warn_stale_ui();
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
+    let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = {
+        use tauri::utils::config::CspDirectiveSources;
+        let mut context = context;
+        if let Some(origin) = mostik_yandex::endpoints::stand_origin() {
+            let security = &mut context.config_mut().app.security;
+            let policy = security.csp.take().expect("stand requires a CSP");
+            let mut directives: std::collections::HashMap<_, CspDirectiveSources> = policy.into();
+            let images = directives.get_mut("img-src").expect("stand requires img-src");
+            let mut sources: Vec<String> = std::mem::take(images).into();
+            sources.retain(|source| {
+                !matches!(
+                    source.as_str(),
+                    "https://avatars.mds.yandex.net" | "https://files.messenger.yandex.net"
+                )
+            });
+            sources.push(origin.into());
+            *images = CspDirectiveSources::List(sources);
+            security.csp = Some(directives.into());
+        }
+        context
+    };
     let builder = tauri::Builder::default();
     // First, as the plugin asks: a second start goes no further (see instance.rs).
     #[cfg(target_os = "windows")]
@@ -300,21 +371,29 @@ fn main() {
                 } else {
                     Err("attachments are served to the main window only".into())
                 };
-                let response = match served {
+                match served {
                     // Never a page: a picture keeps its type, anything else goes as bytes, the type
                     // is not guessed, and whatever opens it runs in a sandbox, without scripts.
-                    Ok((bytes, kind)) => tauri::http::Response::builder()
-                        .header("Content-Type", backend::served_type(&kind))
-                        .header("X-Content-Type-Options", "nosniff")
-                        .header("Content-Security-Policy", "sandbox")
-                        .header("Cache-Control", "max-age=3600")
-                        .body(bytes),
-                    Err(e) => tauri::http::Response::builder()
-                        .status(if main { 404 } else { 403 })
-                        .body(e.into_bytes()),
-                };
-                if let Ok(r) = response {
-                    responder.respond(r);
+                    Ok(file) => {
+                        let response = tauri::http::Response::builder()
+                            .header("Content-Type", backend::served_type(&file.kind))
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", "sandbox")
+                            .header("Cache-Control", if file.local { "no-store" } else { "max-age=3600" })
+                            // Tauri needs an owned Vec for a body whose bytes are shared with the cache.
+                            .body(Vec::from(file.bytes));
+                        if let Ok(r) = response {
+                            responder.respond(r);
+                        }
+                    }
+                    Err(e) => {
+                        let response = tauri::http::Response::builder()
+                            .status(if main { 404 } else { 403 })
+                            .body(e.into_bytes());
+                        if let Ok(r) = response {
+                            responder.respond(r);
+                        }
+                    }
                 }
             });
         })
@@ -384,10 +463,10 @@ fn main() {
                 }
                 tauri::DragDropEvent::Drop { paths, position } => {
                     let _ = app.emit(backend::DRAG_EVENT, None::<(f64, f64)>);
-                    let files = backend::allow_files(app, paths);
-                    if !files.is_empty() {
+                    let picked = backend::allow_files(app, paths);
+                    if !picked.files.is_empty() || !picked.unopened.is_empty() || picked.limited {
                         let (x, y) = logical(position);
-                        let dropped = backend::Dropped { files, x, y };
+                        let dropped = backend::Dropped { picked, x, y };
                         let _ = app.emit(backend::FILES_EVENT, &dropped);
                     }
                 }
@@ -533,7 +612,7 @@ fn main() {
             update::set_auto_update,
             update::check_update,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to start Mostik")
         .run(|app, event| {
             // A click on the Dock icon brings back the main window hidden by Cmd+W, also while

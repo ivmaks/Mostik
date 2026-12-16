@@ -9,11 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use leptos::prelude::*;
-use mostik_core::{ChatId, Snapshot, Timestamp};
+use mostik_core::{ChatId, Snapshot, Timestamp, UserId};
 use mostik_ipc::cmd::{SendOptions, TextSend};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::{Outgoing, ReplyTarget};
+use crate::ops::{Outgoing, Picks, ReplyTarget};
 use crate::storage;
 
 use super::state::Ctx;
@@ -64,6 +64,9 @@ pub struct Draft {
     /// Reuse a failed text's payload ids until the user edits the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<TextRetry>,
+    /// Whom its `@Name` mentions are of.
+    #[serde(default, skip_serializing_if = "Picks::is_empty")]
+    pub picked: Picks,
 }
 
 /// The original wire text of each unconfirmed part, including mention ids and code fences.
@@ -140,6 +143,13 @@ pub fn set_text(c: Ctx, key: &DraftKey, text: &str, caret: Option<u32>) {
     }
 }
 
+/// `user` was picked from the suggestions for field `key`, which has `@name` in its text now.
+pub fn pick(c: Ctx, key: &DraftKey, name: String, user: UserId) {
+    update(c, key, |d| {
+        d.picked.insert(name, user);
+    });
+}
+
 /// Starts or ends the reply of field `key`.
 pub fn set_reply(c: Ctx, key: &DraftKey, reply: Option<ReplyTarget>) {
     if c.drafts
@@ -202,6 +212,15 @@ pub fn drop_draft(c: Ctx, key: &DraftKey) {
         c.drafts.update(|d| {
             d.remove(key);
         });
+    }
+}
+
+/// The edit of field `key` was saved with the text `sent`: its draft goes, unless the user has typed on since.
+pub fn edit_saved(c: Ctx, key: &DraftKey, sent: &str) {
+    if c.drafts
+        .with_untracked(|d| d.get(key).is_some_and(|d| d.text.trim() == sent.trim()))
+    {
+        drop_draft(c, key);
     }
 }
 
@@ -318,6 +337,25 @@ pub fn save(d: &Drafts) {
 mod tests {
     use super::*;
 
+    /// An edit saved takes its draft with it, but not what was typed while it was on its way, even emptied.
+    #[test]
+    fn an_edit_saved_keeps_what_was_typed_since() {
+        let c = crate::ops::test_ctx();
+        let key = DraftKey::Edit(ChatId("c".into()), 5);
+        let text = || c.drafts.with_untracked(|d| d.get(&key).map(|d| d.text.clone()));
+        for newer in ["C", ""] {
+            set_text(c, &key, newer, None);
+            edit_saved(c, &key, "B");
+            assert_eq!(text().as_deref(), Some(newer));
+        }
+        set_text(c, &key, "B ", None);
+        edit_saved(c, &key, "B");
+        assert_eq!(text(), None);
+        // Cancelled meanwhile.
+        edit_saved(c, &key, "B");
+        assert_eq!(text(), None);
+    }
+
     #[test]
     fn taking_a_draft_clears_only_its_place_and_accepts_the_next_text() {
         let chat = ChatId("c".into());
@@ -415,6 +453,26 @@ mod tests {
         loaded.edited();
         assert!(loaded.retry.is_none() && !loaded.options.follows);
         assert!(loaded.options.silent && loaded.options.important);
+    }
+
+    /// Two people of one name picked in two drafts stay apart, between runs too; the text emptied
+    /// takes its picks along.
+    #[test]
+    fn each_draft_keeps_whom_it_mentions() {
+        let draft = |id: &str| Draft {
+            text: "@Alex Smith ".into(),
+            picked: [("Alex Smith".to_owned(), UserId(id.into()))].into(),
+            ..Draft::default()
+        };
+        let drafts = [draft("one"), draft("two")];
+        let loaded: Vec<Draft> = serde_json::from_str(&serde_json::to_string(&drafts).unwrap()).unwrap();
+        assert_eq!(loaded, drafts);
+        let emptied = Draft {
+            text: String::new(),
+            ..draft("one")
+        };
+        assert!(emptied.is_empty());
+        assert!(!serde_json::to_string(&Draft::default()).unwrap().contains("picked"));
     }
 
     /// The format kept between runs: keys tagged by kind, as a list of pairs.

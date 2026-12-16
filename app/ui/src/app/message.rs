@@ -915,6 +915,10 @@ pub(super) fn message_menu_items(
             {may_edit.then(|| view! {
                 <button class="menu-icon-item" on:click=move |_| {
                     close_menus(c);
+                    // The edit before it is still on its way: this one would undo it.
+                    if ops::edit_saving(c, &m_edit) {
+                        return;
+                    }
                     c.editing_in_thread.set(in_pane);
                     c.editing.set(Some(m_edit.clone()));
                 }>{menu_item(I::Pencil, tr().edit)}</button>
@@ -1004,6 +1008,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -1105,7 +1110,9 @@ fn failure_reason(why: &str) -> String {
         (mostik_ipc::cmd::UPLOAD_OFFLINE, tr().upload_offline),
         (mostik_ipc::cmd::UPLOAD_STALLED, tr().upload_stalled),
         (mostik_ipc::cmd::FILE_CHANGED, tr().file_changed),
+        (mostik_ipc::cmd::FILE_REATTACH, tr().file_reattach),
         (mostik_ipc::cmd::DISK_FULL, tr().disk_full),
+        (mostik_ipc::cmd::DISK_BAD_DESTINATION, tr().disk_bad_destination),
         (mostik_ipc::cmd::DISK_FILE_TOO_LARGE, tr().disk_file_too_large),
     ];
     known

@@ -13,7 +13,7 @@ pub fn bug_report(app: AppHandle) -> Out<cmd::BugReport> {
 }
 
 /// New issue in the repository.
-const NEW_ISSUE: &str = "https://github.com/tsarev-i/Mostik/issues/new";
+const NEW_ISSUE: &str = "https://github.com/mostik-dev/Mostik/issues/new";
 /// The query fills the field of the issue forms by this id. GitHub takes forms from the default
 /// branch only, and a form renamed or removed there, or the field id changed, breaks the link in
 /// the copies already installed.
@@ -234,7 +234,7 @@ mod tests {
         let system = "Arch Linux, x86_64\nKDE, Wayland\nWebKitGTK 2.50.1";
         let url = issue_url(&RU, "0.7.1", system);
         assert_eq!(url.host_str(), Some("github.com"));
-        assert_eq!(url.path(), "/tsarev-i/Mostik/issues/new");
+        assert_eq!(url.path(), "/mostik-dev/Mostik/issues/new");
         let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         assert_eq!(
             query,

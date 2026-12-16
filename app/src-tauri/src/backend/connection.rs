@@ -27,12 +27,20 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::events::handle_incoming;
 use super::presence::start_heartbeat;
 use super::{
-    AppState, Boot, EVENT, Live, SIGNED_OUT_EVENT, SNAPSHOT_EVENT, Shared, fill_profiles_cached, notify, service, text,
+    AppState, Boot, Live, SIGNED_OUT_EVENT, SNAPSHOT_EVENT, Shared, emit_live, fill_profiles_cached, notify, service,
+    text,
 };
 use crate::{call, login, store};
 
 /// Turns on the connection diagnostics (`probe*.json`, `probe-events.jsonl`) in a release build.
 const PROBE_ENV: &str = "MOSTIK_PROBE";
+
+/// How many connections this run has begun: the number of the last one.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+
+fn number_of(shared: &StdMutex<Shared>) -> u64 {
+    shared.lock().map_or(0, |sh| sh.connection)
+}
 
 /// Which sign-in the backend works for. Signing in and out starts a new generation, and work
 /// begun for an older one (a reconnect, a cookie refresh, a push of its connection) is dropped
@@ -91,6 +99,29 @@ impl Session {
     }
 }
 
+/// The password store can wait for an unlock prompt. Keep both its calls and any wait for its
+/// session lock off the async workers.
+async fn store_job<T: Send + 'static, E: From<String> + Send + 'static>(
+    job: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
+    tauri::async_runtime::spawn_blocking(job)
+        .await
+        .map_err(|e| E::from(e.to_string()))?
+}
+
+async fn session_job<T: Send + 'static>(
+    app: &AppHandle,
+    job: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let app = app.clone();
+    store_job(move || job(&app.state::<AppState>().session)).await
+}
+
+fn store_unavailable(error: String) -> String {
+    eprintln!("{error}");
+    cmd::SESSION_STORE_UNAVAILABLE.to_owned()
+}
+
 /// Makes `live` the connection and starts its work: the heartbeat (once per run) and the service
 /// chats, which also catches up on their changes made while offline. `false` when session
 /// `generation` has ended meanwhile.
@@ -111,6 +142,7 @@ async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live)
         // connection is replaced under, after its check: a connection of an ended session
         // changes nothing of the next one's.
         if slot.as_ref().is_some_and(|l| l.me.0 != me) {
+            super::files::end_session(state);
             super::plugins::end_account(app);
         }
         if let Some(known) = &known {
@@ -150,9 +182,13 @@ fn session_expired(app: &AppHandle) -> &'static str {
 #[tauri::command]
 pub async fn bootstrap(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<Out<cmd::Bootstrap>, String> {
     let generation = state.session.current();
-    match store::load() {
-        None => Ok(Boot::NeedLogin { reason: None }),
-        Some(jar) => connect(&app, &state, jar, false, generation).await,
+    match store_job(store::load).await {
+        Ok(None) => Ok(Boot::NeedLogin { reason: None }),
+        Ok(Some(jar)) => connect(&app, &state, jar, false, generation).await,
+        Err(store::LoadError::Corrupt) => Ok(Boot::NeedLogin {
+            reason: Some(cmd::SAVED_SESSION_CORRUPT.into()),
+        }),
+        Err(store::LoadError::Unavailable(e)) => Err(store_unavailable(e)),
     }
 }
 
@@ -167,8 +203,14 @@ pub async fn login(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<
         )
         .to_owned()
     })?;
-    let generation = state.session.renew();
-    state.session.save(generation, &jar)?;
+    let saved = jar.clone();
+    let generation = session_job(&app, move |session| {
+        let generation = session.renew();
+        session.save(generation, &saved)?;
+        Ok(generation)
+    })
+    .await
+    .map_err(store_unavailable)?;
     connect(&app, &state, jar, true, generation).await
 }
 
@@ -179,13 +221,22 @@ pub async fn login(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<
 #[tauri::command]
 pub async fn logout(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<Out<cmd::Logout>, String> {
     // From here on nothing of the old session is saved again or reconnected.
-    let generation = state.session.renew();
+    let generation = session_job(&app, |session| Ok(session.renew())).await.map_err(|e| {
+        eprintln!("{e}");
+        cmd::SESSION_DELETE_FAILED.to_owned()
+    })?;
     let live = end_session(&app, &state).await;
     super::plugins::end_lasting(&app);
-    let jar = live.as_ref().map(|l| l.web.jar().clone()).or_else(store::load);
-    drop(live);
+    let jar = match live {
+        Some(live) => Ok(Some(live.web.jar().clone())),
+        None => match store_job(store::load).await {
+            Ok(jar) => Ok(jar),
+            Err(store::LoadError::Corrupt) => Ok(None),
+            Err(store::LoadError::Unavailable(e)) => Err(store_unavailable(e)),
+        },
+    };
     let revoked = match jar {
-        Some(jar) => passport::logout(&jar, &identity::user_agent(identity::BROWSER_UA))
+        Ok(Some(jar)) => passport::logout(&jar, &identity::user_agent(identity::BROWSER_UA))
             .await
             .map_err(|e| {
                 format!(
@@ -197,18 +248,15 @@ pub async fn logout(app: AppHandle, state: tauri::State<'_, AppState>) -> Result
                     )
                 )
             }),
-        None => Ok(()),
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
     };
-    let deleted = state.session.delete(generation).map_err(|e| {
-        format!(
-            "{}: {e}",
-            text(
-                &app,
-                "Сессия осталась в хранилище паролей, при следующем запуске вход будет выполнен снова",
-                "The session stays in the password store and the next start signs in again"
-            )
-        )
-    });
+    let deleted = session_job(&app, move |session| session.delete(generation))
+        .await
+        .map_err(|e| {
+            eprintln!("{e}");
+            cmd::SESSION_DELETE_FAILED.to_owned()
+        });
     forget_local_data(&app, generation).await;
     // A session left in the password store comes back at the next start: that one matters most.
     deleted.and(revoked)
@@ -225,16 +273,9 @@ async fn end_session(app: &AppHandle, state: &AppState) -> Option<Arc<Live>> {
     super::plugins::end_session(state);
     super::voice::forget();
     let live = state.live.lock().await.take();
-    // It waits for the call browser to go: not on an async worker.
-    let closing = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || call::shutdown(&closing)).await;
+    super::files::end_session(state);
+    call::shutdown_session(app).await;
     crate::ring::forget(app);
-    if let Ok(mut allowed) = state.allowed_files.lock() {
-        allowed.clear();
-    }
-    if let Ok(mut kept) = state.kept_files.lock() {
-        kept.clear();
-    }
     if let Ok(mut known) = state.known_files.lock() {
         known.clear();
     }
@@ -306,6 +347,7 @@ async fn connect(
 ) -> Result<Boot, String> {
     match connect_probed(app, state, jar, generation).await {
         Ok((snapshot, live)) => {
+            let connection = number_of(&live.shared);
             if !install(app, state, generation, live).await {
                 return Ok(Boot::NeedLogin { reason: None });
             }
@@ -314,11 +356,12 @@ async fn connect(
                 *gap = None;
             }
             Ok(Boot::Ready {
+                connection,
                 snapshot: Box::new(snapshot),
             })
         }
         Err(ConnectError::Unauthorized) => {
-            if let Err(e) = state.session.delete(generation) {
+            if let Err(e) = session_job(app, move |session| session.delete(generation)).await {
                 eprintln!("{e}");
             }
             let reason = if signed_in {
@@ -365,14 +408,19 @@ pub(super) async fn reconnect_loop(app: AppHandle, mut generation: u64) {
         // A connection that closed while the flag turned its own reconnection away would
         // otherwise stay dead: the new one closing at once, or that of a sign-in that came
         // while this loop still worked for the session before.
-        let dead = state.live.lock().await.as_ref().is_some_and(|l| l.xiva.is_closed());
+        let dead = {
+            let live = state.live.lock().await;
+            live.as_ref()
+                .filter(|l| l.xiva.is_closed())
+                .map(|l| number_of(&l.shared))
+        };
         let ended = !state.session.is_current(generation);
-        if !(dead && (reconnected || ended)) {
+        let Some(connection) = dead.filter(|_| reconnected || ended) else {
             return;
-        }
+        };
         generation = state.session.current();
         eprintln!("reconnect: the connection closed while reconnecting");
-        let _ = app.emit(EVENT, &LiveEvent::Connection { online: false });
+        emit_live(&app, connection, LiveEvent::Connection { online: false });
     }
 }
 
@@ -387,7 +435,18 @@ async fn reconnect(app: &AppHandle, state: &AppState, generation: u64) -> bool {
         if !state.session.is_current(generation) {
             return false;
         }
-        let Some(jar) = store::load() else { return false };
+        let saved = store_job(store::load).await;
+        if !state.session.is_current(generation) {
+            return false;
+        }
+        let jar = match reconnect_with(saved) {
+            ReconnectWith::Session(jar) => jar,
+            ReconnectWith::SignOut(reason) => {
+                reconnect_ended(app, state, generation, reason).await;
+                return false;
+            }
+            ReconnectWith::Retry => continue,
+        };
         match connect_probed(app, state, jar, generation).await {
             // Its close went to a reconnection that this loop turned away: try again.
             Ok((_, live)) if live.xiva.is_closed() => eprintln!("reconnect: the new connection closed at once"),
@@ -396,7 +455,7 @@ async fn reconnect(app: &AppHandle, state: &AppState, generation: u64) -> bool {
                 if !install(app, state, generation, live).await {
                     return false;
                 }
-                let _ = app.emit(EVENT, &LiveEvent::Connection { online: true });
+                emit_live(app, number_of(&shared), LiveEvent::Connection { online: true });
                 let _ = app.emit(SNAPSHOT_EVENT, &snapshot);
                 notify_missed(app, &shared);
                 return true;
@@ -405,20 +464,46 @@ async fn reconnect(app: &AppHandle, state: &AppState, generation: u64) -> bool {
                 if !state.session.is_current(generation) {
                     return false;
                 }
-                if let Err(e) = state.session.delete(generation) {
+                if let Err(e) = session_job(app, move |session| session.delete(generation)).await {
                     eprintln!("{e}");
                 }
-                // Ends like a sign-out, but keeps what is on disk: the same account may sign in again. Not a
-                // session the user ended or began meanwhile: that one is theirs.
-                if !state.session.end(generation) {
-                    return false;
-                }
-                drop(end_session(app, state).await);
-                let _ = app.emit(SIGNED_OUT_EVENT, session_expired(app));
+                reconnect_ended(app, state, generation, session_expired(app)).await;
                 return false;
             }
             Err(ConnectError::Other(e)) => eprintln!("reconnect failed: {e}"),
         }
+    }
+}
+
+enum ReconnectWith {
+    Session(CookieJar),
+    SignOut(&'static str),
+    Retry,
+}
+
+fn reconnect_with(saved: Result<Option<CookieJar>, store::LoadError>) -> ReconnectWith {
+    match saved {
+        Ok(Some(jar)) => ReconnectWith::Session(jar),
+        Ok(None) => ReconnectWith::SignOut(cmd::SAVED_SESSION_MISSING),
+        Err(store::LoadError::Corrupt) => ReconnectWith::SignOut(cmd::SAVED_SESSION_CORRUPT),
+        Err(store::LoadError::Unavailable(e)) => {
+            eprintln!("reconnect: {e}");
+            ReconnectWith::Retry
+        }
+    }
+}
+
+/// A lost session ends like a sign-out. Local data stays for the same account to sign in again.
+async fn reconnect_ended(app: &AppHandle, state: &AppState, generation: u64, reason: &str) {
+    match session_job(app, move |session| Ok(session.end(generation))).await {
+        Ok(true) => {
+            drop(end_session(app, state).await);
+            if state.session.is_current(generation + 1) {
+                let _ = app.emit(SIGNED_OUT_EVENT, reason);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("{e}"),
     }
 }
 
@@ -515,6 +600,21 @@ async fn connect_probed(
     result
 }
 
+/// The chat list from Telemost's answer `list`. An error answer (`{"Status": 13, "Details": …}`) has no
+/// chats: taken for the list, it would leave the sidebar empty, so the connection is tried again instead.
+fn chat_list_answer(list: Value) -> Result<Value, String> {
+    let chats = list.get("Chats").and_then(Value::as_array);
+    let status = list.get("Status").and_then(Value::as_u64).is_some_and(|s| s > 1);
+    let errors = list
+        .get("ErrorInfos")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty());
+    if (status || errors) && chats.is_none_or(Vec::is_empty) {
+        return Err(shape(&list).to_string());
+    }
+    Ok(list)
+}
+
 fn check_session(jar: &CookieJar) -> Result<(), ConnectError> {
     jar.has_session().then_some(()).ok_or(ConnectError::Unauthorized)
 }
@@ -546,10 +646,15 @@ async fn connect_inner(
     let page = page?;
     // The page refreshed some cookies on its redirects: keep them for the next start.
     if web.jar() != &saved {
-        probe["page"]["jar_saved"] = json!(state.session.save(generation, web.jar()).is_ok());
+        let jar = web.jar().clone();
+        let saved = session_job(app, move |session| session.save(generation, &jar)).await;
+        probe["page"]["jar_saved"] = json!(saved.is_ok());
     }
 
-    let shared: Arc<StdMutex<Shared>> = Arc::default();
+    let shared = Arc::new(StdMutex::new(Shared {
+        connection: CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1,
+        ..Shared::default()
+    }));
     let (handler_app, handler_shared, diag) = (app.clone(), shared.clone(), state.diag_events.clone());
     let xiva = XivaClient::connect(web.jar(), &ua, &page.puid, move |incoming| {
         // The connection of a session that has ended (signed out) has nothing more to say.
@@ -570,7 +675,10 @@ async fn connect_inner(
 
     let list = xiva.call("history", &wire::chat_list(0), 40).await;
     probe["history"] = list.as_ref().map(id_patterns).unwrap_or_else(err_json);
-    let list = list.map_err(|e| ConnectError::Other(format!("Telemost did not return the chat list: {e}")))?;
+    let list = list
+        .map_err(|e| e.to_string())
+        .and_then(chat_list_answer)
+        .map_err(|e| ConnectError::Other(format!("Telemost did not return the chat list: {e}")))?;
 
     // Without `whoami` every direct chat would show its first member, often yourself: take the
     // GUID from the chat IDs and the name, photo and organization from the directory instead.
@@ -698,6 +806,8 @@ async fn connect_inner(
         for (chat, at) in last {
             sh.advance_last(chat, at);
         }
+        sh.muted
+            .extend(snapshot.thread_mutings.iter().map(|(id, level)| (id.0.clone(), *level)));
         for ch in &snapshot.chats {
             if ch.muted {
                 sh.muted.insert(ch.id.0.clone(), ch.notify_level());
@@ -761,7 +871,53 @@ async fn connect_inner(
 #[cfg(test)]
 mod tests {
     use super::reconnect_pause;
+    use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn an_error_answer_is_no_chat_list() {
+        let taken = |v| super::chat_list_answer(v).is_ok();
+        assert!(taken(json!({"Chats": [{"ChatId": "0/0/a"}]})));
+        assert!(taken(json!({"Chats": []})));
+        assert!(taken(json!({})));
+        assert!(taken(json!({"Status": 0, "Chats": [{"ChatId": "0/0/a"}]})));
+        assert!(!taken(json!({"Status": 13, "Details": "injected_500"})));
+        assert!(!taken(json!({"Status": 13, "Chats": []})));
+        assert!(!taken(json!({"Chats": [], "ErrorInfos": [{"Code": 1}]})));
+    }
+
+    #[tokio::test]
+    async fn password_store_jobs_use_a_blocking_thread_and_keep_errors() {
+        let worker = std::thread::current().id();
+        let store = super::store_job(|| Ok::<_, String>(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_ne!(store, worker);
+        assert_eq!(
+            super::store_job(|| Err::<(), _>("store unavailable".to_owned()))
+                .await
+                .unwrap_err(),
+            "store unavailable"
+        );
+    }
+
+    #[test]
+    fn reconnect_retries_unavailable_store_and_signs_out_without_a_usable_session() {
+        use super::{ReconnectWith, cmd, reconnect_with, store::LoadError};
+
+        assert!(matches!(
+            reconnect_with(Ok(None)),
+            ReconnectWith::SignOut(cmd::SAVED_SESSION_MISSING)
+        ));
+        assert!(matches!(
+            reconnect_with(Err(LoadError::Corrupt)),
+            ReconnectWith::SignOut(cmd::SAVED_SESSION_CORRUPT)
+        ));
+        assert!(matches!(
+            reconnect_with(Err(LoadError::Unavailable("locked".into()))),
+            ReconnectWith::Retry
+        ));
+    }
 
     #[test]
     fn expiry_before_reconnect_is_an_authentication_failure() {

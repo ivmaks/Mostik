@@ -137,9 +137,15 @@ pub fn on_mac() -> bool {
     user_agent_has("Macintosh")
 }
 
+/// What the webview says of itself; nothing without one (the native tests).
+pub fn navigator() -> Option<web_sys::Navigator> {
+    let window = cfg!(target_arch = "wasm32").then(web_sys::window).flatten()?;
+    Some(window.navigator())
+}
+
 fn user_agent_has(os: &str) -> bool {
-    web_sys::window()
-        .and_then(|w| w.navigator().user_agent().ok())
+    navigator()
+        .and_then(|n| n.user_agent().ok())
         .is_some_and(|ua| ua.contains(os))
 }
 

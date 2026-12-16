@@ -15,10 +15,32 @@ use crate::modal::Modal;
 use crate::{bridge, folders, ops};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon};
+use super::fit_name::FitName;
 use super::message::{ForwardedBlock, delete_preview};
 use super::org::in_current_org;
 use super::scoped_window_listener;
 use super::state::{DetailsTab, FolderEdit, NewChannel, Pane, ViewMode, ctx};
+
+/// Clearing the picker (including after a choice) also invalidates a pending search.
+#[derive(Clone, Copy, Default)]
+struct PickerSearch {
+    query: RwSignal<String>,
+    results: RwSignal<Vec<UserProfile>>,
+    seq: RwSignal<u32>,
+}
+
+impl PickerSearch {
+    fn change(self, q: String) -> Option<u32> {
+        let n = self.seq.get_untracked().wrapping_add(1);
+        self.seq.set(n);
+        let search = q.trim().chars().count() >= 2;
+        self.query.set(q);
+        if !search {
+            self.results.set(vec![]);
+        }
+        search.then_some(n)
+    }
+}
 
 /// People search field with drop-down results; `on_pick` is called for the chosen one.
 #[component]
@@ -28,9 +50,8 @@ fn PeoplePicker(
     on_pick: Callback<UserProfile>,
 ) -> impl IntoView {
     let c = ctx();
-    let query = RwSignal::new(String::new());
-    let results: RwSignal<Vec<UserProfile>> = RwSignal::new(vec![]);
-    let seq = RwSignal::new(0u32);
+    let picker = PickerSearch::default();
+    let PickerSearch { query, results, seq } = picker;
     // The field gets focus right away, as in Slack dialogs.
     let field = NodeRef::<html::Input>::new();
     Effect::new(move |_| {
@@ -39,11 +60,7 @@ fn PeoplePicker(
         }
     });
     let search = move |q: String| {
-        query.set(q.clone());
-        if q.trim().chars().count() < 2 {
-            results.set(vec![]);
-            return;
-        }
+        let Some(n) = picker.change(q.clone()) else { return };
         if !c.live {
             // In the demo, search among the people of the loaded data.
             let ql = q.trim().to_lowercase();
@@ -67,8 +84,6 @@ fn PeoplePicker(
             return;
         }
         // One request once typing pauses, not one per key; only the latest query answers.
-        let n = seq.get_untracked() + 1;
-        seq.set(n);
         let chat = chat_id.clone();
         // The dialog may close before the timer fires or the answer comes: its signals are gone then.
         set_timeout(
@@ -105,7 +120,7 @@ fn PeoplePicker(
                             let face = profile_face(&p);
                             let picked = p.clone();
                             view! {
-                                <button class="picker-row" on:click=move |_| { on_pick.run(picked.clone()); query.set(String::new()); results.set(vec![]); }>
+                                <button class="picker-row" on:click=move |_| { picker.change(String::new()); on_pick.run(picked.clone()); }>
                                     <Avatar user=face size=28/>
                                     <span class="dm-body">
                                         <span class="dm-name">{p.display_name.clone()}</span>
@@ -447,7 +462,8 @@ pub(super) fn CreateChannelDialog(to: NewChannel) -> impl IntoView {
                     let id = chat.id.clone();
                     c.snap.update(|s| ops::add_channel(s, chat));
                     if let Some(folder) = folder {
-                        ops::change_folders(c, |f| folders::move_chat(f, &id, Some(&folder), None));
+                        let id = id.clone();
+                        ops::change_folders(c, move |f| folders::move_chat(f, &id, Some(&folder), None));
                     }
                     // Only the dialog that asked closes and opens the channel: the user may have
                     // closed it meanwhile and be filling in another one. Its signals are gone
@@ -530,6 +546,50 @@ pub(super) fn CreateChannelDialog(to: NewChannel) -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct DetailsForm {
+    name: RwSignal<String>,
+    description: RwSignal<String>,
+    admin: RwSignal<Option<bool>>,
+    error: RwSignal<Option<String>>,
+}
+
+impl DetailsForm {
+    fn receive(self, snap: RwSignal<Snapshot>, id: &ChatId, result: Result<bridge::ChatDetails, String>) {
+        let d = match result {
+            Ok(d) => d,
+            Err(e) => {
+                self.error
+                    .set(Some(format!("{}: {}", tr().err_chat_details, ops::in_own_words(&e))));
+                return;
+            }
+        };
+        // Refreshing membership must leave unsaved edits on the About tab alone.
+        let previous = self.admin.get_untracked();
+        if previous.is_none() {
+            self.name.set(d.name);
+            self.description.set(d.description);
+        }
+        // The About tab reads this signal. Rebuilding it would lose the caret.
+        let admin = d.role == "admin";
+        if previous != Some(admin) {
+            self.admin.set(Some(admin));
+        }
+        self.error.set(None);
+        // get_chat_members returns at most one page. Only the details give the total.
+        let count = u32::try_from(d.member_count).unwrap_or(u32::MAX);
+        snap.update(|s| {
+            if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
+                ch.member_count = count;
+            }
+        });
+    }
+}
+
+fn partial_members(total: u32, loaded: Option<usize>) -> bool {
+    loaded.is_some_and(|n| n < total as usize)
+}
+
 /// Channel details, as in Slack: "About" (name, description, leave) and "Members". The tab is the
 /// one of the details pane (see `ops::open_details`), so it comes back with the chat.
 #[component]
@@ -560,10 +620,15 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
         now
     });
     let chat_id = c.current.get_untracked();
-    let details: RwSignal<Option<bridge::ChatDetails>> = RwSignal::new(None);
+    let form = DetailsForm::default();
+    let DetailsForm {
+        name,
+        description,
+        error,
+        ..
+    } = form;
     let members: RwSignal<Vec<ChatMember>> = RwSignal::new(vec![]);
-    let name = RwSignal::new(String::new());
-    let description = RwSignal::new(String::new());
+    let members_loaded = RwSignal::new(None::<usize>);
     let confirm_leave = RwSignal::new(false);
     // The member list as it was left in this chat (a profile opened from it, then another chat):
     // its words, and where it was scrolled once the members are in and the details show.
@@ -599,45 +664,46 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
             ops::open_details(c, DetailsTab::Members);
         }
     };
-    let load = {
-        let chat_id = chat_id.clone();
-        move || {
-            if !c.live {
+    let member_count =
+        Memo::new(move |_| of.with_value(|id| c.snap.with(|s| s.chat(id).map_or(0, |ch| ch.member_count))));
+    let seq = RwSignal::new(0u32);
+    let load = move || {
+        if !c.live || seq.is_disposed() {
+            return;
+        }
+        let n = seq.get_untracked().wrapping_add(1);
+        seq.set(n);
+        error.set(None);
+        let id = of.get_value();
+        spawn_local(async move {
+            let result = bridge::chat_details(&id.0).await;
+            // Another membership change may have started a refresh, or the dialog closed.
+            if seq.try_get_untracked() != Some(n) {
                 return;
             }
-            let id = chat_id.clone();
-            spawn_local(async move {
-                // The dialog may be closed by the time the answers come: its signals are gone then.
-                if let Ok(d) = bridge::chat_details(&id.0).await {
-                    name.try_set(d.name.clone());
-                    description.try_set(d.description.clone());
-                    details.try_set(Some(d));
+            form.receive(c.snap, &id, result);
+            let result = bridge::chat_members(&id.0).await;
+            if seq.try_get_untracked() != Some(n) {
+                return;
+            }
+            match result {
+                Ok(m) => {
+                    members_loaded.set(Some(m.len()));
+                    members.set(m);
                 }
-                match bridge::chat_members(&id.0).await {
-                    Ok(m) => {
-                        let count = m.len() as u32;
-                        members.try_set(m);
-                        c.snap.update(|s| {
-                            if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == id) {
-                                ch.member_count = count;
-                            }
-                        });
-                    }
-                    Err(e) => c.error.set(Some(e)),
-                }
-            });
-        }
-    };
-    load();
-    if !c.live {
-        c.snap.with_untracked(|s| {
-            if let Some(ch) = s.chat(&chat_id) {
-                name.set(ch.name.clone());
-                description.set(ch.description.clone().unwrap_or_default());
+                Err(e) => c.error.set(Some(e)),
             }
         });
-    }
-    let admin = Memo::new(move |_| !c.live || details.with(|d| d.as_ref().is_some_and(|d| d.role == "admin")));
+    };
+    // Keep the channel title visible while loading or showing a retry.
+    c.snap.with_untracked(|s| {
+        if let Some(ch) = s.chat(&chat_id) {
+            name.set(ch.name.clone());
+            description.set(ch.description.clone().unwrap_or_default());
+        }
+    });
+    load();
+    let admin = Memo::new(move |_| !c.live || form.admin.get() == Some(true));
     let save = {
         let id = chat_id.clone();
         move || {
@@ -681,12 +747,11 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
     };
     let change = {
         let id = chat_id.clone();
-        let load = load.clone();
         move |guids: Vec<UserId>, add: bool| {
             if !c.live {
                 return c.error.set(Some(tr().in_app_only_groups.into()));
             }
-            let (id, load) = (id.clone(), load.clone());
+            let id = id.clone();
             spawn_local(async move {
                 match bridge::change_members(&id.0, guids.into_iter().map(|g| g.0).collect(), add).await {
                     Ok(()) => load(),
@@ -708,18 +773,29 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
                         let emoji = name.with(|n| split_chat_icon(n).0.map(str::to_owned));
                         kind_icon(&Mark { kind, emoji }, 20)
                     })}
-                    <span class="truncate" title=title>{title}</span>
+                    {move || view! { <FitName name=title()/> }}
                 </h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>
             <nav class="ch-tabs modal-tabs">
                 <button class="tab" class:active=move || tab.get() == DetailsTab::About on:click=move |_| ops::open_details(c, DetailsTab::About)>{tr().about_channel}</button>
                 <button class="tab" class:active=move || tab.get() == DetailsTab::Members on:click=move |_| ops::open_details(c, DetailsTab::Members)>
-                    {move || format!("{} {}", tr().members_tab, members.with(Vec::len))}
+                    {move || format!("{} {}", tr().members_tab, member_count.get())}
                 </button>
             </nav>
             <div class="details-body" node_ref=body on:scroll=move |_| keep_members()>
+                {move || error.get().map(|message| view! {
+                    <div class="detail-card">
+                        <p class="danger-text">{message}</p>
+                        <button class="btn" on:click=move |_| load()>{tr().retry}</button>
+                    </div>
+                })}
                 {move || match tab.get() {
+                    DetailsTab::About if c.live && form.admin.get().is_none() => {
+                        view! { {move || error.with(Option::is_none).then(|| view! {
+                            <p class="audience-note">{tr().loading}</p>
+                        })} }.into_any()
+                    }
                     DetailsTab::About => {
                         let (save, leave) = (save2.clone(), leave2.clone());
                         view! {
@@ -762,6 +838,8 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
                                     <span class="dm-name">{tr().add_people}</span>
                                 </button>
                             </Show>
+                            {move || partial_members(member_count.get(), members_loaded.get())
+                                .then(|| view! { <p class="pref-hint">{tr().members_partial}</p> })}
                             <div class="member-list">
                                 {move || {
                                     let q = member_query.get().trim().to_lowercase();
@@ -1051,24 +1129,32 @@ pub(super) fn FolderDialog(edit: FolderEdit) -> impl IntoView {
         close();
         let emoji = emoji.get_untracked();
         match edit.clone() {
-            FolderEdit::Rename(id) => ops::change_folders(c, |f| {
+            FolderEdit::Rename(id) => ops::change_folders(c, move |f| {
                 if let Some(f) = f.iter_mut().find(|f| f.id == id) {
-                    f.name = text;
-                    f.emoji = emoji;
+                    f.name.clone_from(&text);
+                    f.emoji.clone_from(&emoji);
+                    true
+                } else {
+                    false
                 }
             }),
-            FolderEdit::New(chat) => ops::change_folders(c, |f| {
-                let id = folders::new_id(f, ops::random_u64());
-                f.push(folders::Folder {
-                    id: id.clone(),
-                    name: text,
-                    emoji,
-                    chats: vec![],
+            FolderEdit::New(chat) => {
+                let id = c.folders.with_untracked(|f| folders::new_id(f, ops::random_u64()));
+                ops::change_folders(c, move |f| {
+                    if !f.iter().any(|folder| folder.id == id) {
+                        f.push(folders::Folder {
+                            id: id.clone(),
+                            name: text.clone(),
+                            emoji: emoji.clone(),
+                            chats: vec![],
+                        });
+                    }
+                    if let Some(chat) = &chat {
+                        folders::move_chat(f, chat, Some(&id), None);
+                    }
+                    true
                 });
-                if let Some(chat) = chat {
-                    folders::move_chat(f, &chat, Some(&id), None);
-                }
-            }),
+            }
         }
     };
     let on_enter = submit.clone();
@@ -1272,5 +1358,67 @@ pub(super) fn BugReportDialog() -> impl IntoView {
                 </button>
             </div>
         </Modal>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_or_cleared_queries_invalidate_pending_picker_results() {
+        Owner::new().with(|| {
+            let picker = PickerSearch::default();
+            for q in ["i", "", "  "] {
+                let pending = picker.change("iva".into()).unwrap();
+                assert_eq!(picker.change(q.into()), None);
+                assert_ne!(picker.seq.try_get_untracked(), Some(pending));
+                assert!(picker.results.get().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn only_a_loaded_page_shorter_than_the_server_total_is_partial() {
+        assert!(!partial_members(500, None));
+        assert!(partial_members(500, Some(200)));
+        assert!(!partial_members(200, Some(200)));
+        assert!(!partial_members(0, Some(0)));
+    }
+
+    #[test]
+    fn details_retry_fills_fields_once_and_membership_refresh_keeps_the_server_total() {
+        Owner::new().with(|| {
+            let snap = RwSignal::new(mostik_core::mock::demo(0));
+            let id = snap.with(|s| s.chats[0].id.clone());
+            let form = DetailsForm::default();
+            let details = |member_count| {
+                Ok(bridge::ChatDetails {
+                    name: "Team".into(),
+                    description: "About".into(),
+                    role: "admin".into(),
+                    member_count,
+                })
+            };
+            form.receive(snap, &id, Err("offline".into()));
+            assert!(form.error.get().unwrap().contains("offline"));
+            assert_eq!(form.admin.get(), None);
+            form.receive(snap, &id, details(500));
+            assert_eq!(form.error.get(), None);
+            assert_eq!(form.admin.get(), Some(true));
+            assert_eq!(form.name.get(), "Team");
+            let renders = Memo::new(move |previous: Option<&usize>| {
+                let _ = form.admin.get();
+                previous.copied().unwrap_or_default() + 1
+            });
+            assert_eq!(renders.get(), 1);
+            form.name.set("New".into());
+            form.description.set("Unsaved".into());
+            form.receive(snap, &id, details(501));
+            assert_eq!(renders.get(), 1);
+            assert_eq!(form.name.get(), "New");
+            assert_eq!(form.description.get(), "Unsaved");
+            assert_eq!(snap.with(|s| s.chat(&id).unwrap().member_count), 501);
+        });
     }
 }

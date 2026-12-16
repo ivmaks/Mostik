@@ -11,11 +11,11 @@ use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::shape;
 use mostik_yandex::wire;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::connection::{id_patterns, probing, write_probe};
-use super::notify::{mentions_me, notify};
-use super::{AppState, EVENT, Live, Shared, live, note_files, push, target_chat};
+use super::notify::notify;
+use super::{AppState, Live, Shared, emit_live, live, note_files, push, target_chat};
 
 /// Threads the user follows, with unread counts, like Slack's "Threads". The UI asks once per
 /// connection and then keeps the list current from the pushes. The thread ID format goes to
@@ -49,6 +49,11 @@ fn remember_threads(state: &AppState, live: &Live, v: &Value) -> (Vec<mostik_cor
     if let Ok(mut sh) = live.shared.lock() {
         threads.retain(|t| !sh.service.contains(&t.parent.chat_id.0));
         threads.retain(|t| !sh.left.contains(&(t.parent.chat_id.0.clone(), t.parent.ts)));
+        sh.muted_threads = threads
+            .iter()
+            .filter(|t| t.level == mostik_core::NotifyLevel::Mentions)
+            .filter_map(|t| t.id())
+            .collect();
         sh.followed = threads
             .iter()
             .map(|t| (t.parent.chat_id.0.clone(), t.parent.ts))
@@ -116,7 +121,7 @@ pub(super) async fn refresh_threads(app: AppHandle, shared: Arc<StdMutex<Shared>
             .into_iter()
             .filter(|t| !sh.left.contains(&(t.parent.chat_id.0.clone(), t.parent.ts)))
             .collect();
-        let _ = app.emit(EVENT, &LiveEvent::Threads { threads, users });
+        emit_live(&app, sh.connection, LiveEvent::Threads { threads, users });
     }
     for (m, author, alert) in waiting {
         let followed = shared
@@ -164,11 +169,11 @@ pub(super) fn reply_notifies_now(
     if sh.follows(&key) {
         return true;
     }
-    if !m.edited && mentions_me(&sh, m) {
+    if !m.edited && m.personal_mention {
         // Telemost subscribes the user to a thread they are mentioned in, left or not.
         sh.left.remove(&key);
     }
-    if m.edited || !sh.ready || (sh.not_followed.contains(&key) && !mentions_me(&sh, m)) {
+    if m.edited || !sh.ready || (sh.not_followed.contains(&key) && !m.personal_mention) {
         return false;
     }
     let first = sh.thread_wait.is_empty();

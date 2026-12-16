@@ -7,7 +7,7 @@ use std::time::Duration;
 use mostik_core::{ChatId, Message, Timestamp};
 use mostik_ipc::cmd::{
     self, Args, ChatArgs, EditArgs, ForwardArgs, HistoryArgs, ImportantArgs, MsgArgs, Out, PinArgs, ReactionArgs,
-    SendArgs, UnreadArgs,
+    ReadArgs, SendArgs, UnreadArgs,
 };
 use mostik_ipc::{Audience, HistoryPage, Reacted, Seen, Sent, SentText, Unsent};
 use mostik_yandex::convert::{self, LiveEvent};
@@ -15,12 +15,12 @@ use mostik_yandex::diag::{id_pattern, shape};
 use mostik_yandex::wire::{self, HistoryRequest, request_id};
 use mostik_yandex::xiva_client::XivaError;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use super::calls::note_calls;
 use super::events::unnamed_mentions;
 use super::files::prefetch_previews;
-use super::{AppState, EVENT, Live, fill_profiles, live, note_files, push, sending_options, target_chat};
+use super::{AppState, Live, emit_live, fill_profiles, live, note_files, push, sending_options, target_chat};
 
 /// History page sizes. A page of 50 takes the server 0.5–1.5 s in a busy channel and 20 about
 /// 0.1–0.3 s, so a chat opens with a short page; older pages and threads take more at once.
@@ -59,12 +59,27 @@ pub async fn history(
     let limit = limit.map_or(page, |l| l.clamp(1, page));
     let started = std::time::Instant::now();
     let (live, body) = history_page(&state, live, &target, limit, span).await?;
+    if thread.is_some() {
+        check_thread_page(&body, &target)?;
+    }
+    // One message looked for (see `HistoryArgs::limit`): an answer with an error does not say it is
+    // gone.
+    if limit == 1 && has_errors(&body) {
+        return Err(format!("Telemost did not return the message: {}", shape(&body)));
+    }
+    if thread.is_none() {
+        check_chat_page(&body)?;
+    }
     let times = convert::record_times(&body);
     let raw = body
         .pointer("/Chats/0/Messages")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    let data = convert::from_history(&body, Some(&live.me));
+    let mut data = convert::from_history(&body, Some(&live.me));
+    if thread.is_some() {
+        // Not Telemost's notes in the thread's chat: they are no replies.
+        data.messages.retain(|m| m.thread_parent == thread);
+    }
     let mut users = data.users;
     users.extend(unnamed_mentions(&data.messages, &users));
     if let Ok(mut sh) = live.shared.lock() {
@@ -91,10 +106,9 @@ pub async fn history(
         let live = live.clone();
         tauri::async_runtime::spawn(async move {
             fill_profiles(&live.web, &mut profiles).await;
-            if let Ok(mut sh) = live.shared.lock() {
-                sh.learn_names(&profiles);
-            }
-            let _ = app.emit(EVENT, &LiveEvent::Users { users: profiles });
+            let Ok(mut sh) = live.shared.lock() else { return };
+            sh.learn_names(&profiles);
+            emit_live(&app, sh.connection, LiveEvent::Users { users: profiles });
         });
     }
     prefetch_previews(live.clone(), &data.messages);
@@ -104,6 +118,7 @@ pub async fn history(
         None => data.chats.first().map_or(0, |c| c.peer_seen_ts),
         Some(_) => 0,
     };
+    let replies = thread.and_then(|_| convert::thread_total(&body));
     Ok(HistoryPage {
         messages: data.messages,
         users,
@@ -111,7 +126,44 @@ pub async fn history(
         oldest: times.iter().copied().min(),
         newest: times.iter().copied().max(),
         peer_seen,
+        replies,
     })
+}
+
+/// Whether `body` is a page of thread `target`: only then do its records say which replies there
+/// are. Taken for an empty page, any other answer would end the thread and drop the replies loaded.
+/// A page with no thread in it, or with no messages, is an empty one.
+fn check_thread_page(body: &Value, target: &str) -> Result<(), String> {
+    let valid = match body.get("Chats").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([]) => true,
+        Some([chat]) => {
+            chat.get("ChatId").and_then(Value::as_str) == Some(target)
+                && match chat.get("Messages") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Array(records)) => records.iter().all(|r| convert::is_thread_record(r, target)),
+                    Some(_) => false,
+                }
+        }
+        _ => false,
+    };
+    if valid && !super::service::failed(body) {
+        return Ok(());
+    }
+    Err(format!("Telemost did not return the thread: {}", shape(body)))
+}
+
+/// Whether `body` is a page of a chat's history. An error with no records says nothing of the
+/// history: taken for a page, it would end the history, and a latest page would let the chat be read
+/// up to messages never shown.
+fn check_chat_page(body: &Value) -> Result<(), String> {
+    let records = body
+        .pointer("/Chats/0/Messages")
+        .and_then(Value::as_array)
+        .is_some_and(|m| !m.is_empty());
+    if has_errors(body) && !records {
+        return Err(format!("Telemost did not return the history: {}", shape(body)));
+    }
+    Ok(())
 }
 
 /// Which records of a chat a history page holds.
@@ -141,6 +193,14 @@ fn more_records(span: Span, raw: usize, times: &[Timestamp], limit: u32) -> bool
         Span::Before(_) => raw >= limit as usize,
         Span::After(after) => times.iter().filter(|&&t| t > after).count() >= limit as usize,
     }
+}
+
+/// Whether a `history` answer reports an error too (`ErrorInfos`, as when the chat is no longer the
+/// user's): its `Chats` then do not tell whether a message is there.
+fn has_errors(body: &Value) -> bool {
+    body.get("ErrorInfos")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty())
 }
 
 /// One history page. Reading is safe to repeat, so a slow answer is asked for once more, and
@@ -183,18 +243,28 @@ pub(super) async fn history_page(
     }
 }
 
+/// Telemost hears that the chat is read: up to the message the UI says the user has seen, or with
+/// none given ("Mark as read") up to the latest one known here. Not the latest one for a read the UI
+/// decided on: one may have come meanwhile that the user has not seen.
 #[tauri::command]
 pub async fn mark_read(
     state: tauri::State<'_, AppState>,
     args: Args<cmd::MarkRead>,
 ) -> Result<Out<cmd::MarkRead>, String> {
-    let ChatArgs {
+    let ReadArgs {
         chat_id: ChatId(chat_id),
+        up_to,
     } = args;
     let live = live(&state).await?;
     let Some((ts, seq)) = live.shared.lock().ok().and_then(|mut sh| {
-        let last = sh.last.get(&chat_id).copied().filter(|(ts, seq)| *ts > 0 && *seq > 0)?;
-        (sh.seen_sent.insert(chat_id.clone(), last) != Some(last)).then_some(last)
+        let last = sh.last.get(&chat_id).copied();
+        let mark = read_mark(
+            up_to.map(|m| (m.ts, m.seq_no)),
+            last,
+            sh.seen_sent.get(&chat_id).copied(),
+        )?;
+        sh.seen_sent.insert(chat_id.clone(), mark);
+        Some(mark)
     }) else {
         return Ok(());
     };
@@ -206,6 +276,18 @@ pub async fn mark_read(
         sh.seen_sent.remove(&chat_id);
     }
     sent
+}
+
+/// Where a read marker goes: up to `up_to`, the message the UI says is seen, or without it up to `last`,
+/// the latest message known. `None` when there is no such message, or a marker sent already (`sent`)
+/// reaches it.
+fn read_mark(
+    up_to: Option<(Timestamp, u64)>,
+    last: Option<(Timestamp, u64)>,
+    sent: Option<(Timestamp, u64)>,
+) -> Option<(Timestamp, u64)> {
+    let mark = up_to.or(last).filter(|&(ts, seq)| ts > 0 && seq > 0)?;
+    (!sent.is_some_and(|(ts, seq)| ts >= mark.0 && seq >= mark.1)).then_some(mark)
 }
 
 /// Sends a text message; with `reply`, a reply to a message of the same chat or thread. A text
@@ -273,6 +355,7 @@ pub async fn send_message(
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         });
     }
@@ -289,8 +372,8 @@ pub(super) fn split_text(live: &Live, text: &str) -> Vec<String> {
     }
 }
 
-/// Edits the text of a message. `whole`: the message has images, files or forwarded messages,
-/// so the edit resends all of it with the new text; a text-only edit would drop them.
+/// Edits the text of a message. `whole`: the message has images, files, forwarded messages or the
+/// "Important" mark, so the edit resends all of it with the new text; a text-only edit would drop them.
 #[tauri::command]
 pub async fn edit_message(
     state: tauri::State<'_, AppState>,
@@ -540,6 +623,47 @@ pub async fn forward_message(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_history_answer_with_errors_is_no_page() {
+        assert!(!has_errors(&json!({"Chats": []})));
+        assert!(!has_errors(&json!({"Chats": [], "ErrorInfos": []})));
+        assert!(has_errors(&json!({"Chats": [], "ErrorInfos": [{"Code": 1}]})));
+    }
+
+    #[test]
+    fn an_error_without_records_is_no_page_of_a_chat() {
+        let taken = |body: Value| check_chat_page(&body).is_ok();
+        let error = json!([{"Code": 1}]);
+        let record = json!([{"ServerMessage": {}}]);
+        // The end of a history, and an empty chat.
+        assert!(taken(json!({"Chats": []})));
+        assert!(taken(json!({"Chats": [{"ChatId": "c1", "Messages": []}]})));
+        assert!(taken(json!({"Chats": [{"ChatId": "c1", "Messages": record}]})));
+        assert!(taken(
+            json!({"Chats": [{"ChatId": "c1", "Messages": record}], "ErrorInfos": error})
+        ));
+        assert!(!taken(json!({"Chats": [], "ErrorInfos": error})));
+        assert!(!taken(
+            json!({"Chats": [{"ChatId": "c1", "Messages": []}], "ErrorInfos": error})
+        ));
+        assert!(!taken(json!({"Chats": [{"ChatId": "c1"}], "ErrorInfos": error})));
+    }
+
+    #[test]
+    fn a_read_marker_goes_up_to_the_message_seen() {
+        // The UI's message, not a later one the backend knows of.
+        assert_eq!(read_mark(Some((100, 10)), Some((110, 11)), None), Some((100, 10)));
+        // "Mark as read": the latest known.
+        assert_eq!(read_mark(None, Some((110, 11)), None), Some((110, 11)));
+        assert_eq!(read_mark(None, None, None), None);
+        assert_eq!(read_mark(Some((100, 0)), Some((110, 11)), None), None);
+        // Sent already, or further.
+        assert_eq!(read_mark(Some((100, 10)), None, Some((100, 10))), None);
+        assert_eq!(read_mark(Some((100, 10)), None, Some((110, 11))), None);
+        assert_eq!(read_mark(Some((110, 11)), None, Some((100, 10))), Some((110, 11)));
+    }
+
     use super::*;
 
     #[test]
@@ -557,6 +681,68 @@ mod tests {
         assert_eq!(send.payload(0), second);
         send.id = "two".into();
         assert_ne!(send.payload(0), second);
+    }
+
+    #[test]
+    fn only_a_page_of_the_thread_asked_for_is_taken() {
+        let thread = "100/0/abc_42";
+        let taken = |body: Value| check_thread_page(&body, thread).is_ok();
+        let page = |records: Value| json!({"Chats": [{"ChatId": thread, "Messages": records}]});
+        let reply = |kind: &str, chat: &str| json!({"ServerMessage": {"ClientMessage": {kind: {"ChatId": chat}}, "ServerMessageInfo": {"Timestamp": 50}}});
+        assert!(taken(page(json!([
+            reply("Plain", thread),
+            reply("SystemMessage", thread)
+        ]))));
+        // A reply that names no chat is of the page's.
+        let text =
+            json!({"ClientMessage": {"Plain": {"Text": {"MessageText": "r"}}}, "ServerMessageInfo": {"Timestamp": 50}});
+        assert!(taken(page(json!([text]))));
+        // Of no kind at all: it would pass for a reply gone.
+        assert!(!taken(page(json!([{"ServerMessageInfo": {"Timestamp": 50}}]))));
+        // A message of a kind not shown: still a record of the thread, unless it names another chat.
+        let record = |message: Value| page(json!([{"ClientMessage": message, "ServerMessageInfo": {"Timestamp": 50}}]));
+        assert!(taken(record(json!({"OtherMessage": {}}))));
+        assert!(taken(record(
+            json!({"OtherMessage": {"ChatId": thread}, "NotificationBehaviour": 1})
+        )));
+        assert!(!taken(record(json!({"OtherMessage": {"ChatId": "0/0/abc"}}))));
+        assert!(!taken(record(json!({"OtherMessage": {"ChatId": 5}}))));
+        assert!(!taken(record(json!({"SystemMessage": {"ChatId": null}}))));
+        // No message in it.
+        assert!(!taken(record(json!({}))));
+        assert!(!taken(record(json!({"NotificationBehaviour": 1}))));
+        assert!(!taken(record(json!({"Other": {"ChatId": thread}}))));
+        // A call ringing in another chat, whether the parser makes a note of it or not.
+        let call = |info: Value| record(json!({"MeetingCallingMessage": {"IncomingCall": {"MeetingInfo": info}}}));
+        let url = "https://telemost.360.yandex.ru/j/5";
+        assert!(!taken(call(
+            json!({"ChatId": "0/0/abc", "MeetingId": url, "CreateTimestamp": 50})
+        )));
+        assert!(!taken(call(json!({"ChatId": "0/0/abc"}))));
+        assert!(!taken(call(json!({"ChatId": 5}))));
+        assert!(taken(call(json!({"ChatId": thread}))));
+        // Records with no time, or of another chat or thread: not one of them is passed over.
+        assert!(!taken(page(json!([{}]))));
+        assert!(!taken(page(json!([reply("Plain", thread), {}]))));
+        assert!(!taken(page(json!([{"ServerMessageInfo": {"Timestamp": 0}}]))));
+        assert!(!taken(page(json!([
+            reply("Plain", thread),
+            reply("Plain", "100/0/abc_43")
+        ]))));
+        assert!(!taken(page(json!([reply("SystemMessage", "0/0/abc")]))));
+        // Valid empty pages.
+        assert!(taken(json!({"Chats": []})));
+        assert!(taken(json!({"Chats": [{"ChatId": thread, "Messages": []}]})));
+        assert!(taken(json!({"Chats": [{"ChatId": thread}]})));
+        // Malformed, of another thread, or an error.
+        assert!(!taken(json!({"Chats": null})));
+        assert!(!taken(json!({"Chats": {}})));
+        assert!(!taken(json!({"Chats": [{"Messages": []}]})));
+        assert!(!taken(json!({"Chats": [{"ChatId": thread, "Messages": "none"}]})));
+        assert!(!taken(json!({"Chats": [{"ChatId": "100/0/abc_43", "Messages": []}]})));
+        assert!(!taken(
+            json!({"Chats": [{"ChatId": thread}], "ErrorInfos": [{"Message": "no"}]})
+        ));
     }
 
     #[test]

@@ -131,30 +131,35 @@ async fn login_cookies(win: &tauri::WebviewWindow) -> Result<CookieJar, String> 
             let view = &*pw.inner().cast::<WKWebView>();
             let store = view.configuration().websiteDataStore().httpCookieStore();
             store.getAllCookies(&block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-                let jar = CookieJar::from_cookies(cookies.as_ref().to_vec().iter().map(|c| {
-                    let domain = c.domain().to_string();
-                    StoredCookie {
-                        name: c.name().to_string(),
-                        value: c.value().to_string(),
-                        host_only: !domain.starts_with('.'),
-                        domain: domain.trim_start_matches('.').to_ascii_lowercase(),
-                        path: c.path().to_string(),
-                        secure: c.isSecure(),
-                        http_only: c.isHTTPOnly(),
-                        expires: c.expiresDate().map(|d| d.timeIntervalSince1970() as i64),
-                        same_site: if objc2::available!(macos = 10.15) {
-                            c.sameSitePolicy().map(|s| s.to_string())
-                        } else {
-                            None
-                        },
-                    }
-                }));
+                let cookies = cookies.as_ref().to_vec();
+                let jar = CookieJar::from_cookies(cookies.iter().map(|c| stored_cookie(c)));
                 let _ = tx.send(jar);
             }));
         }
     })
     .map_err(|e| e.to_string())?;
     rx.recv().await.ok_or_else(|| "login window closed".to_owned())
+}
+
+/// A cookie of WebKit's with the scope it has there: a leading dot marks a domain cookie.
+#[cfg(target_os = "macos")]
+pub(crate) fn stored_cookie(c: &objc2_foundation::NSHTTPCookie) -> StoredCookie {
+    let domain = c.domain().to_string();
+    StoredCookie {
+        name: c.name().to_string(),
+        value: c.value().to_string(),
+        host_only: !domain.starts_with('.'),
+        domain: domain.trim_start_matches('.').to_ascii_lowercase(),
+        path: c.path().to_string(),
+        secure: c.isSecure(),
+        http_only: c.isHTTPOnly(),
+        expires: c.expiresDate().map(|d| d.timeIntervalSince1970() as i64),
+        same_site: if objc2::available!(macos = 10.15) {
+            c.sameSitePolicy().map(|s| s.to_string())
+        } else {
+            None
+        },
+    }
 }
 
 /// Retry a failed browser read once. A second failure ends this login attempt:
@@ -205,7 +210,7 @@ pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
         .on_page_load(move |win, payload| {
             let finished = payload.event() == PageLoadEvent::Finished;
             on_load.note(json!({ if finished { "finished" } else { "started" }: bare(payload.url()) }));
-            if !finished || payload.url().host_str() != Some(RETURN_HOST) {
+            if !finished || !is_return_url(payload.url()) {
                 return;
             }
             let (tx, trace) = (tx.clone(), on_load.clone());
@@ -245,6 +250,13 @@ pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
         }
     });
     Ok(rx)
+}
+
+fn is_return_url(url: &Url) -> bool {
+    if mostik_yandex::endpoints::stand_origin().is_some() {
+        return mostik_yandex::endpoints::is_stand_url(url) && url.path() == "/";
+    }
+    url.scheme() == "https" && url.host_str() == Some(RETURN_HOST)
 }
 
 /// A page of the login window that fails to load, for example over a connection the server has
@@ -287,8 +299,24 @@ fn retry_failed_loads(window: &tauri::WebviewWindow, trace: Trace) {
 #[cfg(not(target_os = "linux"))]
 fn retry_failed_loads(_window: &tauri::WebviewWindow, _trace: Trace) {}
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_on_the_return_host_finishes_sign_in() {
+        for (scheme_host, expected) in [
+            ("https://telemost.360.yandex.ru", true),
+            ("http://telemost.360.yandex.ru", false),
+            ("https://telemost.360.yandex.ru.example.org", false),
+        ] {
+            assert_eq!(is_return_url(&Url::parse(scheme_host).unwrap()), expected);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod browser_tests {
     use super::*;
     use tauri::webview::Cookie;
 

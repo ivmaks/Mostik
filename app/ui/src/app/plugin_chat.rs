@@ -28,6 +28,7 @@ use crate::icons::{I, Icon};
 use crate::{ops, time};
 
 use super::avatar::{Avatar, face};
+use super::fit_name::FitName;
 use super::plugins::{icon_of, plugin_icon};
 use super::state::{Ctx, ViewMode, ctx};
 
@@ -396,7 +397,7 @@ pub(super) fn PluginChatView() -> impl IntoView {
             <div class="ch-title-row">
                 <div class="ch-title">
                     <span class="ch-kind">{move || plugin_icon(icon().as_ref(), 18)}</span>
-                    <span class="truncate" title=name>{name}</span>
+                    {move || view! { <FitName name=name()/> }}
                 </div>
                 {move || conversation.get().filter(|c| !c.models.is_empty() || c.model.is_some()).map(|c| {
                     let now = c.model.clone().unwrap_or_default();
@@ -924,7 +925,7 @@ fn Thread(
             <header class="tp-header">
                 <div class="tp-heading">
                     <div class="tp-title">{tr().thread}</div>
-                    <div class="tp-sub truncate" title=title>{title}</div>
+                    {move || view! { <FitName class="tp-sub" name=title()/> }}
                 </div>
                 <button class="icon-btn" title=tr().close on:click=move |_| open.set(None)>
                     <Icon icon=I::X/>

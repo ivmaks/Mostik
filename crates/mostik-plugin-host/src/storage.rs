@@ -11,17 +11,18 @@ pub struct PluginStorage {
 }
 
 impl PluginStorage {
-    /// The storage from its file; an unreadable one, or one over the quotas (written by hand),
-    /// starts empty.
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let storage: Self = serde_json::from_slice(bytes).unwrap_or_default();
+    /// The storage from its file; none from an unreadable one, or one over the quotas (written by hand): what
+    /// is in it would be lost with the next write.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let storage: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let fits = storage.values.len() <= MAX_STORAGE_KEYS
             && storage.to_bytes().len() <= MAX_STORAGE_BYTES
             && storage
                 .values
                 .iter()
                 .all(|(k, v)| !k.is_empty() && k.len() <= MAX_STORAGE_KEY && v.len() <= MAX_STORAGE_VALUE);
-        if fits { storage } else { Self::default() }
+        fits.then_some(storage)
+            .ok_or_else(|| "the storage is over its quotas".into())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -86,8 +87,10 @@ mod tests {
         s.set("a", None).unwrap();
         assert_eq!(s.get("a"), None);
         let back = PluginStorage::from_bytes(&s.to_bytes());
-        assert_eq!(back, s);
-        assert_eq!(PluginStorage::from_bytes(b"junk"), PluginStorage::default());
+        assert_eq!(back, Ok(s));
+        assert!(PluginStorage::from_bytes(b"junk").is_err());
+        let values = BTreeMap::from([("k".to_owned(), "v".repeat(MAX_STORAGE_VALUE + 1))]);
+        assert!(PluginStorage::from_bytes(&PluginStorage { values }.to_bytes()).is_err());
     }
 
     #[test]
@@ -108,7 +111,7 @@ mod tests {
             n += 1;
         }
         assert!(s.to_bytes().len() <= MAX_STORAGE_BYTES);
-        assert_eq!(PluginStorage::from_bytes(&s.to_bytes()), s);
+        assert_eq!(PluginStorage::from_bytes(&s.to_bytes()), Ok(s.clone()));
         // Filled to the last byte the quota allows, it reads back whole.
         let mut s = PluginStorage::default();
         let mut i = 0;
@@ -122,6 +125,6 @@ mod tests {
             .unwrap();
         s.set("zz", Some(&"v".repeat(last))).unwrap();
         assert!(room > 0 && s.to_bytes().len() <= MAX_STORAGE_BYTES);
-        assert_eq!(PluginStorage::from_bytes(&s.to_bytes()), s);
+        assert_eq!(PluginStorage::from_bytes(&s.to_bytes()), Ok(s.clone()));
     }
 }

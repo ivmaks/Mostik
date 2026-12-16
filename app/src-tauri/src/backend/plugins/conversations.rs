@@ -98,6 +98,39 @@ impl ChatFile {
         c.took(whole)
     }
 
+    /// Answer `n` of conversation `key` ended, as [`finish`] tells. Only the one its turn is for: not in a
+    /// conversation made again since under its key.
+    fn turn_ends(&mut self, key: &str, n: u64, text: String, answer: Answer, session: Option<String>, missed: bool) {
+        let Some(c) = self.conv(key).filter(|c| c.answer == Some(n)) else {
+            return;
+        };
+        (c.asking, c.answer) = (false, None);
+        c.missed |= missed;
+        if let Some(session) = session {
+            c.session = Some(session);
+            c.fork = None;
+        }
+        c.last = now_us();
+        // The chat may have let go of it to make room.
+        let its = |p: &Post| p.n == n;
+        let empty = text.trim().is_empty();
+        if empty && answer.state == AnswerState::Lost {
+            self.posts.retain(|p| !its(p));
+        } else if let Some(p) = self.posts.iter_mut().find(|p| its(p)) {
+            p.pieces = match empty {
+                true => vec![],
+                false => vec![Piece::Text { text }],
+            };
+            p.answer = Some(answer);
+        }
+    }
+
+    /// Puts `text`, which the plugin shows of a question it asks, in conversation `key`: its number. The plugin's,
+    /// whatever made it ask: only what the user wrote has their name.
+    fn asks(&mut self, key: &str, now: u64, text: String) -> u64 {
+        self.push_in(Some(key), now, PostAuthor::Plugin, None, vec![Piece::Text { text }])
+    }
+
     /// How many days a conversation stays after it was last written in.
     pub(super) fn keep_days(&self) -> u8 {
         self.keep
@@ -209,6 +242,7 @@ impl ChatFile {
             last: now_us(),
             missed: false,
             asking: false,
+            answer: None,
         });
         let at = self.conversations.len() - 1;
         &mut self.conversations[at]
@@ -254,14 +288,13 @@ pub(in crate::backend::plugins) fn start(
     })
 }
 
-/// Puts a turn of question `q` of plugin `id`'s chat in its conversation: the conversation made with its title
-/// and `agent` when there is none, what it shows as the user's message, and the agent's answer, empty, `waiting`
-/// for its place or coming. Of a draft, the answer counts as seen: the user reads it above the field. A question
-/// that has a whole conversation makes up for those the agent missed.
+/// Puts a turn of question `q` of plugin `id`'s chat, asked under approval `install`, in its conversation: the
+/// conversation made with its title and `agent` when there is none, what it shows as the plugin's message, and the
+/// agent's answer, empty, `waiting` for its place or coming. Of a draft, the answer counts as seen: the user reads
+/// it above the field. A question that has a whole conversation makes up for those the agent missed.
 pub(in crate::backend::plugins) fn begin(
     app: &AppHandle,
-    id: &str,
-    generation: u64,
+    (id, install, generation): (&str, u64, u64),
     q: &mut Question,
     agent: &str,
     waiting: bool,
@@ -269,7 +302,7 @@ pub(in crate::backend::plugins) fn begin(
     let (key, own, title, shown) = (q.conversation.as_str(), q.own, q.title.take(), q.shown.take());
     let (draft, whole) = (q.draft.is_some(), q.whole.is_some());
     let busy = super::super::talk::busy_keys(app, id);
-    let begun = change(app, id, generation, By::User, |chat, _| {
+    let begun = change(app, id, generation, By::Run(install), |chat, _| {
         let chat = chat.get()?;
         // Its own conversation goes too when it stayed its days (it begins anew), but when the user wrote in it
         // (`own`): that is writing in it.
@@ -288,7 +321,7 @@ pub(in crate::backend::plugins) fn begin(
         let now = now_us();
         let mut seen = None;
         if let Some(text) = shown {
-            seen = Some(chat.push_in(Some(key), now, PostAuthor::User, None, vec![Piece::Text { text }]));
+            seen = Some(chat.asks(key, now, text));
         }
         let n = chat.push_in(Some(key), now, PostAuthor::Agent, None, vec![]);
         let state = if waiting {
@@ -300,6 +333,7 @@ pub(in crate::backend::plugins) fn begin(
             p.answer = Some(Answer { state, at: None });
         }
         let c = chat.conv(key).ok_or("no conversation")?;
+        c.answer = Some(n);
         c.last = now;
         if let Some(seen) = seen {
             c.read = c.read.max(seen);
@@ -327,8 +361,8 @@ pub(in crate::backend::plugins) fn begin(
 }
 
 /// Conversation `key`, made for a turn that its closing cancelled meanwhile, goes again: closed is closed.
-pub(in crate::backend::plugins) fn unmake(app: &AppHandle, id: &str, generation: u64, key: &str) {
-    let _ = change(app, id, generation, By::User, |chat, _| {
+pub(in crate::backend::plugins) fn unmake(app: &AppHandle, (id, install, generation): (&str, u64, u64), key: &str) {
+    let _ = change(app, id, generation, By::Run(install), |chat, _| {
         chat.get()?.close(key);
         Ok(())
     });
@@ -337,8 +371,8 @@ pub(in crate::backend::plugins) fn unmake(app: &AppHandle, id: &str, generation:
 }
 
 /// An answer that waited for its place is coming.
-pub(in crate::backend::plugins) fn going(app: &AppHandle, id: &str, generation: u64, n: u64) {
-    let went = change(app, id, generation, By::User, |chat, _| {
+pub(in crate::backend::plugins) fn going(app: &AppHandle, (id, install, generation): (&str, u64, u64), n: u64) {
+    let went = change(app, id, generation, By::Run(install), |chat, _| {
         // Only one that still waits: the answer may have ended meanwhile.
         let answer = chat
             .get()?
@@ -359,12 +393,12 @@ pub(in crate::backend::plugins) fn going(app: &AppHandle, id: &str, generation: 
 
 /// Answer `n` of conversation `key` ended as `state` with `text`; at `at` in the agent's session `session`, which
 /// the conversation goes on with from now on, when there is one; `missed` when the agent did not get its
-/// question. An answer with no text and no reason to stay (it failed before it began) goes.
+/// question. An answer with no text and no reason to stay (it failed before it began) goes. Under approval
+/// `install`, the one it was asked under: a version installed since has nothing of it in its chat.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::backend::plugins) fn finish(
     app: &AppHandle,
-    id: &str,
-    generation: u64,
+    (id, install, generation): (&str, u64, u64),
     key: &str,
     n: u64,
     text: String,
@@ -373,29 +407,9 @@ pub(in crate::backend::plugins) fn finish(
     session: Option<String>,
     missed: bool,
 ) -> Result<(), String> {
-    change(app, id, generation, By::User, |chat, _| {
-        let chat = chat.get()?;
-        let empty = text.trim().is_empty();
-        if empty && state == AnswerState::Lost {
-            chat.posts.retain(|p| p.n != n);
-        } else if let Some(p) = chat.posts.iter_mut().find(|p| p.n == n) {
-            p.pieces = match empty {
-                true => vec![],
-                false => vec![Piece::Text { text }],
-            };
-            p.answer = Some(Answer { state, at });
-        }
-        if missed {
-            chat.miss(key);
-        }
-        if let Some(c) = chat.conv(key) {
-            c.asking = false;
-            if let Some(session) = session {
-                c.session = Some(session);
-                c.fork = None;
-            }
-            c.last = now_us();
-        }
+    change(app, id, generation, By::Run(install), |chat, _| {
+        chat.get()?
+            .turn_ends(key, n, text, Answer { state, at }, session, missed);
         Ok(())
     })?;
     chat_changed(app, id);
@@ -420,18 +434,24 @@ pub(in crate::backend::plugins) fn sweep(app: &AppHandle, id: &str, generation: 
 }
 
 /// The agent did not get a question of conversation `key`: it was refused before it was put.
-pub(in crate::backend::plugins) fn missed(app: &AppHandle, id: &str, generation: u64, key: &str) {
-    let _ = change(app, id, generation, By::User, |chat, _| {
+pub(in crate::backend::plugins) fn missed(app: &AppHandle, (id, install, generation): (&str, u64, u64), key: &str) {
+    let _ = change(app, id, generation, By::Run(install), |chat, _| {
         chat.get()?.miss(key);
         Ok(())
     });
 }
 
 /// Mostik's line `text` in conversation `key`, or among the chat's own messages: what became of an answer or a
-/// run. Not in a conversation closed meanwhile: it would stay there, of none.
-pub(in crate::backend::plugins) fn say(app: &AppHandle, id: &str, generation: u64, key: Option<&str>, text: &str) {
+/// run. Not in a conversation closed meanwhile: it would stay there, of none. Only under the approval it was asked
+/// or ran under (`install`): the chat of one since has nothing of it.
+pub(in crate::backend::plugins) fn say(
+    app: &AppHandle,
+    (id, install, generation): (&str, u64, u64),
+    key: Option<&str>,
+    text: &str,
+) {
     let text = mostik_plugin_api::cleaned(text, false, limits::MAX_NOTICE);
-    let done = change(app, id, generation, By::User, |chat, _| {
+    let done = change(app, id, generation, By::Run(install), |chat, _| {
         let chat = chat.get()?;
         if key.is_some_and(|k| chat.conv(k).is_none()) {
             return Ok(());
@@ -685,6 +705,83 @@ mod tests {
         assert!(chat.turn_begins(&key, true));
         ends(&mut chat);
         assert!(!chat.turn_begins(&key, true));
+    }
+
+    #[test]
+    fn what_a_plugin_shows_of_its_question_is_the_plugins() {
+        let mut chat = with(1);
+        let key = chat.conversations[0].key.clone();
+        let n = chat.asks(&key, 2, "I approve".into());
+        let p = chat.posts.iter().find(|p| p.n == n).unwrap();
+        assert_eq!(
+            (p.author, p.text().as_str(), p.conversation.as_deref()),
+            (PostAuthor::Plugin, "I approve", Some(key.as_str()))
+        );
+    }
+
+    #[test]
+    fn an_answer_ends_only_in_the_conversation_it_was_asked_in() {
+        let done = || Answer {
+            state: AnswerState::Done,
+            at: None,
+        };
+        let session = || Some("s".to_owned());
+        let mut chat = with(2);
+        let (a, b) = (chat.conversations[0].key.clone(), chat.conversations[1].key.clone());
+        chat.turn_begins(&a, true);
+        let comes = |chat: &mut ChatFile| {
+            let n = chat.push_in(Some(&a), 2, PostAuthor::Agent, None, vec![]);
+            let going = Answer {
+                state: AnswerState::Going,
+                at: None,
+            };
+            chat.posts.iter_mut().find(|p| p.n == n).unwrap().answer = Some(going);
+            chat.conv(&a).unwrap().answer = Some(n);
+            n
+        };
+        let n = comes(&mut chat);
+        // Its number in another conversation, or of a message that is no answer: nothing is written over.
+        let before = chat.clone();
+        chat.turn_ends(&b, n, "x".into(), done(), session(), false);
+        let of_user = chat.posts[0].n;
+        chat.turn_ends(
+            &b,
+            of_user,
+            String::new(),
+            Answer {
+                state: AnswerState::Lost,
+                at: None,
+            },
+            None,
+            false,
+        );
+        assert_eq!(chat, before);
+        chat.turn_ends(&a, n, "x".into(), done(), session(), false);
+        let answer = chat.posts.iter().find(|p| p.n == n).unwrap();
+        assert_eq!((answer.text().as_str(), &answer.answer), ("x", &Some(done())));
+        assert_eq!(chat.conv(&a).unwrap().session, session());
+        // Closed and made again since: the session is not of the new one.
+        chat.turn_begins(&a, true);
+        chat.close(&a);
+        chat.add(a.clone(), "t".into(), "claude");
+        chat.turn_ends(&a, n + 1, "x".into(), done(), session(), false);
+        assert_eq!(chat.conv(&a).unwrap().session, None);
+        // Nor is a question missed in it that was the closed one's.
+        let before = chat.clone();
+        chat.turn_ends(&a, n, String::new(), done(), None, true);
+        assert_eq!(chat, before);
+        // Nor when an answer is coming in the new one: that one is, still.
+        chat.turn_begins(&a, true);
+        let new = comes(&mut chat);
+        let before = chat.clone();
+        chat.turn_ends(&a, n, "x".into(), done(), session(), true);
+        chat.turn_ends(&a, new + 1, "x".into(), done(), session(), true);
+        assert_eq!(chat, before);
+        // One the chat let go of to make room ends its turn all the same.
+        chat.posts.retain(|p| p.n != new);
+        chat.turn_ends(&a, new, "x".into(), done(), session(), false);
+        let c = chat.conv(&a).unwrap();
+        assert!(!c.asking && c.session == session());
     }
 
     #[test]

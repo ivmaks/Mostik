@@ -2,6 +2,8 @@
 //! official client shows them. The sound plays in the backend (see `bridge::play_voice`), one
 //! voice message at a time.
 
+use std::time::Duration;
+
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -59,6 +61,10 @@ impl VoiceNow {
     fn playing(&self) -> bool {
         matches!(self.state, VoiceState::Loading { .. } | VoiceState::Playing { .. })
     }
+
+    fn advances(&self) -> bool {
+        matches!(self.state, VoiceState::Playing { .. })
+    }
 }
 
 thread_local! {
@@ -80,14 +86,12 @@ fn play(c: Ctx, file_id: String, duration_ms: u64, from_ms: u64) {
     }));
     let id = file_id.clone();
     let started = move |c: Ctx, duration_ms: u64| {
-        c.voice_clock.set(js_sys::Date::now());
+        let since = js_sys::Date::now();
+        c.voice_clock.set(since);
         c.voice.set(Some(VoiceNow {
             file_id: file_id.clone(),
             duration_ms,
-            state: VoiceState::Playing {
-                from_ms,
-                since: js_sys::Date::now(),
-            },
+            state: VoiceState::Playing { from_ms, since },
         }));
     };
     if !c.live {
@@ -151,21 +155,35 @@ pub fn ended(c: Ctx, file_id: &str) {
     }
 }
 
+fn tick_demand(voice: RwSignal<Option<VoiceNow>>, visible: RwSignal<bool>) -> Memo<bool> {
+    Memo::new(move |_| visible.get() && voice.with(|v| v.as_ref().is_some_and(VoiceNow::advances)))
+}
+
+pub(super) fn watch(c: Ctx, visible: RwSignal<bool>) {
+    let ticking = tick_demand(c.voice, visible);
+    super::timers::visual_interval(move || ticking.get(), Duration::from_millis(100), move || tick(c));
+}
+
 /// Moves the player on while a voice message plays; one that has run past its end without the
 /// backend saying so stops.
-pub fn tick(c: Ctx) {
+fn tick(c: Ctx) {
     let now = js_sys::Date::now();
-    let Some(v) = c.voice.get_untracked().filter(VoiceNow::playing) else {
+    let Some(done) = c.voice.with_untracked(|v| {
+        v.as_ref().filter(|v| v.advances()).map(|v| {
+            // The browser demo has no backend to tell the end.
+            if c.live {
+                overdue(v, now)
+            } else {
+                v.at_ms(now) >= v.duration_ms
+            }
+        })
+    }) else {
         return;
-    };
-    c.voice_clock.set(now);
-    // The browser demo has no backend to tell the end.
-    let done = match v.state {
-        VoiceState::Playing { .. } if !c.live => v.at_ms(now) >= v.duration_ms,
-        _ => overdue(&v, now),
     };
     if done {
         c.voice.set(None);
+    } else {
+        c.voice_clock.set(now);
     }
 }
 
@@ -238,8 +256,12 @@ pub(super) fn VoiceCard(voice: Voice) -> impl IntoView {
     };
     let length = move || mine.with(|m| m.as_ref().map_or(duration_ms, |m| m.duration_ms)).max(1);
     let at = move || {
-        let now = c.voice_clock.get();
-        mine.with(|m| m.as_ref().map_or(0, |m| m.at_ms(now)))
+        mine.with(|m| {
+            m.as_ref().map_or(0, |m| {
+                let now = if m.advances() { c.voice_clock.get() } else { 0.0 };
+                m.at_ms(now)
+            })
+        })
     };
     let playing = move || mine.with(|m| m.as_ref().is_some_and(VoiceNow::playing));
     let toggle = {
@@ -275,11 +297,11 @@ pub(super) fn VoiceCard(voice: Voice) -> impl IntoView {
     };
     // In `u64`: on wasm32 `usize` is 32 bits, and a length of 2^32 ms cut to it was 0, a division
     // by zero that left the interface dead for anyone opening the chat.
-    let played = move || played_bars(at(), length());
-    let time = move || match mine.with(|m| m.is_some()) {
+    let played = Memo::new(move |_| played_bars(at(), length()));
+    let time = Memo::new(move |_| match mine.with(|m| m.is_some()) {
         true => clock(at()),
         false => clock(length()),
-    };
+    });
     let transcript = (!text.is_empty()).then(|| {
         if !recognized {
             return view! { <div class="voice-text pending">{tr().voice_recognizing}</div> }.into_any();
@@ -309,7 +331,7 @@ pub(super) fn VoiceCard(voice: Voice) -> impl IntoView {
                 <div class="voice-wave" on:click=seek>
                     {levels.into_iter().enumerate().map(|(i, level)| {
                         let height = f64::from(level.max(2)) / 16.0 * BAR_MAX;
-                        view! { <span class="voice-bar" class:played=move || i < played() style=format!("height:{height:.1}px")></span> }
+                        view! { <span class="voice-bar" class:played=move || i < played.get() style=format!("height:{height:.1}px")></span> }
                     }).collect_view()}
                 </div>
                 <span class="voice-time">{time}</span>
@@ -327,6 +349,41 @@ fn played_bars(at: u64, length: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_clock_is_only_needed_for_visible_playback() {
+        Owner::new().with(|| {
+            let visible = RwSignal::new(true);
+            let voice = RwSignal::new(None);
+            let ticking = tick_demand(voice, visible);
+            let set = |state| {
+                voice.set(Some(VoiceNow {
+                    file_id: "f".into(),
+                    duration_ms: 10_000,
+                    state,
+                }));
+            };
+            assert!(!ticking.get());
+            set(VoiceState::Loading { from_ms: 0, request: 1 });
+            assert!(!ticking.get());
+            let playing = VoiceState::Playing {
+                from_ms: 0,
+                since: 500.0,
+            };
+            set(playing);
+            assert!(ticking.get());
+            visible.set(false);
+            assert!(!ticking.get());
+            visible.set(true);
+            assert!(ticking.get());
+            set(VoiceState::Paused { at_ms: 750 });
+            assert!(!ticking.get());
+            set(playing);
+            assert!(ticking.get());
+            voice.set(None);
+            assert!(!ticking.get());
+        });
+    }
+
     /// A length past 32 bits (Telemost does not send it, a hand-made message may) does not divide
     /// by zero on wasm32, and a time past the end shows all the bars.
     #[test]

@@ -162,8 +162,14 @@ pub async fn history(
     call::<cmd::History>(args).await
 }
 
-pub async fn mark_read(chat_id: &str) -> Result<(), String> {
-    call::<cmd::MarkRead>(chat_args(chat_id)).await
+/// Chat `chat_id` is read up to its message `up_to` (time and number); with `None` ("Mark as read")
+/// up to its latest message the backend knows of.
+pub async fn mark_read(chat_id: &str, up_to: Option<(Timestamp, u64)>) -> Result<(), String> {
+    let args = cmd::ReadArgs {
+        chat_id: ChatId(chat_id.into()),
+        up_to: up_to.map(|(ts, seq_no)| cmd::ReadMark { ts, seq_no }),
+    };
+    call::<cmd::MarkRead>(args).await
 }
 
 pub async fn followed_threads() -> Result<Threads, String> {
@@ -206,7 +212,7 @@ pub async fn edit_message(m: &Message, text: &str) -> Result<(), String> {
         ts: m.ts,
         text: text.into(),
         thread: m.thread_parent,
-        whole: !m.attachments.is_empty() || !m.forwarded.is_empty(),
+        whole: !m.attachments.is_empty() || !m.forwarded.is_empty() || m.important,
     };
     call::<cmd::EditMessage>(args).await
 }
@@ -271,7 +277,11 @@ pub async fn show_saved_file(file_id: &str, name: &str) -> Result<(), String> {
 
 /// Attachment URL for `<img>`: the backend serves it over the `mostikfile` scheme.
 pub fn file_url(file_id: &str, size: Option<&str>) -> String {
-    let id = String::from(js_sys::encode_uri_component(file_id));
+    attachment_url("remote", file_id, size)
+}
+
+fn attachment_url(route: &str, id: &str, size: Option<&str>) -> String {
+    let id = String::from(js_sys::encode_uri_component(id));
     let windows = web_sys::window()
         .and_then(|w| w.navigator().user_agent().ok())
         .is_some_and(|ua| ua.contains("Windows"));
@@ -281,8 +291,8 @@ pub fn file_url(file_id: &str, size: Option<&str>) -> String {
         "mostikfile://localhost"
     };
     match size {
-        Some(s) => format!("{base}/{id}?size={s}"),
-        None => format!("{base}/{id}"),
+        Some(s) => format!("{base}/{route}/{id}?size={s}"),
+        None => format!("{base}/{route}/{id}"),
     }
 }
 
@@ -447,12 +457,12 @@ pub const EMOJI_EVENT: &str = "mostik://emoji";
 /// The user clicked a message notification: open that message.
 pub const OPEN_EVENT: &str = "mostik://open";
 
-/// A file taken off the message: the app no longer keeps a pasted one.
+/// Revokes a file selection.
 pub async fn forget_file(path: &str) -> Result<(), String> {
     call::<cmd::ForgetFile>(cmd::PathArgs { path: path.into() }).await
 }
 
-pub async fn pick_files() -> Result<Vec<PendingFile>, String> {
+pub async fn pick_files() -> Result<mostik_ipc::PickedFiles, String> {
     call::<cmd::PickFiles>(()).await
 }
 
@@ -547,14 +557,20 @@ pub async fn search_messages(
     chat_ids: Vec<String>,
     org: Option<u64>,
     filter: SearchFilter,
-) -> Result<FoundMessages, String> {
+) -> FoundMessages {
     let args = cmd::MessageSearchArgs {
         query: query.into(),
         chat_ids: chat_ids.into_iter().map(ChatId).collect(),
         org,
         filter,
     };
-    call::<cmd::SearchMessages>(args).await
+    // A failed command and a failed search in just one chat both leave an incomplete result.
+    call::<cmd::SearchMessages>(args)
+        .await
+        .unwrap_or_else(|e| FoundMessages {
+            error: Some(e),
+            ..Default::default()
+        })
 }
 
 pub async fn set_notify_level(chat_id: &str, level: mostik_core::NotifyLevel) -> Result<(), String> {
@@ -565,13 +581,15 @@ pub async fn set_notify_level(chat_id: &str, level: mostik_core::NotifyLevel) ->
     call::<cmd::SetNotifyLevel>(args).await
 }
 
-/// Writes the organization's chat folders; returns those of every organization.
+/// Writes the organization's chat folders if the edited list is still current.
 pub async fn save_chat_folders(
     org: &str,
+    base: &[mostik_core::ChatFolder],
     folders: &[mostik_core::ChatFolder],
-) -> Result<Vec<mostik_core::ChatFolder>, String> {
+) -> Result<cmd::FolderSave, String> {
     let args = cmd::FoldersArgs {
         org: org.into(),
+        base: base.to_vec(),
         folders: folders.to_vec(),
     };
     call::<cmd::SaveChatFolders>(args).await
@@ -664,7 +682,7 @@ pub async fn custom_emoji() -> Result<Vec<mostik_core::custom_emoji::EmojiSet>, 
 }
 
 /// Picks an image for a new custom emoji.
-pub async fn pick_emoji_image() -> Result<Option<PendingFile>, String> {
+pub async fn pick_emoji_image() -> Result<mostik_ipc::PickedFiles, String> {
     call::<cmd::PickEmojiImage>(()).await
 }
 
@@ -1000,17 +1018,14 @@ pub async fn run_plugin_action(id: &str, action: &str, thread: Option<Timestamp>
     call::<cmd::RunPluginAction>(args).await
 }
 
-/// A file the user has just picked, for a preview: the backend serves only picked files. The
-/// address changes with the file's time and size, so a picture overwritten under the same name
-/// is not shown from the cache (#74).
-pub fn local_file_url(file: &PendingFile) -> String {
-    let url = file_url(&format!("local/{}", file.path), None);
-    format!("{url}?v={}-{}", file.modified.unwrap_or(0), file.size)
+/// A preview scoped to this file selection.
+pub fn local_file_url(file: &PendingFile, size: Option<&str>) -> String {
+    attachment_url("local", &file.path, size)
 }
 
 /// Image of a custom emoji: the backend serves it from its disk cache.
 pub fn emoji_url(file_id: &str) -> String {
-    file_url(&format!("emoji/{file_id}"), None)
+    attachment_url("emoji", file_id, None)
 }
 
 #[cfg(test)]

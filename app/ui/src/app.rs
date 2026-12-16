@@ -12,6 +12,7 @@ mod feed;
 mod field;
 mod file_kind;
 mod files;
+mod fit_name;
 mod hint_card;
 mod info_sign;
 mod menus;
@@ -29,7 +30,10 @@ mod rail;
 mod sidebar;
 mod state;
 mod text;
+mod timers;
 mod topbar;
+mod typing;
+mod unread;
 mod viewer;
 mod views;
 mod voice;
@@ -52,7 +56,8 @@ pub(crate) use downloads::progress as download_progress;
 pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
-pub use state::{ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
+pub use state::{BootRetry, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
+pub(crate) use typing::note_typer;
 pub(crate) use voice::ended as voice_ended;
 
 use avatar::HoverTip;
@@ -81,20 +86,24 @@ use views::{DraftsView, ThreadPane, ThreadsView};
 #[cfg(feature = "demo")]
 use state::show_demo;
 
-#[component]
-pub fn App() -> impl IntoView {
-    let live = bridge::available();
+/// The state of the app as a page starts with it: `live` with the backend, or the demo; the window is
+/// `win_w` wide and the clock at `now`.
+pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
     let snap = RwSignal::new(empty_snapshot());
     let org = RwSignal::new(storage::get(ORG_KEY).and_then(|v| v.parse().ok()));
+    let folder_edits = RwSignal::new(ops::FolderEdits::default());
     let folder_list = Memo::new(move |_| {
         let chosen = org.get();
         snap.with(|s| {
             let key = org_key(s, chosen);
-            s.folders
+            let mut list = s
+                .folders
                 .iter()
                 .filter(|f| f.org == key)
                 .map(folders::from_telemost)
-                .collect::<folders::Folders>()
+                .collect::<folders::Folders>();
+            folder_edits.with(|edits| edits.apply(&key, &mut list));
+            list
         })
     });
     let settings = RwSignal::new(Settings::load());
@@ -105,10 +114,10 @@ pub fn App() -> impl IntoView {
     let profile = Memo::new(move |_| panes.with(|p| Pane::profile(p)));
     let sidebar_w = RwSignal::new(stored_width("mostik.sidebar_w", 270.0));
     let thread_w = RwSignal::new(stored_width("mostik.thread_w", 400.0));
-    let win_w = RwSignal::new(window_width());
+    let win_w = RwSignal::new(win_w);
     let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
     let call_activity = RwSignal::new(Default::default());
-    let c = Ctx {
+    Ctx {
         snap,
         current: RwSignal::new(ChatId(String::new())),
         panes,
@@ -123,10 +132,13 @@ pub fn App() -> impl IntoView {
         live,
         phase: RwSignal::new(Phase::Loading(tr().connecting)),
         online: RwSignal::new(true),
-        typing: RwSignal::new(vec![]),
+        typing: typing::Typing::new(),
         last_typing: RwSignal::new(0.0),
         exhausted: RwSignal::new(HashSet::new()),
         loading_older: RwSignal::new(Default::default()),
+        thread_pages: RwSignal::new(Default::default()),
+        thread_place: RwSignal::new(None),
+        fresh: RwSignal::new(Default::default()),
         detached: RwSignal::new(None),
         loading_newer: RwSignal::new(false),
         jumping: RwSignal::new(None),
@@ -134,6 +146,7 @@ pub fn App() -> impl IntoView {
         date_picker: RwSignal::new(None),
         editing: RwSignal::new(None),
         editing_in_thread: RwSignal::new(false),
+        saving_edits: RwSignal::new(HashSet::new()),
         confirm_delete: RwSignal::new(None),
         confirm_leave: RwSignal::new(None),
         picker: RwSignal::new(None),
@@ -161,6 +174,7 @@ pub fn App() -> impl IntoView {
         status_dialog: RwSignal::new(false),
         pending_files: RwSignal::new(std::collections::HashMap::new()),
         sending: RwSignal::new(HashSet::new()),
+        running_commands: RwSignal::new(HashSet::new()),
         outbox: RwSignal::new(drafts::load_outbox()),
         new_message: RwSignal::new(false),
         creating_channel: RwSignal::new(None),
@@ -178,7 +192,7 @@ pub fn App() -> impl IntoView {
         chat_drag: RwSignal::new(None),
         prefs: RwSignal::new(false),
         search: RwSignal::new(String::new()),
-        now: RwSignal::new(js_sys::Date::now()),
+        now: RwSignal::new(now),
         call: RwSignal::new(None),
         ring: RwSignal::new(None),
         active_calls: Memo::new(move |_| {
@@ -190,12 +204,12 @@ pub fn App() -> impl IntoView {
         }),
         call_activity,
         threads: RwSignal::new(vec![]),
-        picked: RwSignal::new(Default::default()),
         deleted: RwSignal::new(Default::default()),
         older_changed: RwSignal::new(None),
         hidden: RwSignal::new(hidden::load()),
         kept: RwSignal::new(hidden::load_kept()),
         folders: folder_list,
+        folder_edits,
         sections: Memo::new(move |_| snap.with(|s| folder_list.with(|f| folders::arrange(&s.sections, f)))),
         org_now: Memo::new(move |_| {
             let chosen = org.get();
@@ -219,7 +233,13 @@ pub fn App() -> impl IntoView {
         plugin_stream: RwSignal::new(Vec::new()),
         plugins_known: RwSignal::new(!live),
         offers: RwSignal::new(vec![]),
-    };
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoView {
+    let live = bridge::available();
+    let c = new_ctx(live, window_width(), js_sys::Date::now());
     provide_context(c);
     apply_settings(&c.settings.get_untracked());
     // Preferences: save, apply the language, time format and theme, and pass them to the backend.
@@ -234,9 +254,16 @@ pub fn App() -> impl IntoView {
             });
         }
     });
-    set_interval(move || c.now.set(js_sys::Date::now()), Duration::from_secs(1));
-    set_interval(move || voice::tick(c), Duration::from_millis(100));
-    // A notification pause ends by itself: Telemost says nothing then.
+    let visible = timers::visibility(c);
+    timers::visual_interval(
+        move || visible.get(),
+        Duration::from_secs(1),
+        move || c.now.set(js_sys::Date::now()),
+    );
+    typing::watch(c.typing, visible);
+    voice::watch(c, visible);
+    // Clear the displayed pause when it ends. The backend checks the deadline independently
+    // when delivering notifications, including while the window is hidden.
     Effect::new(move |_| {
         let now = (c.now.get() * 1000.0) as Timestamp;
         if c.snap.with_untracked(|s| s.paused.is_some_and(|p| !p.active_at(now))) {
@@ -248,21 +275,24 @@ pub fn App() -> impl IntoView {
                 {
                     u.availability = Availability::Default;
                 }
+                // A poll asked before does not bring the pause back.
+                ops::status_ended(me);
             });
         }
     });
-    // Colleagues' presence: the subscription lives 10 minutes and is renewed a minute before it
-    // ends; meanwhile changes come as pushes. Leaving is not pushed: a person whose last
-    // `Heartbeat` is too old turns gray locally.
+    // Colleagues' presence: polled, and changes come as pushes meanwhile. Leaving is not pushed: a
+    // person whose last `Heartbeat` is too old turns gray locally.
     set_interval(
         move || {
             if c.phase.get_untracked() == Phase::Ready {
                 ops::refresh_presence(c)
             }
         },
-        Duration::from_secs(9 * 60),
+        ops::PRESENCE_EVERY,
     );
     set_interval(move || ops::expire_presence(c), Duration::from_secs(60));
+    ops::watch_new_people(c);
+    ops::watch_new(c);
     set_interval(
         move || ops::call_activity::check_calls(c),
         ops::call_activity::CHECK_INTERVAL,
@@ -306,25 +336,9 @@ pub fn App() -> impl IntoView {
             return;
         }
         migrated.set_value(true);
-        let local = folders::take_local();
+        let local = folders::local();
         if !local.is_empty() {
-            ops::change_folders(c, move |list| {
-                for f in local {
-                    match list.iter_mut().find(|x| x.name == f.name) {
-                        Some(x) => {
-                            for id in f.chats {
-                                if !x.chats.contains(&id) {
-                                    x.chats.push(id);
-                                }
-                            }
-                        }
-                        None => list.push(folders::Folder {
-                            id: folders::new_id(list, ops::random_u64()),
-                            ..f
-                        }),
-                    }
-                }
-            });
+            ops::migrate_folders(c, local);
         }
     });
     // A hidden chat that got something new is an ordinary chat again.
@@ -606,7 +620,9 @@ pub fn App() -> impl IntoView {
         let target = e
             .target()
             .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok());
-        if target.is_none_or(|t| t.closest(".plugin-items").ok().flatten().is_none()) {
+        if c.ctx_menu.with_untracked(Option::is_some)
+            && target.is_none_or(|t| t.closest(".plugin-items").ok().flatten().is_none())
+        {
             c.ctx_menu.set(None);
         }
     });
@@ -625,7 +641,7 @@ pub fn App() -> impl IntoView {
     });
     scoped_window_listener(ev::focus, move |_| {
         ops::refresh_me(c);
-        ops::read_in_sight(c);
+        ops::read_end(c);
         ops::recount_soon(c);
     });
     scoped_window_listener(ev::resize, move |_| {
@@ -635,7 +651,7 @@ pub fn App() -> impl IntoView {
 
     if live {
         ops::subscribe(c);
-        spawn_local(async move { ops::apply_boot(c, bridge::bootstrap().await) });
+        ops::bootstrap(c, true);
     } else {
         #[cfg(feature = "demo")]
         show_demo(c);
@@ -652,7 +668,7 @@ pub fn App() -> impl IntoView {
             match phase {
             Phase::Ready => view! { <Workspace/> }.into_any(),
             Phase::Loading(text) => view! { <Splash text=text/> }.into_any(),
-            Phase::Login { reason } => view! { <LoginScreen reason=reason/> }.into_any(),
+            Phase::Login { reason, retry } => view! { <LoginScreen reason=reason can_retry=retry.is_some()/> }.into_any(),
             }
         }}
         <HoverTip/>
@@ -750,11 +766,13 @@ fn Splash(text: &'static str) -> impl IntoView {
 }
 
 #[component]
-fn LoginScreen(reason: Option<String>) -> impl IntoView {
+fn LoginScreen(reason: Option<String>, can_retry: bool) -> impl IntoView {
     let c = ctx();
     let start = move |_| {
-        c.phase.set(Phase::Loading(tr().finish_login));
-        spawn_local(async move { ops::apply_boot(c, bridge::login().await) });
+        if !matches!(c.phase.get_untracked(), Phase::Login { .. }) {
+            return;
+        }
+        ops::login(c);
     };
     view! {
         <div class="window center">
@@ -763,6 +781,9 @@ fn LoginScreen(reason: Option<String>) -> impl IntoView {
                 <h1>{tr().app_name}</h1>
                 <p class="login-sub">{tr().unofficial_client}</p>
                 {reason.map(|r| view! { <p class="login-error">{r}</p> })}
+                {can_retry.then(|| view! {
+                    <button class="btn login-retry" on:click=move |_| ops::bootstrap(c, false)>{tr().login_try_again}</button>
+                })}
                 <button class="login-btn" on:click=start>{tr().login_button}</button>
                 <p class="login-note">
                     {tr().login_note_password}

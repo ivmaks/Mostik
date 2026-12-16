@@ -1,5 +1,6 @@
 //! The message fields: the in-place editor of a message and the composer of a chat or thread.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use leptos::ev;
@@ -30,13 +31,9 @@ use super::state::{ctx, enter_sends};
 pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
     let c = ctx();
     // Mentions are edited by name and sent back as ids.
-    let (shown, named) = c.snap.with_untracked(|s| {
-        s.mention_names()
-            .with(|who| mostik_core::markup::ids_to_names(&msg.text, who))
-    });
-    c.picked
-        .update(|p| p.extend(named.into_iter().map(|(name, id)| (name, UserId(id)))));
-    let original = shown.trim().to_owned();
+    let base = ops::EditBase::new(c, msg.clone());
+    let shown = base.shown.clone();
+    let base = StoredValue::new(base);
     // The line may have been built again while the user was typing, or the user may have edited
     // another message meanwhile: go on with the draft of this message's editor.
     let key = DraftKey::Edit(msg.chat_id.clone(), msg.ts);
@@ -47,7 +44,20 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
     };
     let caret = caret.unwrap_or(utf16_len(&initial));
     let text = RwSignal::new(initial);
-    let busy = RwSignal::new(false);
+    // Of the message, not of this editor: one built again while an edit of it is on its way waits for that too,
+    // and then goes by the text saved.
+    let busy = Memo::new({
+        let key = (msg.chat_id.clone(), msg.ts);
+        move |_| c.saving_edits.with(|s| s.contains(&key))
+    });
+    let built_busy = busy.get_untracked();
+    Effect::new(move |was: Option<bool>| {
+        let now = busy.get();
+        if was.unwrap_or(built_busy) && !now {
+            base.update_value(|b| *b = b.clone().renewed(c));
+        }
+        now
+    });
     let area = NodeRef::<html::Div>::new();
     Effect::new({
         let key = key.clone();
@@ -104,33 +114,22 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
                 c.editing.set(None);
                 return c.confirm_delete.set(Some(msg.clone()));
             }
-            if t == original {
+            let base = base.get_value();
+            if base.unchanged(&t) {
                 return close();
             }
-            busy.set(true);
-            let m = msg.clone();
-            let key = (msg.chat_id.clone(), msg.ts);
+            let m = base.msg;
             let (close, edit_key) = (close.clone(), edit_key.clone());
             spawn_local(async move {
-                match ops::edit(c, m, t).await {
-                    // Only the editor that sent it closes: while the edit went, the user may have
-                    // closed it and opened another one, of this very message too. Its signals are
-                    // gone with it.
-                    Ok(()) if busy.try_get_untracked().is_some() => close(),
-                    // Its draft is saved, unless an editor of the message is open again and
-                    // keeps what is typed in it.
-                    Ok(())
-                        if !c
-                            .editing
-                            .with_untracked(|e| e.as_ref().is_some_and(|e| (&e.chat_id, e.ts) == (&key.0, key.1))) =>
-                    {
-                        drafts::drop_draft(c, &edit_key)
-                    }
-                    Ok(()) => {}
+                match ops::edit(c, m, t.clone()).await {
+                    // Only the editor that sent it closes, and not with more typed in it since: while the
+                    // edit went, the user may have closed it and opened another one, of this very message
+                    // too. Its signals are gone with it.
+                    Ok(()) if text.try_get_untracked().is_some_and(|now| now.trim() == t) => close(),
+                    // What was typed since, here or in an editor built again, stays to be saved.
+                    Ok(()) => drafts::edit_saved(c, &edit_key, &t),
                     Err(e) => ops::failed(c, tr().err_not_sent, e),
                 }
-                // Saved, the editor closes and its signals go.
-                busy.try_set(false);
             });
         }
     };
@@ -237,6 +236,10 @@ pub(super) fn Composer(#[prop(optional)] thread: bool) -> impl IntoView {
     }
 }
 
+fn command_running(running: RwSignal<HashSet<DraftKey>>, field: Memo<Option<DraftKey>>) -> Memo<bool> {
+    Memo::new(move |_| field.with(|key| key.as_ref().is_some_and(|k| running.with(|r| r.contains(k)))))
+}
+
 #[component]
 fn MessageField(thread: bool) -> impl IntoView {
     let c = ctx();
@@ -246,13 +249,6 @@ fn MessageField(thread: bool) -> impl IntoView {
         c.fields.try_update(|n| *n = n.wrapping_add(1));
     });
     let (draft, set_draft) = signal(String::new());
-    // The field a plugin command typed in it is running for: that field waits for it, not the
-    // field of another chat or thread this one moves to meanwhile.
-    let running: RwSignal<Vec<DraftKey>> = RwSignal::new(Vec::new());
-    let running_here = move || {
-        let here = DraftKey::field(c.current.get(), if thread { c.thread.get() } else { None });
-        running.with(|r| r.contains(&here))
-    };
     let area = NodeRef::<html::Div>::new();
     let parent = move || if thread { c.thread.get_untracked() } else { None };
     let suggestions: RwSignal<Vec<Suggestion>> = RwSignal::new(vec![]);
@@ -301,6 +297,7 @@ fn MessageField(thread: bool) -> impl IntoView {
             Some(DraftKey::Chat(chat))
         }
     });
+    let running_here = command_running(c.running_commands, field_key);
     let options = Memo::new(move |_| {
         field_key
             .get()
@@ -395,7 +392,7 @@ fn MessageField(thread: bool) -> impl IntoView {
     // An offered text goes after what the field has, never over it, and never as a command; the
     // offer is done then.
     let insert_offer = move |o: ops::Offer| {
-        if running_here() || offers_still.get_untracked() {
+        if running_here.get() || offers_still.get_untracked() {
             return;
         }
         let edited = field.edit(|el| {
@@ -445,14 +442,12 @@ fn MessageField(thread: bool) -> impl IntoView {
         let key = DraftKey::field(chat.clone(), thread_parent);
         // The message the field replies to goes with the command: it stays, for the answer to reply to it too.
         let quote = reply.get_untracked().map(|r| r.msg.clone());
-        running.update(|r| r.push(key.clone()));
+        c.running_commands.update(|r| {
+            r.insert(key.clone());
+        });
         spawn_local(async move {
             let result = bridge::run_plugin_command(&chat, thread_parent, &typed, quote).await;
-            running.try_update(|r| {
-                if let Some(i) = r.iter().position(|k| *k == key) {
-                    r.remove(i);
-                }
-            });
+            c.running_commands.try_update(|r| r.remove(&key));
             match result {
                 Ok(()) => clear_sent(&key, &chat, thread_parent, &typed),
                 Err(e) => ops::failed(c, tr().err_plugin_command, e),
@@ -462,7 +457,7 @@ fn MessageField(thread: bool) -> impl IntoView {
     let submit = move || {
         let typed = draft.get_untracked().trim().to_owned();
         let with_files = ops::has_attachments(c, &c.current.get_untracked(), parent());
-        if (typed.is_empty() && !with_files) || untrack(running_here) {
+        if (typed.is_empty() && !with_files) || running_here.get_untracked() {
             return;
         }
         // Telemost has no commands: any other `/text` goes as it is, and `//text` as `/text`. A
@@ -513,6 +508,7 @@ fn MessageField(thread: bool) -> impl IntoView {
         let Some(pick) = suggestions.with_untracked(|s| s.get(i).cloned()) else {
             return;
         };
+        let mut person = None;
         let picked = field.edit(|el| match pick {
             Suggestion::Emoji { glyph, code } => {
                 crate::emoji::remember(crate::emoji::Source::Text, glyph);
@@ -535,9 +531,7 @@ fn MessageField(thread: bool) -> impl IntoView {
             Suggestion::Person(_) | Suggestion::Channel(_) | Suggestion::All => {
                 let name = match pick {
                     Suggestion::Person(u) => {
-                        c.picked.update(|p| {
-                            p.insert(u.display_name.clone(), u.id);
-                        });
+                        person = Some((u.display_name.clone(), u.id));
                         u.display_name
                     }
                     Suggestion::Channel(n) => n,
@@ -549,6 +543,9 @@ fn MessageField(thread: bool) -> impl IntoView {
         });
         if let Some(text) = picked {
             remember(&text);
+            if let (Some((name, user)), Some(key)) = (person, field_key.get_untracked()) {
+                drafts::pick(c, &key, name, user);
+            }
             set_draft.set(text);
         }
         suggestions.set(vec![]);
@@ -601,6 +598,10 @@ fn MessageField(thread: bool) -> impl IntoView {
             {
                 let chat = c.current.get_untracked();
                 let tp = parent();
+                // Of a thread, among the replies it shows.
+                let thread_key = tp.map(|tp| (chat.clone(), tp));
+                let pages = thread_key.and_then(|key| c.thread_pages.with_untracked(|all| all.get(&key).cloned()));
+                let shown = |m: &Message| pages.as_ref().is_none_or(|p| p.shows(m.ts));
                 let last = c.snap.with_untracked(|s| {
                     // Not where Telemost does not let the user edit.
                     if !s.chat(&chat).is_none_or(|ch| ch.can(Right::EditMessage)) {
@@ -609,10 +610,11 @@ fn MessageField(thread: bool) -> impl IntoView {
                     s.messages
                         .iter()
                         .filter(|m| m.chat_id == chat && m.author == s.me && m.thread_parent == tp && m.editable())
+                        .filter(|m| shown(m))
                         .max_by_key(|m| m.ts)
                         .cloned()
                 });
-                if let Some(m) = last {
+                if let Some(m) = last.filter(|m| !ops::edit_saving(c, m)) {
                     ev.prevent_default();
                     c.editing_in_thread.set(thread);
                     c.editing.set(Some(m));
@@ -756,7 +758,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                             let (chat, thread_parent) = (c.current.get_untracked(), parent());
                             spawn_local(async move {
                                 match bridge::pick_files().await {
-                                    Ok(files) => ops::attach_files(c, chat, thread_parent, files),
+                                    Ok(picked) => ops::attach_picked(c, chat, thread_parent, picked),
                                     Err(e) => c.error.set(Some(e)),
                                 }
                             });
@@ -780,7 +782,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                             <Icon icon=I::Bookmark size=16/>
                         </button>
                     </Show>
-                    {move || running_here().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
+                    {move || running_here.get().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
                     // Follows the Enter choice in Preferences at once, not only in a field made after it.
                     <span class="composer-hint">{move || {
                         let enter_sends = c.settings.with(|s| s.enter_sends);
@@ -788,7 +790,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         if enter_sends { tr().hint_newline(&newline) } else { tr().hint_send(&send) }
                     }}</span>
                     <div class="spacer"></div>
-                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here() { "send-group empty" } else { "send-group" }>
+                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here.get() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
                     </div>
                 </div>
@@ -965,7 +967,7 @@ fn cards(files: Vec<bridge::PendingFile>) -> impl Iterator<Item = (bridge::Pendi
 #[component]
 fn FileThumb(file: bridge::PendingFile, thumb: bool) -> impl IntoView {
     let broken = RwSignal::new(false);
-    let url = format!("{}&size=thumb", bridge::local_file_url(&file));
+    let url = bridge::local_file_url(&file, Some("thumb"));
     move || {
         if thumb && !broken.get() {
             view! { <img class="file-thumb small" src=url.clone() alt="" decoding="async" on:error=move |_| broken.set(true)/> }.into_any()
@@ -978,6 +980,28 @@ fn FileThumb(file: bridge::PendingFile, thumb: bool) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_command_follows_its_draft_across_composer_rebuilds() {
+        Owner::new().with(|| {
+            let running = RwSignal::new(HashSet::new());
+            let field = |id: &str, parent| {
+                let key = DraftKey::field(ChatId(id.into()), parent);
+                command_running(running, Memo::new(move |_| Some(key.clone())))
+            };
+            let first = field("a", None);
+            let key = DraftKey::Chat(ChatId("a".into()));
+            assert!(!first.get());
+            running.set(HashSet::from([key]));
+            assert!(first.get());
+            assert!(!field("b", None).get());
+            assert!(!field("a", Some(42)).get());
+            let reopened = field("a", None);
+            assert!(reopened.get());
+            running.update(HashSet::clear);
+            assert!(!reopened.get());
+        });
+    }
 
     #[test]
     fn send_options_are_consumed_at_submit() {
@@ -1002,6 +1026,7 @@ mod tests {
     fn preview_budget_counts_only_small_images_and_keeps_all_cards() {
         let file = bridge::PendingFile {
             path: "a.png".into(),
+            source: None,
             name: "a.png".into(),
             size: 12,
             image: true,

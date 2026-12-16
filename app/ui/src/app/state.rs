@@ -1,7 +1,7 @@
 //! Window state shared by all components (`Ctx`) and the types it holds, with the helpers around
 //! it: the native menu check, the stored widths and drafts, the settings put on the document.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use leptos::ev;
 use leptos::prelude::*;
@@ -47,12 +47,18 @@ pub struct Ctx {
     pub live: bool,
     pub phase: RwSignal<Phase>,
     pub online: RwSignal<bool>,
-    /// `(chat, who, until when in ms)`.
-    pub typing: RwSignal<Vec<(ChatId, UserId, f64)>>,
+    pub(super) typing: super::typing::Typing,
     pub last_typing: RwSignal<f64>,
     pub exhausted: RwSignal<HashSet<ChatId>>,
     /// Chats an older history page is being loaded for.
     pub loading_older: RwSignal<std::collections::HashSet<ChatId>>,
+    /// Which replies of the threads opened are loaded, and which of them the pane shows.
+    pub thread_pages: RwSignal<HashMap<crate::ops::Thread, crate::ops::ThreadPages>>,
+    /// The open thread whose pane is to go to where it is to show ([`crate::ops::thread_spot`]), the
+    /// replies being there now.
+    pub thread_place: RwSignal<Option<crate::ops::Thread>>,
+    /// Where the new messages of the open chat and thread started, read since ([`crate::ops::new_mark`]).
+    pub fresh: RwSignal<HashMap<(ChatId, Option<Timestamp>), crate::ops::Mark>>,
     /// The stretch of history a jump to a date has opened in place of the latest messages.
     pub detached: RwSignal<Option<Detached>>,
     /// A newer page of the stretch is being loaded.
@@ -67,6 +73,8 @@ pub struct Ctx {
     /// Whether the edit was opened in the thread pane: a thread's parent shows both in the chat
     /// and on top of the pane, and only one of them opens the editor.
     pub editing_in_thread: RwSignal<bool>,
+    /// The messages whose edit is on its way ([`crate::ops::edit_saving`]).
+    pub saving_edits: RwSignal<HashSet<(ChatId, Timestamp)>>,
     pub confirm_delete: RwSignal<Option<Message>>,
     /// Channel the user is about to leave from the sidebar menu: waits for confirmation.
     pub confirm_leave: RwSignal<Option<ChatId>>,
@@ -121,6 +129,8 @@ pub struct Ctx {
     pub pending_files: RwSignal<std::collections::HashMap<Place, Vec<bridge::PendingFile>>>,
     /// One worker sends the text parts of each field in order, across composer rebuilds.
     pub sending: RwSignal<HashSet<super::drafts::DraftKey>>,
+    /// Plugin commands still running, even if their composer has been rebuilt.
+    pub running_commands: RwSignal<HashSet<super::drafts::DraftKey>>,
     /// Pending messages and failed sends, shown in the feed until they are sent.
     pub outbox: RwSignal<Vec<crate::ops::Outgoing>>,
     pub new_message: RwSignal<bool>,
@@ -148,7 +158,7 @@ pub struct Ctx {
     pub chat_drag: RwSignal<Option<ChatDrag>>,
     pub prefs: RwSignal<bool>,
     pub search: RwSignal<String>,
-    /// Ticks once a second, to expire "is typing…".
+    /// Time in ms for visible clocks and countdowns.
     pub now: RwSignal<f64>,
     /// The call window that is open now, shown at the bottom of the sidebar like a Slack huddle.
     pub call: RwSignal<Option<bridge::CallInfo>>,
@@ -159,9 +169,6 @@ pub struct Ctx {
     pub call_activity: RwSignal<std::collections::HashMap<ChatId, crate::ops::call_activity::CallActivity>>,
     /// Followed threads with their unread replies, newest first.
     pub threads: RwSignal<Vec<FollowedThread>>,
-    /// People picked from `@` suggestions or named in an edited message, by the name the
-    /// text shows: sending turns `@Name` into their `@<guid>` even when the name is not unique.
-    pub picked: RwSignal<std::collections::HashMap<String, UserId>>,
     /// The latest messages removed as deleted, so a deletion is counted once (see `ops::snapshot::remove`).
     pub deleted: RwSignal<VecDeque<(ChatId, Timestamp)>>,
     /// The latest message outside the loaded history of its chat that a push changed (an edit of
@@ -174,6 +181,7 @@ pub struct Ctx {
     pub kept: RwSignal<hidden::Kept>,
     /// Own sidebar sections: the Telemost chat folders of the current organization.
     pub folders: Memo<folders::Folders>,
+    pub(crate) folder_edits: RwSignal<crate::ops::FolderEdits>,
     /// The sidebar sections: the Telemost ones with the folders.
     pub sections: Memo<Vec<Section>>,
     /// The current organization (see `org::current_org`): what depends on it does not follow
@@ -366,10 +374,7 @@ pub(super) fn selected_in_message(ts: Timestamp) -> Option<String> {
 #[cfg(feature = "demo")]
 pub(super) fn show_demo(c: Ctx) {
     let mut demo = mostik_core::mock::demo((js_sys::Date::now() * 1000.0) as Timestamp);
-    if let Some(ch) = demo.chats.iter_mut().find(|ch| ch.id.0 == "dev") {
-        ch.unread = 0;
-        ch.mentions = 0;
-    }
+    demo.read_chat(&ChatId("dev".into()));
     c.snap.set(demo);
     c.phase.set(Phase::Ready);
     ops::load_threads(c);
@@ -542,8 +547,17 @@ impl ViewMode {
 #[derive(Clone, PartialEq)]
 pub enum Phase {
     Loading(&'static str),
-    Login { reason: Option<String> },
+    Login {
+        reason: Option<String>,
+        retry: Option<BootRetry>,
+    },
     Ready,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BootRetry {
+    Manual,
+    Automatic,
 }
 
 pub(super) fn ctx() -> Ctx {
@@ -561,6 +575,7 @@ pub(super) fn empty_snapshot() -> Snapshot {
         sections: vec![],
         messages: vec![],
         folders: vec![],
+        thread_mutings: Default::default(),
         paused: None,
     }
 }

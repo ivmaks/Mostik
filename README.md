@@ -1,11 +1,11 @@
 # Мостик: неофициальный клиент Телемост
 
-[![Последняя версия](https://img.shields.io/github/v/release/tsarev-i/Mostik?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F)](https://github.com/tsarev-i/Mostik/releases/latest)
-[![Лицензия MIT](https://img.shields.io/github/license/tsarev-i/Mostik?label=%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F)](LICENSE)
+[![Последняя версия](https://img.shields.io/github/v/release/mostik-dev/Mostik?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F)](https://github.com/mostik-dev/Mostik/releases/latest)
+[![Лицензия MIT](https://img.shields.io/github/license/mostik-dev/Mostik?label=%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F)](LICENSE)
 [![]()]()
-[![Скачать для Linux (AppImage)](https://img.shields.io/badge/Linux-AppImage-2ea44f?logo=linux&logoColor=white)](https://github.com/tsarev-i/Mostik/releases/latest/download/Mostik_linux_amd64.AppImage)
-[![Скачать для Windows (x64)](https://img.shields.io/badge/Windows-x64-2ea44f?logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGgxMXYxMUgwem0xMyAwaDExdjExSDEzek0wIDEzaDExdjExSDB6bTEzIDBoMTF2MTFIMTN6Ii8+PC9zdmc+)](https://github.com/tsarev-i/Mostik/releases/latest/download/Mostik_windows_x64-setup.exe)
-[![Скачать для macOS (Apple Silicon)](https://img.shields.io/badge/macOS-Apple%20Silicon-2ea44f?logo=apple&logoColor=white)](https://github.com/tsarev-i/Mostik/releases/latest/download/Mostik_macos_aarch64.dmg)
+[![Скачать для Linux (AppImage)](https://img.shields.io/badge/Linux-AppImage-2ea44f?logo=linux&logoColor=white)](https://github.com/mostik-dev/Mostik/releases/latest/download/Mostik_linux_amd64.AppImage)
+[![Скачать для Windows (x64)](https://img.shields.io/badge/Windows-x64-2ea44f?logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMGgxMXYxMUgwem0xMyAwaDExdjExSDEzek0wIDEzaDExdjExSDB6bTEzIDBoMTF2MTFIMTN6Ii8+PC9zdmc+)](https://github.com/mostik-dev/Mostik/releases/latest/download/Mostik_windows_x64-setup.exe)
+[![Скачать для macOS (Apple Silicon)](https://img.shields.io/badge/macOS-Apple%20Silicon-2ea44f?logo=apple&logoColor=white)](https://github.com/mostik-dev/Mostik/releases/latest/download/Mostik_macos_aarch64.dmg)
 
 > [!WARNING]
 > Мостик не связан с ООО «Яндекс» и не поддерживается им. Он работает через недокументированный
@@ -51,7 +51,7 @@
 Вход через Яндекс ID, в том числе корпоративный SSO, на странице Яндекса в окне приложения.
 Мостик хранит cookie сессии в системном хранилище паролей. На время созвона они попадают ещё
 в профиль окна созвона: на Linux он лежит в памяти (`$XDG_RUNTIME_DIR`) и удаляется вместе
-с созвоном, на Windows окно созвона приватное и ничего не пишет на диск. «Выйти» выходит
+с созвоном, на Windows и macOS окно созвона приватное и ничего не пишет на диск. «Выйти» выходит
 из Яндекс ID, как веб-версия Телемоста, и удаляет данные аккаунта с компьютера. Мостик обращается
 к серверам Яндекса, где представляется в `User-Agent` как `Mostik/<версия>`, и к релизам
 на GitHub, чтобы проверить обновления.
@@ -72,7 +72,7 @@ cargo install tauri-cli --version 2.12.4 --locked
 
 ```bash
 scripts/ui.sh serve                              # интерфейс в браузере на демо-данных: http://127.0.0.1:1420
-scripts/ui.sh build && cargo run -p mostik-app   # приложение
+cargo tauri dev --no-dev-server                  # приложение: сначала собирает интерфейс
 cargo tauri build                                # AppImage на Linux, установщик на Windows
 cargo tauri build --bundles app,dmg              # .app и DMG на macOS
 cargo test --workspace                           # тесты
@@ -97,7 +97,7 @@ cookie) пишется в отладочной сборке, а в релизн�
 
 ## Ошибки и предложения
 
-Пишите в [Issues](https://github.com/tsarev-i/Mostik/issues). Проще всего через «Сообщить об ошибке» в
+Пишите в [Issues](https://github.com/mostik-dev/Mostik/issues). Проще всего через «Сообщить об ошибке» в
 меню профиля (аватарка внизу левой панели): Мостик откроет на GitHub новый issue, в который уже вписаны
 версия Мостика и система, останется описать ошибку и шаги, после которых она появляется. Если пишете сами, приложите
 версию («О программе» в верхней панели) и систему.

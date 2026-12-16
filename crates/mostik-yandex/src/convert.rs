@@ -40,13 +40,7 @@ pub fn count32(x: u64) -> u32 {
 /// client, "Notes" by `mostik-selftest --notes-thread`); channels have no threads. Which chats
 /// have them is [`ChatId::has_threads`].
 pub fn thread_chat_id(chat_id: &str, ts: Timestamp) -> Option<String> {
-    if let Some(rest) = chat_id.strip_prefix("0/") {
-        let (ns, uuid) = rest.split_once('/')?;
-        return (!uuid.is_empty() && !uuid.contains('/')).then(|| format!("100/{ns}/{uuid}_{ts}"));
-    }
-    ChatId(chat_id.to_owned())
-        .is_personal()
-        .then(|| format!("110/0/{chat_id}_{ts}"))
+    ChatId(chat_id.to_owned()).thread_id(ts).map(|id| id.0)
 }
 
 /// Inverse of [`thread_chat_id`]: `(parent chat, time of the parent message)`.
@@ -215,6 +209,17 @@ fn reaction_authors(sm: &Value) -> Vec<User> {
     recent_reactions(sm)
         .take(MAX_RECENT_REACTIONS)
         .filter_map(|r| r.get("UserInfo").and_then(user_from))
+        .collect()
+}
+
+/// The server lists unread personal mentions separately on each chat and thread.
+fn mention_times(chat: &Value) -> std::collections::BTreeSet<Timestamp> {
+    chat.get("MentionTsMcs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(uint)
+        .filter(|ts| *ts > 0)
         .collect()
 }
 
@@ -447,6 +452,12 @@ fn parse_server_message(sm: &Value, chat_hint: Option<&str>, me: Option<&UserId>
         } else {
             String::new()
         },
+        // ParticipantsChangedDiff also contributes names to mentioned_users, but never a mention.
+        personal_mention: me.is_some_and(|me| {
+            sm.get("MentionedUsers")
+                .and_then(Value::as_array)
+                .is_some_and(|users| users.iter().any(|u| s(u, &["Guid"]) == Some(me.0.as_str())))
+        }),
         thread_parent: parent,
         edited: info.get("LastEditTimestamp").is_some(),
         important: plain.get("IsImportant").and_then(Value::as_bool).unwrap_or(false),
@@ -550,6 +561,7 @@ fn system_note(chat: &str, ts: Timestamp, info: &Value) -> Message {
         call: None,
         system: None,
         media: None,
+        personal_mention: false,
         reads: None,
     }
 }
@@ -608,7 +620,7 @@ fn chat_note(sm: &Value) -> Option<Message> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ringing {
     /// The call rings; it repeats every 5 s.
-    Incoming { id: String },
+    Incoming { id: String, meeting_id: String },
     /// It stopped ringing: the caller hung up, someone answered (maybe on another device), or
     /// nobody did in time.
     Ended { id: String },
@@ -619,7 +631,10 @@ pub fn ringing(body: &Value) -> Option<Ringing> {
     let calling = sm.pointer("/ClientMessage/MeetingCallingMessage")?;
     let id = s(calling, &["RingingId"])?.to_owned();
     if calling.get("IncomingCall").is_some() {
-        Some(Ringing::Incoming { id })
+        Some(Ringing::Incoming {
+            id,
+            meeting_id: s(calling, &["IncomingCall", "MeetingInfo", "MeetingId"])?.to_owned(),
+        })
     } else if calling.get("RingingEnded").is_some() {
         Some(Ringing::Ended { id })
     } else {
@@ -636,7 +651,7 @@ pub fn meeting_url(id: &str) -> String {
     }
 }
 
-/// The bare meeting number of a `MeetingId` or a meeting link: the inverse of [`meeting_url`].
+/// The meeting number for comparing identifiers and links that refer to the same room.
 pub fn meeting_id(meeting: &str) -> String {
     reqwest::Url::parse(meeting)
         .ok()
@@ -705,11 +720,43 @@ pub fn record_times(v: &Value) -> Vec<Timestamp> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| {
-            let sm = item.get("ServerMessage").unwrap_or(item);
-            n(sm, &["ServerMessageInfo", "Timestamp"]).or_else(|| n(sm, &["ClientMessage", "Plain", "Timestamp"]))
-        })
+        .filter_map(|item| record_time(item.get("ServerMessage").unwrap_or(item)))
         .collect()
+}
+
+fn record_time(sm: &Value) -> Option<Timestamp> {
+    n(sm, &["ServerMessageInfo", "Timestamp"]).or_else(|| n(sm, &["ClientMessage", "Plain", "Timestamp"]))
+}
+
+/// Whether record `item` of a `history` page is one of thread `thread`, as [`from_history`] reads it: a
+/// reply, a deleted one, or a message of a kind the feed does not show. A record that names another
+/// chat is not, nor one with no time or with no message in it (only how it notifies, say): passed
+/// over, it would read as a reply gone.
+pub fn is_thread_record(item: &Value, thread: &str) -> bool {
+    let sm = item.get("ServerMessage").unwrap_or(item);
+    let Some(kinds) = sm.get("ClientMessage").and_then(Value::as_object) else {
+        return false;
+    };
+    // The chats the record is of, whether the parser gets to them or not; not those of the messages
+    // it forwards or quotes.
+    let ringing = sm.pointer("/ClientMessage/MeetingCallingMessage/IncomingCall/MeetingInfo/ChatId");
+    let mut owners = kinds.values().filter_map(|kind| kind.get("ChatId")).chain(ringing);
+    if !owners.all(|chat| chat.as_str() == Some(thread)) {
+        return false;
+    }
+    let here = |chat_id: &ChatId, parent: Option<Timestamp>| {
+        // Telemost's notes name the thread's chat itself.
+        (parent.is_none() && chat_id.0 == thread)
+            || thread_parent(thread).is_some_and(|(chat, ts)| chat_id.0 == chat && parent == Some(ts))
+    };
+    let known = match parse_server_message(sm, Some(thread), None) {
+        Parsed::Message(m) => here(&m.chat_id, m.thread_parent),
+        Parsed::Deleted {
+            chat_id, thread_parent, ..
+        } => here(&chat_id, thread_parent),
+        Parsed::Skip => kinds.iter().any(|(kind, v)| kind.ends_with("Message") && v.is_object()),
+    };
+    known && record_time(sm).is_some_and(|ts| ts > 0)
 }
 
 /// The time of the oldest record of a `history` page (see [`record_times`]).
@@ -763,16 +810,20 @@ pub fn from_history(v: &Value, me: Option<&UserId>) -> HistoryData {
             .unwrap_or(0)
             .saturating_sub(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0));
         let kind = chat_kind(id, me, info.get("IsPublic").and_then(Value::as_bool).unwrap_or(false));
+        let personal_mentions = mention_times(chat);
         out.chats.push(Chat {
             name: s(info, &["Name"]).unwrap_or_default().to_owned(),
             description: s(info, &["Description"]).filter(|d| !d.is_empty()).map(str::to_owned),
             member_count: count32(n(info, &["MemberCount"]).unwrap_or(0)),
             unread: count32(unread.min(999)),
+            mentions: personal_mentions.len() as u32,
+            personal_mentions,
             muted: chat.get("Muted").and_then(Value::as_bool).unwrap_or(false),
             last_ts,
             peer_seen_ts: n(chat, &["LastSeenTsMcs"]).unwrap_or(0),
             last_seq: n(chat, &["LastSeqNo"]).unwrap_or(0),
             seen_seq: Some(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0)),
+            seen_ts: n(chat, &["LastSeenByMeTsMcs"]).unwrap_or(0),
             pinned: n(chat, &["PinnedMessageInfo", "PinnedMessageTs"]).filter(|ts| *ts > 0),
             organizations: info
                 .get("OrganizationIds")
@@ -836,6 +887,18 @@ pub fn search_messages(v: &Value, me: Option<&UserId>) -> (Vec<Message>, Vec<Use
     (out, users.into_values().collect())
 }
 
+/// How many messages chat `chat` of a `history` answer has without the deleted ones, by its counters.
+fn undeleted(chat: &Value) -> Option<u64> {
+    let total = n(chat, &["Counters", "TotalMessageCount"])?;
+    Some(total.saturating_sub(n(chat, &["Counters", "HiddenMessageCount"]).unwrap_or(0)))
+}
+
+/// How many replies the thread of a `history` page has in all, without the deleted ones. None with no
+/// counters of its chat: the number of its last reply counts the deleted ones too.
+pub fn thread_total(v: &Value) -> Option<u32> {
+    undeleted(v.pointer("/Chats/0")?).map(count32)
+}
+
 /// Followed threads from `history` with `Threads: true`: every item is a thread chat
 /// (`100/<ns>/<uuid>_<ts>`) with its `ThreadParentMessage` and read counters. Returns the
 /// threads, newest reply first, and the people they mention.
@@ -862,8 +925,7 @@ pub fn followed_threads(v: &Value, me: Option<&UserId>) -> (Vec<FollowedThread>,
         // `ThreadState` counts the deleted replies too; the thread chat's counters tell them
         // apart. A thread whose replies are all deleted stays, with none: Telemost still has the
         // user follow it ([`FollowedThread::has_replies`]).
-        let replies = n(chat, &["Counters", "TotalMessageCount"])
-            .map(|total| total.saturating_sub(n(chat, &["Counters", "HiddenMessageCount"]).unwrap_or(0)));
+        let replies = undeleted(chat);
         if let Some(replies) = replies {
             parent
                 .thread
@@ -877,10 +939,13 @@ pub fn followed_threads(v: &Value, me: Option<&UserId>) -> (Vec<FollowedThread>,
         let last_seq = n(chat, &["LastSeqNo"]).unwrap_or(0);
         let unread = last_seq.saturating_sub(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0));
         out.push(FollowedThread {
+            level: NotifyLevel::from_flags(chat["Muted"].as_bool().unwrap_or(false), false),
+            personal_mentions: mention_times(chat),
             unread: count32(replies.map_or(unread, |r| unread.min(r))),
             last_ts: n(chat, &["LastTsMcs"]).unwrap_or(parent_ts),
             last_seq,
             seen_seq: Some(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0)),
+            seen_ts: n(chat, &["LastSeenByMeTsMcs"]).unwrap_or(0),
             parent: *parent,
         });
     }
@@ -911,12 +976,15 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
         return Some(LiveEvent::Online { user: from? });
     }
     if let Some(us) = cm.get("UserStatus") {
-        let (availability, status) = user_status(us);
+        let (availability, status) = user_status(us, sm, crate::clock::now_mcs())?;
         return Some(LiveEvent::Status(PresenceInfo {
             user: from?,
-            online: None,
+            heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
             availability,
             status,
+            status_unknown: false,
+            heartbeat_unknown: false,
         }));
     }
     if let Some(r) = cm.get("Reaction") {
@@ -1047,12 +1115,14 @@ fn state_sync(sync: &Value) -> Option<LiveEvent> {
         }),
         // `{meeting_id, chat_id, create_timestamp, participants_count, max_participants_count,
         // status, version}`, for every chat the user is in, whether or not they are in the call.
+        // The version is an ordering value. Keep the whole integer without assuming a time unit.
         "meeting_updated" => Some(LiveEvent::Meeting(Meeting {
             chat_id: chat_id()?,
             url: meeting_url(s(d, &["meeting_id"])?),
             started: n(d, &["create_timestamp"])?,
             participants: count32(n(d, &["participants_count"]).unwrap_or(0)),
             ended: n(d, &["status"]) == Some(2),
+            version: d["version"].as_u64(),
         })),
         "user_bucket" => {
             let value = &d["bucket_value"];
@@ -1215,23 +1285,38 @@ pub fn snapshot(me: User, organization: String, mut data: HistoryData) -> Snapsh
         ],
         messages: data.messages,
         folders: vec![],
+        thread_mutings: Default::default(),
         paused: None,
     }
 }
 
 /// `UserStatus` → availability and custom status (emoji and text).
-fn user_status(v: &Value) -> (Availability, Option<CustomStatus>) {
+fn user_status(v: &Value, message: &Value, now: Timestamp) -> Option<(Availability, Option<CustomStatus>)> {
     let availability = Availability::from_code(n(v, &["Availability"]).unwrap_or(0));
+    // A subscription can replay an old message. Duration starts at the server timestamp.
+    let mut until = n(v, &["Duration"]).filter(|&d| d > 0).and_then(|d| {
+        let sent = n(message, &["ServerMessageInfo", "Timestamp"])?;
+        sent.checked_add(d.checked_mul(1_000_000)?)
+            .filter(|&t| t <= MAX_SAFE_INTEGER)
+    });
+    if availability == Availability::DoNotDisturb {
+        if until.is_some_and(|t| t <= now) {
+            return None;
+        }
+        // This duration belongs to the pause. The status's own deadline is unknown.
+        until = None;
+    }
     let status = v.get("CustomStatus").and_then(|c| {
         let emoji = s(c, &["Emoji"]).unwrap_or_default().to_owned();
         let text = s(c, &["Text"]).unwrap_or_default().to_owned();
         (!emoji.is_empty() || !text.is_empty()).then_some(CustomStatus {
+            until,
             emoji,
             text,
             in_meeting: is_meeting_status(v),
         })
     });
-    (availability, status)
+    Some((availability, status))
 }
 
 /// Whether a `UserStatus` is the "In meeting" status that Telemost itself sets for the time of a
@@ -1256,33 +1341,34 @@ pub fn own_user_status<'a>(v: &'a Value, me: &UserId) -> Option<&'a Value> {
 
 /// Statuses from the `subscribe` response with `MessageBodyTypes: [26]`.
 pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
+    let now = n(v, &["CurrentTime"]).unwrap_or_else(crate::clock::now_mcs);
     v.get("LastMessages")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let user = UserId(s(m, &["ServerMessageInfo", "From", "Guid"])?.to_owned());
-            let (availability, status) = user_status(m.pointer("/ClientMessage/UserStatus").unwrap_or(&Value::Null));
+            let (availability, status) =
+                user_status(m.pointer("/ClientMessage/UserStatus").unwrap_or(&Value::Null), m, now)?;
             Some(PresenceInfo {
                 user,
-                online: None,
+                heartbeat_ago_ms: None,
+                heartbeat_at_ms: None,
                 availability,
                 status,
+                status_unknown: false,
+                heartbeat_unknown: false,
             })
         })
         .collect()
 }
 
-/// How many microseconds after the last `Heartbeat` a person counts as online. Other clients
-/// (web, mobile, background tabs) send it less often than once a minute, so a short window makes
-/// the dot blink between pushes; 10 minutes covers their interval.
-const ONLINE_WINDOW_MCS: u64 = 10 * 60 * 1_000_000;
-
-/// "Online" from the `subscribe` response with `MessageBodyType: 2` (last `Heartbeat` and `CurrentTime`).
-pub fn online_from_heartbeat(v: &Value) -> Option<bool> {
+/// How many milliseconds ago the last `Heartbeat` was, from the `subscribe` response with
+/// `MessageBodyType: 2` (`LastMessage` and `CurrentTime`).
+pub fn heartbeat_ago_ms(v: &Value) -> Option<u64> {
     let last = n(v, &["LastMessage", "ServerMessageInfo", "Timestamp"])?;
     let now = n(v, &["CurrentTime"])?;
-    Some(now.saturating_sub(last) < ONLINE_WINDOW_MCS)
+    Some(now.saturating_sub(last) / 1000)
 }
 
 /// `get_users_data` answers about at most this many people: the rest of a longer list is
@@ -1518,7 +1604,9 @@ pub fn apply_buckets(snapshot: &mut Snapshot, buckets: &Value) {
     snapshot.paused = value("status").and_then(pause);
     if let Some(mutings) = value("chat_mutings") {
         for (id, level) in chat_mutings(mutings) {
-            if let Some(ch) = snapshot.chats.iter_mut().find(|ch| ch.id == id) {
+            if id.is_thread() {
+                snapshot.thread_mutings.insert(id, level);
+            } else if let Some(ch) = snapshot.chats.iter_mut().find(|ch| ch.id == id) {
                 ch.set_notify_level(level);
             }
         }
@@ -1582,7 +1670,8 @@ mod tests {
     #[test]
     fn followed_threads_with_unread() {
         let v = json!({"Chats": [
-            {"ChatId": "100/0/abc_42", "LastSeqNo": 5, "LastSeenByMeSeqNo": 3, "LastTsMcs": 90,
+            {"ChatId": "100/0/abc_42", "LastSeqNo": 5, "LastSeenByMeSeqNo": 3, "LastSeenByMeTsMcs": 70, "LastTsMcs": 90,
+             "Muted": true, "MentionTsMcs": [80,80],
              "ThreadParentMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/abc", "Text": {"MessageText": "plan"}}},
                 "ServerMessageInfo": {"Timestamp": 42, "From": {"Guid": "u1", "DisplayName": "Anna"},
                     "ThreadState": {"LastSeqNo": 5, "LastTsMcs": 90}}}},
@@ -1607,6 +1696,11 @@ mod tests {
             ("0/0/abc", 42, "plan")
         );
         assert_eq!((t.unread, t.last_ts, t.last_seq), (2, 90, 5));
+        assert_eq!((t.seen_seq, t.seen_ts), (Some(3), 70));
+        assert_eq!(t.level, NotifyLevel::Mentions);
+        assert_eq!(t.personal_mentions, [80].into());
+        assert_eq!(threads[0].level, NotifyLevel::All);
+        assert!(threads[0].personal_mentions.is_empty());
         assert_eq!(t.parent.thread.as_ref().map(|t| t.reply_count), Some(5));
         assert_eq!(users.len(), 2);
         let me = UserId("me".into());
@@ -1648,6 +1742,16 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [(1, Some(0), 0, false), (2, Some(2), 2, true)]);
+        // A page of one thread says the same; with no counters, nothing: the number of the last
+        // reply counts the deleted ones.
+        let page = |chat: Value| thread_total(&json!({ "Chats": [chat] }));
+        assert_eq!(page(thread("100/0/abc_2", 2, 60, 0, 60, 1)), Some(59));
+        assert_eq!(page(json!({"ChatId": "100/0/abc_2", "LastSeqNo": 60})), None);
+        assert_eq!(
+            page(json!({"ChatId": "100/0/abc_2", "LastSeqNo": 60, "Counters": {}})),
+            None
+        );
+        assert_eq!(thread_total(&json!({"Chats": []})), None);
     }
 
     /// Threads of a direct chat, as the web client showed them on 2026-11-27: the thread chat is
@@ -1782,7 +1886,7 @@ mod tests {
     }
 
     #[test]
-    fn a_meeting_has_one_bare_id_whichever_way_it_is_named() {
+    fn links_and_numbers_of_one_meeting_compare_equal() {
         for meeting in [
             "123",
             "https://telemost.360.yandex.ru/j/123",
@@ -1973,7 +2077,10 @@ mod tests {
         for (silent, sent) in [(false, 150), (true, 5_000_150)] {
             assert_eq!(
                 ringing(&ring(silent, sent)),
-                Some(Ringing::Incoming { id: "r1".into() })
+                Some(Ringing::Incoming {
+                    id: "r1".into(),
+                    meeting_id: url.into(),
+                })
             );
             match from_push(&ring(silent, sent), Some(&UserId("aa".into()))) {
                 Some(LiveEvent::Upsert { message, author, .. }) => {
@@ -1986,6 +2093,15 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        let mut incoming = ring(false, 150);
+        incoming["ClientMessage"]["MeetingCallingMessage"]["IncomingCall"]["MeetingInfo"]["MeetingId"] = json!("42");
+        assert_eq!(
+            ringing(&incoming),
+            Some(Ringing::Incoming {
+                id: "r1".into(),
+                meeting_id: "42".into(),
+            })
+        );
         let ended = json!({"ClientMessage": {"NotificationBehaviour": 2, "SystemMessage": {"ChatId": chat,
                 "IncrementUnreadCounter": true, "PayloadId": "p",
                 "PersonalMeetingEndedMessage": {"CallType": 1, "MeetingId": url, "Reason": 3}}},
@@ -2102,10 +2218,19 @@ mod tests {
 
     #[test]
     fn meeting_status_is_marked() {
-        let (_, st) =
-            user_status(&json!({"CustomStatus": {"Emoji": "📞", "Text": "На встрече", "IconName": "telemost"}}));
+        let (_, st) = user_status(
+            &json!({"CustomStatus": {"Emoji": "📞", "Text": "На встрече", "IconName": "telemost"}}),
+            &Value::Null,
+            0,
+        )
+        .unwrap();
         assert!(st.unwrap().in_meeting);
-        let (_, st) = user_status(&json!({"CustomStatus": {"Emoji": "🏖", "Text": "Vacation"}}));
+        let (_, st) = user_status(
+            &json!({"CustomStatus": {"Emoji": "🏖", "Text": "Vacation"}}),
+            &Value::Null,
+            0,
+        )
+        .unwrap();
         assert!(!st.unwrap().in_meeting);
     }
 
@@ -2323,7 +2448,7 @@ mod tests {
         let v = json!({"Chats": [{
             "ChatId": "0/0/abc",
             "ChatInfo": {"Name": "dev", "IsPublic": false, "MemberCount": 19, "Description": ""},
-            "LastSeqNo": 10, "LastSeenByMeSeqNo": 7, "Muted": true, "LastTsMcs": 5,
+            "LastSeqNo": 10, "LastSeenByMeSeqNo": 7, "LastSeenByMeTsMcs": 4, "Muted": true, "LastTsMcs": 5,
             "Messages": [
                 {"ServerMessage": {"ClientMessage": {"SystemMessage": {"ChatId": "0/0/abc"}},
                   "ServerMessageInfo": {"Timestamp": 1, "From": {"Guid": "u0"}}}},
@@ -2342,6 +2467,7 @@ mod tests {
         assert_eq!(d.chats.len(), 1);
         let ch = &d.chats[0];
         assert_eq!((ch.unread, ch.member_count, ch.muted, ch.last_ts), (3, 19, true, 9));
+        assert_eq!((ch.seen_seq, ch.seen_ts), (Some(7), 4));
         assert_eq!(ch.description, None);
         assert_eq!(
             d.messages.len(),
@@ -2661,10 +2787,12 @@ mod tests {
             (Availability::Default, Availability::Away)
         );
         let hb = |ago: u64| json!({"CurrentTime": 10_000_000_000u64, "LastMessage": {"ServerMessageInfo": {"Timestamp": 10_000_000_000u64 - ago}}});
-        assert_eq!(online_from_heartbeat(&hb(60_000_000)), Some(true));
-        assert_eq!(online_from_heartbeat(&hb(5 * 60_000_000)), Some(true));
-        assert_eq!(online_from_heartbeat(&hb(15 * 60_000_000)), Some(false));
-        assert_eq!(online_from_heartbeat(&json!({})), None);
+        assert_eq!(heartbeat_ago_ms(&hb(60_000_000)), Some(60_000));
+        // Nothing heard from this person yet: no `LastMessage`.
+        assert_eq!(
+            heartbeat_ago_ms(&json!({"CurrentTime": 1, "HeartbeatAccessGranted": true})),
+            None
+        );
     }
 
     #[test]
@@ -2715,6 +2843,77 @@ mod tests {
         // An organization without folders yet.
         put_chat_folders(&mut value, "7", &new[..1]);
         assert_eq!(value["7"]["custom_folders"][0]["name"], "New");
+    }
+
+    #[test]
+    fn only_a_mentioned_users_entry_for_me_marks_a_live_personal_mention() {
+        let me = UserId("me".into());
+        let mut sm = json!({
+            "ClientMessage":{"Plain":{"ChatId":"0/0/c","Text":{"MessageText":"@Ivan Petrov"}}},
+            "ServerMessageInfo":{"From":{"Guid":"anna"},"Timestamp":7}
+        });
+        let personal = |sm: &Value| {
+            let Some(LiveEvent::Upsert { message, .. }) = from_push(sm, Some(&me)) else {
+                panic!()
+            };
+            message.personal_mention
+        };
+        assert!(!personal(&sm));
+        sm["MentionedUsers"] = json!([{"Guid":"other","DisplayName":"Ivan Petrov"}]);
+        assert!(!personal(&sm));
+        sm["ClientMessage"]["Plain"]["Text"]["MessageText"] = json!("@all");
+        assert!(!personal(&sm));
+        sm["ClientMessage"]["Plain"]["Text"]["MessageText"] = json!("@all and @me");
+        sm["MentionedUsers"] = json!([{"Guid":"other"},{"Guid":"me"}]);
+        assert!(personal(&sm));
+        sm["ClientMessage"]["Plain"]["ChatId"] = json!("100/0/c_3");
+        assert!(personal(&sm));
+        sm["MentionedUsers"] = json!([]);
+        sm["ClientMessage"]["SystemMessage"] = json!({"ParticipantsChangedDiff":{"AddedUsers":[{"Guid":"me"}]}});
+        assert_eq!(mentioned_users(&sm)[0].id, me);
+        assert!(!personal(&sm));
+    }
+
+    #[test]
+    fn history_and_web_mutes_apply_to_direct_chats_and_folder_members() {
+        let me = User::named(UserId("me".into()), "Me");
+        let history = json!({"Chats": [
+            {"ChatId": "me_anna", "LastSeqNo": 5, "LastSeenByMeSeqNo": 2, "Muted": true},
+            {"ChatId": "me_boris", "LastSeqNo": 1},
+            {"ChatId": "1/0/news", "LastSeqNo": 2, "MentionTsMcs": [7, 7], "Messages": [
+                {"ServerMessage": {
+                    "ClientMessage": {"Plain": {"ChatId": "1/0/news", "Text": {"MessageText": "@all news"}}},
+                    "ServerMessageInfo": {"Timestamp": 9, "SeqNo": 2, "From": {"Guid": "anna"}}
+                }}
+            ]}
+        ]});
+        let data = from_history(&history, Some(&me.id));
+        let mut snap = snapshot(me, "org".into(), data);
+        let buckets = json!({"data": {"buckets": [
+            {"bucket_name": "folders", "bucket_value": {"42": {"custom_folders": [
+                {"id": "work", "included_chat_ids": ["me_boris", "1/0/news"]}
+            ]}}},
+            {"bucket_name": "chat_mutings", "bucket_value": {
+                "me_boris": {"mute": true}, "1/0/news": {"mute": true},
+                "110/0/me_boris_42": {"mute": true, "mute_mentions": true}
+            }}
+        ]}});
+        apply_buckets(&mut snap, &buckets);
+        assert_eq!(snap.folders[0].chats.len(), 2);
+        assert_eq!(
+            snap.thread_mutings[&ChatId("110/0/me_boris_42".into())],
+            NotifyLevel::Nothing
+        );
+        for ch in &snap.chats {
+            assert_eq!(ch.notify_level(), NotifyLevel::Mentions);
+            assert_eq!(ch.unread_muted(), ch.id.is_personal());
+        }
+        let channel = ChatId("1/0/news".into());
+        // The list identifies a personal mention older than the one loaded message, an @all.
+        assert_eq!(snap.chat(&channel).unwrap().mentions, 1);
+        let count = snap.count_unread(&channel, &[]).unwrap();
+        assert_eq!((count.unread, count.mentions, count.personal_mentions.len()), (2, 2, 1));
+        assert_eq!(snap.unread_badge(), (UnreadBadge::Mention, 1));
     }
 
     #[test]
@@ -2894,6 +3093,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_replayed_pause_expires_even_without_a_custom_status() {
+        let mut msg = json!({"ClientMessage": {"UserStatus": {
+            "Availability": 3, "Duration": 60, "CustomStatus": {"Text": "Vacation"}
+        }}, "ServerMessageInfo": {"From": {"Guid": "me"}, "Timestamp": 100_000_000}});
+        let poll =
+            |msg: &Value, now: Timestamp| statuses_from_subscribe(&json!({"CurrentTime": now, "LastMessages": [msg]}));
+        let active = poll(&msg, 159_999_999);
+        assert_eq!(active[0].availability, Availability::DoNotDisturb);
+        assert_eq!(active[0].status.as_ref().unwrap().until, None);
+        assert!(poll(&msg, 160_000_000).is_empty());
+        assert_eq!(from_push(&msg, None), None);
+        msg["ClientMessage"]["UserStatus"]
+            .as_object_mut()
+            .unwrap()
+            .remove("CustomStatus");
+        assert!(poll(&msg, 160_000_000).is_empty());
+        msg["ClientMessage"]["UserStatus"]["Duration"] = json!(0);
+        assert_eq!(poll(&msg, 160_000_000)[0].availability, Availability::DoNotDisturb);
+    }
+
+    #[test]
+    fn timed_status_has_the_same_deadline_on_push_and_subscription() {
+        let mut msg = json!({"ClientMessage": {"UserStatus": {"Duration": 60, "CustomStatus": {"Text": "Lunch"}}},
+            "ServerMessageInfo": {"From": {"Guid": "me"}, "Timestamp": 100_000_000}});
+        let Some(LiveEvent::Status(p)) = from_push(&msg, None) else {
+            panic!()
+        };
+        assert_eq!(p.status.unwrap().until, Some(160_000_000));
+        let deadline = |m: &Value| {
+            statuses_from_subscribe(&json!({"LastMessages": [m]}))[0]
+                .status
+                .as_ref()
+                .unwrap()
+                .until
+        };
+        assert_eq!(deadline(&msg), Some(160_000_000));
+        msg["ClientMessage"]["UserStatus"]["Duration"] = json!(0);
+        assert_eq!(deadline(&msg), None);
+        msg["ClientMessage"]["UserStatus"]["Duration"] = json!(MAX_SAFE_INTEGER);
+        assert_eq!(deadline(&msg), None);
+    }
+
     /// A `StateSync` push the way the JSON one carries it: `Data` in base64.
     fn sync_push(data: Value) -> Value {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3022,30 +3264,39 @@ mod tests {
                 chats: vec![ChatId("0/0/b".into())]
             })
         );
-        let meeting = |status: u64, count: u64| {
-            sync_push(json!({"type": "meeting_updated", "data": {
+        let meeting = |status: u64, count: u64, version: u64| {
+            json!({"type": "meeting_updated", "data": {
                 "meeting_id": "https://telemost.360.yandex.ru/j/555", "chat_id": "0/58/g1",
                 "create_timestamp": 1_000, "participants_count": count, "max_participants_count": 300,
-                "status": status, "version": 2_000}}))
+                "status": status, "version": version}})
         };
+        let version = MAX_SAFE_INTEGER + 1;
         let going = Meeting {
             chat_id: ChatId("0/58/g1".into()),
             url: "https://telemost.360.yandex.ru/j/555".into(),
             started: 1_000,
             participants: 3,
             ended: false,
+            version: Some(version),
         };
         assert_eq!(
-            from_push(&meeting(1, 3), Some(&me)),
+            from_push(&sync_push(meeting(1, 3, version)), Some(&me)),
             Some(LiveEvent::Meeting(going.clone()))
         );
         assert_eq!(
-            from_push(&meeting(2, 0), Some(&me)),
+            from_push(&sync_push(meeting(2, 0, version + 1)), Some(&me)),
             Some(LiveEvent::Meeting(Meeting {
                 participants: 0,
                 ended: true,
-                ..going
+                version: Some(version + 1),
+                ..going.clone()
             }))
+        );
+        let mut unversioned = meeting(1, 3, version);
+        unversioned["data"].as_object_mut().unwrap().remove("version");
+        assert_eq!(
+            from_push(&sync_push(unversioned), Some(&me)),
+            Some(LiveEvent::Meeting(Meeting { version: None, ..going }))
         );
         // Values as Telemost wrote them for a one-minute "Do not disturb" and after it.
         let paused = sync_push(json!({"type": "user_bucket", "data": {"bucket_name": "status",

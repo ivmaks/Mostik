@@ -5,6 +5,9 @@
 #
 # macOS bundles are signed ad hoc (signingIdentity "-" in tauri.conf.json), without an Apple
 # Developer ID: Gatekeeper asks the user to allow the first launch.
+# The hardened runtime, on by default, gives the app the camera and the microphone for calls only
+# with Entitlements.plist; the texts macOS asks for them with are in Info.plist. No comments in
+# Entitlements.plist: codesign may fail on them.
 #
 # Auto-update: with the TAURI_SIGNING_PRIVATE_KEY secret (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 # if the key has one) the bundles are signed, and the release gets latest.json, which installed
@@ -124,6 +127,15 @@ jobs:
           cargo test --locked --workspace --all-features
           cargo test --locked -p mostik-plugin-host -- --ignored the_example_plugin_runs
 
+      # The debug-only test stand override must be compiled out of release builds (cheap release profile).
+      - name: Release builds ignore the test stand
+        env:
+          CARGO_TARGET_DIR: target/release-config
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
+          CARGO_PROFILE_RELEASE_LTO: false
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: cargo test --locked --release -p mostik-yandex endpoints::tests::stand_environment -- --exact
+
   bundle:
     name: Bundle (${{ matrix.platform }})
     needs: [version, test]
@@ -207,6 +219,22 @@ jobs:
           fi
           cargo tauri build --ci ${{ matrix.build-args }} \
             --config '{"build":{"beforeBuildCommand":null},"bundle":{"createUpdaterArtifacts":true}}'
+
+      # Without them the hardened runtime gives the call window neither the camera nor the microphone,
+      # and nothing else would tell. The .app is the one the DMG and the update are made of.
+      - name: Check the entitlements of the signed app
+        if: runner.os == 'macOS'
+        run: |
+          app=$(echo target/*/release/bundle/macos/*.app)
+          codesign --verify --strict "$app"
+          codesign --display --entitlements - --xml "$app" > entitlements.plist
+          for key in camera audio-input; do
+            value=$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.device.$key" entitlements.plist || true)
+            if [ "$value" != true ]; then
+              echo "::error::$app is signed without com.apple.security.device.$key"
+              exit 1
+            fi
+          done
 
       # The platform in the names, the version not (Mostik_linux_amd64.AppImage): the README links to
       # releases/latest/download/<name>, which then always gives the newest bundle. Tauri names the

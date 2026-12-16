@@ -86,7 +86,9 @@ chats.
 A plugin with `agents` asks AI agents installed on your computer (Claude Code for now). Mostik does not start
 them: the runner `mostik-agents` does, a program of yours that connects to Mostik's socket. The first time it
 connects, a window of the system asks whether to let it in, with its path; once let in, its program needs no
-window again until you *Forget* it on the plugin's page. While it is not running, that page shows the command
+window again until you *Forget* it on the plugin's page. A runner that is a script is asked about each time it
+connects: Mostik sees only the interpreter (Python, Node), which may run another one next. While it is not
+running, that page shows the command
 that starts it, and the one that starts it when you log in (`--autostart on`): by its name when `PATH` finds that
 program, else by its path.
 
@@ -171,8 +173,8 @@ Mostik over a socket (a named pipe on Windows) open to your account alone.
   *Plugins* page), as are runs, links and messages. One run of a command or a menu item makes at most 5 of
   them (reads of files included), one of a message or a button in the plugin's own chat or of a wake-up at most
   12, one call of an agent's tool at most 14. One search covers at most 10 chats and makes at most 6 requests:
-  chats past them come back in `failed`. A grant gives at most 1000 messages; one given for good gets them anew
-  every 8 hours. A plugin runs by itself at most 12 times an hour. A plugin learns when each chat it reads had
+  chats past them come back in `failed`. A grant gives at most 1000 different messages (one read again is not
+  counted again); one given for good gets them anew every 8 hours. A plugin runs by itself at most 12 times an hour. A plugin learns when each chat it reads had
   its newest message, so it reads again only those that changed.
 - **Cut.** A plugin gets at most 20 000 characters of a message's text, 2000 of a quote or a forwarded message,
   and 10 forwarded messages; a message cut so has `cut` set.

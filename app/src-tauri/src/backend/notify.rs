@@ -38,7 +38,7 @@ pub(super) fn mentions_me(sh: &Shared, m: &Message) -> bool {
 
 /// How long a connection may have been dead before Mostik noticed it: Xiva pings once a minute,
 /// a connection silent for one and a half of that is dropped, checked every 10 s; a reset
-/// comes with the next heartbeat, a minute apart.
+/// comes with the next heartbeat, half a minute apart.
 const NOTICED_LATE_MCS: Timestamp = 3 * 60 * 1_000_000;
 
 /// What a connection that went down had seen: the last message of each chat (`Shared::last`)
@@ -117,6 +117,16 @@ pub(super) fn may_ring(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message) 
     state.prefs.lock().is_ok_and(|p| p.notify != NotifyMode::Nothing)
 }
 
+/// A reply must pass the mute settings of both the thread and its parent. Only a
+/// personal mention confirmed by Telemost can get through a mentions-only mute.
+fn mute_allows(sh: &Shared, m: &Message) -> bool {
+    let allows = |id: &ChatId| sh.muted.get(&id.0).is_none_or(|level| level.allows(m.personal_mention));
+    allows(&m.chat_id)
+        && m.thread_parent
+            .and_then(|ts| m.chat_id.thread_id(ts))
+            .is_none_or(|id| allows(&id) && (m.personal_mention || !sh.muted_threads.contains(&id)))
+}
+
 /// Notifies of message `m`, unless something says not to; with a sound unless its sender asked for
 /// none (`alert`).
 pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, author: Option<&User>, alert: Alert) {
@@ -137,13 +147,7 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
     {
         return;
     }
-    // A muted chat notifies about mentions only, or about nothing.
-    match sh.muted.get(&m.chat_id.0) {
-        Some(NotifyLevel::Nothing) => return,
-        Some(NotifyLevel::Mentions) if !mentions_me(&sh, m) => return,
-        _ => {}
-    }
-    if paused(&sh) {
+    if !mute_allows(&sh, m) || paused(&sh) {
         return;
     }
     let prefs = app
@@ -154,7 +158,7 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
         .unwrap_or_default();
     let direct = m.chat_id.is_personal();
     // Only "direct and mentions" needs to know about mentions.
-    let mentioned = || mentions_me(&sh, m);
+    let mentioned = || m.personal_mention || mentions_me(&sh, m);
     match prefs.notify {
         NotifyMode::Nothing => return,
         NotifyMode::Direct if !direct && !mentioned() => return,
@@ -382,8 +386,36 @@ pub(crate) mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
+    }
+
+    #[test]
+    fn muted_notifications_require_a_personal_mention_in_chat_and_thread() {
+        let mut sh = Shared::default();
+        let mut m = msg("0/0/c", 42, "anna");
+        m.text = "@all @team @Ivan".into();
+        assert!(mute_allows(&sh, &m));
+        sh.muted.insert(m.chat_id.0.clone(), NotifyLevel::Mentions);
+        assert!(!mute_allows(&sh, &m));
+        m.personal_mention = true;
+        assert!(mute_allows(&sh, &m));
+        m.thread_parent = Some(5);
+        let thread = ChatId("100/0/c_5".into());
+        sh.muted.insert(thread.0.clone(), NotifyLevel::Nothing);
+        assert!(!mute_allows(&sh, &m));
+        sh.muted.clear();
+        sh.muted_threads.insert(thread.clone());
+        assert!(mute_allows(&sh, &m));
+        m.personal_mention = false;
+        assert!(!mute_allows(&sh, &m));
+        sh.muted_threads.clear();
+        sh.muted.insert(thread.0, NotifyLevel::Mentions);
+        assert!(!mute_allows(&sh, &m));
+        m.personal_mention = true;
+        sh.muted.insert(m.chat_id.0.clone(), NotifyLevel::Nothing);
+        assert!(!mute_allows(&sh, &m));
     }
 
     /// After a reconnection, the last message of each chat the dropped connection had not seen

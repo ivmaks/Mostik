@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use crate::i18n::tr;
 use crate::icons::{I, Icon};
 
-use super::avatar::{Avatar, avatar_url, status_icon, status_tip};
+use super::avatar::{Avatar, Photo, avatar_url, status_icon, status_tip};
 use super::org::{org_avatar, org_name};
 use super::profile::MeMenu;
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
@@ -26,7 +26,7 @@ pub(super) fn Rail() -> impl IntoView {
                 on:click=move |_| c.view.set(mode)>
                 <span class="rail-icon"><Icon icon=icon size=20/>
                     {(mode == ViewMode::Activity).then_some(move || {
-                        let n: u32 = c.snap.with(|s| s.chats.iter().map(|ch| ch.mentions).sum());
+                        let n: u32 = c.snap.with(|s| s.chats.iter().map(|ch| ch.counted_mentions()).sum());
                         (n > 0).then(|| view! { <span class="rail-badge">{n}</span> })
                     })}
                 </span>
@@ -48,10 +48,7 @@ pub(super) fn Rail() -> impl IntoView {
                     c.ctx_menu.set(Some(CtxMenu { x: r.right() + 8.0, y: r.top(), target: CtxTarget::Organizations }));
                 }>
                 {initial}
-                {move || org_picture.get().map(|id| {
-                    let failed = RwSignal::new(false);
-                    view! { <img class="ws-img" src=avatar_url(&id, 72) alt="" hidden=move || failed.get() on:error=move |_| failed.set(true)/> }
-                })}
+                {move || org_picture.get().map(|id| view! { <Photo src=avatar_url(&id, 72) class="ws-img"/> })}
             </button>
             {item(I::Home, tr().rail_home, ViewMode::Home)}
             {item(I::Chat, tr().rail_dms, ViewMode::Dms)}

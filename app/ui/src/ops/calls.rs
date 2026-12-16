@@ -4,11 +4,42 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use mostik_core::*;
 
-use crate::app::{Ctx, DetailsTab};
+use crate::app::{Ctx, DetailsTab, Phase, ViewMode};
 use crate::bridge;
 use crate::i18n::tr;
 
 use super::{failed, report};
+
+thread_local! {
+    /// How many times the user has moved on: see [`moved_on`].
+    static MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The user goes to another chat or view, a call opens or ends, they leave one or sign out: an answer
+/// that "Invite" of the call window waits for is for nobody any more.
+pub(super) fn moved_on() {
+    MOVES.set(MOVES.get() + 1);
+}
+
+/// Counts every change of where the user is, as it is made: a chat left and come back to is two.
+pub(super) fn count_moves(chat: RwSignal<ChatId>, view: RwSignal<ViewMode>, phase: RwSignal<Phase>) {
+    let count = ImmediateEffect::new_isomorphic(move || {
+        chat.track();
+        view.track();
+        phase.track();
+        moved_on();
+    });
+    on_cleanup(move || count.dispose());
+}
+
+/// A call has opened, or the open one has ended.
+pub(super) fn call_changed(c: Ctx, call: Option<bridge::CallInfo>) {
+    moved_on();
+    if call.is_some() {
+        c.notice.set(None);
+    }
+    c.call.set(call);
+}
 
 /// A call in a chat, like a Slack huddle: the chat meeting opens in the call window.
 /// If this chat's call is already open, its window comes to the front.
@@ -58,6 +89,7 @@ pub fn focus_call(c: Ctx) {
 
 /// "Leave" in the sidebar call bar: the bar goes away when the backend reports the call closed.
 pub fn leave_call(c: Ctx) {
+    moved_on();
     spawn_local(async move {
         if let Err(e) = bridge::leave_call().await {
             failed(c, tr().err_call, e);
@@ -87,7 +119,12 @@ pub fn call_request(c: Ctx, r: bridge::CallRequest) {
         (bridge::CallAction::Chat, None, _) => c.notice.set(Some(tr().call_no_chat.into())),
         // Only admins add people, as in the chat details; anyone else shares the link.
         (bridge::CallAction::Invite, Some(id), true) => spawn_local(async move {
+            let asked = MOVES.get();
             let admin = bridge::chat_details(&id.0).await.is_ok_and(|d| d.role == "admin");
+            // Meanwhile the user has left the call, signed out or gone elsewhere.
+            if MOVES.get() != asked {
+                return;
+            }
             if admin {
                 super::open_chat(c, id);
                 super::nav::open_details(c, DetailsTab::AddPeople);
@@ -151,4 +188,41 @@ pub fn call_user(c: Ctx, user: UserId) {
             Err(e) => failed(c, tr().err_open_dm, e),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slow answer to "Invite" takes the user nowhere once they have moved on, even if they are back
+    /// in the same chat by then.
+    #[test]
+    fn a_chat_left_and_come_back_to_is_a_move() {
+        let moves = |go: &dyn Fn()| {
+            let before = MOVES.get();
+            go();
+            MOVES.get() - before
+        };
+        Owner::new().with(|| {
+            let chat = RwSignal::new(ChatId("a".into()));
+            let view = RwSignal::new(ViewMode::Home);
+            let phase = RwSignal::new(Phase::Ready);
+            count_moves(chat, view, phase);
+            assert_eq!(moves(&|| ()), 0);
+            let there_and_back = || {
+                chat.set(ChatId("b".into()));
+                chat.set(ChatId("a".into()));
+            };
+            assert_eq!(moves(&there_and_back), 2);
+            assert_eq!(moves(&|| view.set(ViewMode::Threads)), 1);
+            assert_eq!(moves(&|| phase.set(Phase::Loading("signing out"))), 1);
+        });
+    }
+
+    #[test]
+    fn a_call_that_did_not_open_says_so_in_the_language_of_the_ui() {
+        let words = super::super::in_own_words;
+        assert_eq!(words(mostik_ipc::cmd::CALL_NOT_LOADED), tr().err_call_not_loaded);
+        assert_eq!(words(mostik_ipc::cmd::CALL_CLOSED), tr().err_call_closed);
+    }
 }

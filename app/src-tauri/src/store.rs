@@ -2,12 +2,14 @@
 //! (KWallet / GNOME Keyring) on Linux, the Credential Manager on Windows, the login keychain on macOS.
 //!
 //! The Credential Manager holds at most 1280 UTF-16 characters per credential, less than a typical
-//! cookie jar, so there the secret is split into parts: `yandex-session`, `yandex-session.1`, …
-//! On Linux and macOS it always fits into the first one.
+//! cookie jar. On Windows the root credential commits one of two sets of numbered parts.
+//! On Linux and macOS the jar fits in one credential.
 
 use mostik_yandex::session::CookieJar;
 
 const SERVICE: &str = "dev.mostik.client";
+#[cfg(debug_assertions)]
+const STAND_SERVICE: &str = "dev.mostik.stand";
 const ACCOUNT: &str = "yandex-session";
 
 /// Lets a debug build keep its session under another service name, so that a test copy signs
@@ -17,34 +19,66 @@ const SERVICE_ENV: &str = "MOSTIK_KEYRING_SERVICE";
 
 /// Longest part in UTF-16 code units: the Credential Manager keeps a password as UTF-16
 /// in a blob of at most 2560 bytes.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const PART_LEN: usize = 1280;
-#[cfg(not(windows))]
-const PART_LEN: usize = usize::MAX;
 
-/// The service name the session is kept under: [`SERVICE`], or [`SERVICE_ENV`] in a debug build.
+/// The keyring service. A stand uses `dev.mostik.stand` even when [`SERVICE_ENV`] is set.
+/// Other debug sessions can select their service through [`SERVICE_ENV`].
 fn service() -> String {
+    #[cfg(debug_assertions)]
+    if mostik_yandex::endpoints::stand_origin().is_some() {
+        return STAND_SERVICE.to_owned();
+    }
     std::env::var(SERVICE_ENV)
         .ok()
         .filter(|s| cfg!(debug_assertions) && !s.is_empty())
         .unwrap_or_else(|| SERVICE.to_owned())
 }
 
-/// Saved session, if there is one and it still has the session cookie.
-pub fn load() -> Option<CookieJar> {
+#[derive(Debug)]
+pub enum LoadError {
+    Unavailable(String),
+    Corrupt,
+}
+
+impl From<String> for LoadError {
+    fn from(error: String) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(error) => f.write_str(error),
+            Self::Corrupt => f.write_str("the saved session is corrupt"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Saved session, including an expired one so the connection can report expiry.
+pub fn load() -> Result<Option<CookieJar>, LoadError> {
+    let _turn = SESSION_STORE.lock().unwrap_or_else(|e| e.into_inner());
     load_from(&service())
 }
 
 /// Saves the session in the password store.
 pub fn save(jar: &CookieJar) -> Result<(), String> {
+    let _turn = SESSION_STORE.lock().unwrap_or_else(|e| e.into_inner());
     save_to(&service(), jar)
 }
 
 /// Forgets the saved session. An error means it is still there: a locked or unreachable
 /// password store would hand it to the next start.
 pub fn delete() -> Result<(), String> {
-    delete_parts(&service(), 0)
+    let _turn = SESSION_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    delete_from(&service())
 }
+
+// A read cannot follow the old root into parts a concurrent save is removing.
+static SESSION_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The key the plugins' registry at `place` (a hash of its directory's path) is signed with
 /// (hex), kept in the password store beside the session: whoever can write the app's data
@@ -131,6 +165,21 @@ pub fn set_plugins_owner(place: &str, owner: Option<&str>) -> Result<(), String>
         .unwrap_or_else(|| Err("the system's password store did not answer".into()))
 }
 
+/// The hash of the list of runners let in at `place`, as Mostik wrote it last: a list changed in the data
+/// directory, or an older one put back, is not it. `Some(None)` when none was written, `None` when the store
+/// cannot be had (or did not answer within `wait`).
+pub fn plugins_runners(place: &str, wait: std::time::Duration) -> Option<Option<String>> {
+    let name = format!("{RUNNERS}-{place}");
+    in_order(move || read_entry(&name), Some(wait))?
+}
+
+/// Notes the hash of the list of runners let in at `place` (see [`plugins_runners`]).
+pub fn set_plugins_runners(place: &str, hash: &str) -> Result<(), String> {
+    let (name, hash) = (format!("{RUNNERS}-{place}"), hash.to_owned());
+    in_order(move || write_entry(&name, Some(&hash)), Some(MARK_WAIT))
+        .unwrap_or_else(|| Err("the system's password store did not answer".into()))
+}
+
 /// See [`plugins_marks`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginsMarks {
@@ -210,60 +259,184 @@ fn write_plugins_mark(place: &str, pending: bool, mark: Option<&str>) -> Result<
 const COMMITTED: &str = "plugins-registry";
 const PENDING: &str = "plugins-registry-pending";
 const OWNER: &str = "plugins-owner";
+const RUNNERS: &str = "plugins-runners";
 
-fn entry(service: &str, part: usize) -> keyring::Result<keyring::Entry> {
-    if part == 0 {
-        keyring::Entry::new(service, ACCOUNT)
-    } else {
-        keyring::Entry::new(service, &format!("{ACCOUNT}.{part}"))
-    }
+struct Keyring<'a>(&'a str);
+
+trait Credentials {
+    fn get(&self, name: &str) -> Result<Option<String>, LoadError>;
+    fn set(&self, name: &str, value: &str) -> Result<(), String>;
+    fn remove(&self, name: &str) -> Result<(), String>;
 }
 
-fn load_from(service: &str) -> Option<CookieJar> {
-    let mut secret = String::new();
-    for part in 0.. {
-        match entry(service, part).and_then(|e| e.get_password()) {
-            Ok(s) => secret.push_str(&s),
-            Err(_) if part > 0 => break,
-            Err(_) => return None,
+impl Credentials for Keyring<'_> {
+    fn get(&self, name: &str) -> Result<Option<String>, LoadError> {
+        match keyring::Entry::new(self.0, name).and_then(|entry| entry.get_password()) {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring::Error::BadEncoding(_)) => Err(LoadError::Corrupt),
+            Err(e) => Err(LoadError::Unavailable(format!(
+                "could not read the session from the password store: {e}"
+            ))),
         }
     }
-    decode_session(&secret)
+
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        keyring::Entry::new(self.0, name)
+            .and_then(|entry| entry.set_password(value))
+            .map_err(|e| format!("could not save the session to the password store: {e}"))
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        match keyring::Entry::new(self.0, name).and_then(|entry| entry.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("could not delete the session from the password store: {e}")),
+        }
+    }
 }
 
-/// Keep an expired session distinct from a missing one. Startup and reconnect both
-/// need to report expiry through the same path as a refusal from Telemost.
-fn decode_session(secret: &str) -> Option<CookieJar> {
-    serde_json::from_str::<CookieJar>(secret)
-        .ok()
-        .filter(|jar| jar.cookies.iter().any(|c| c.is_session()))
+fn load_from(service: &str) -> Result<Option<CookieJar>, LoadError> {
+    let entries = Keyring(service);
+    #[cfg(windows)]
+    let secret = split_store::load(&entries)?;
+    #[cfg(not(windows))]
+    let secret = entries.get(ACCOUNT)?;
+    decode_session(secret)
+}
+
+/// Keep an expired session distinct from a missing one. Startup and reconnect report expiry
+/// through the same path as a refusal from Telemost.
+fn decode_session(secret: Option<String>) -> Result<Option<CookieJar>, LoadError> {
+    secret
+        .map(|secret| serde_json::from_str::<CookieJar>(&secret).map_err(|_| LoadError::Corrupt))
+        .transpose()
+        .map(|jar| jar.filter(|jar| jar.cookies.iter().any(|c| c.is_session())))
 }
 
 fn save_to(service: &str, jar: &CookieJar) -> Result<(), String> {
+    let entries = Keyring(service);
     let secret = serde_json::to_string(jar).map_err(|e| e.to_string())?;
-    let parts = split(&secret, PART_LEN);
-    for (i, part) in parts.iter().enumerate() {
-        entry(service, i)
-            .and_then(|e| e.set_password(part))
-            .map_err(|e| format!("could not save the session to the password store: {e}"))?;
-    }
-    // Parts left over from a longer session would corrupt the next load.
-    delete_parts(service, parts.len())
+    #[cfg(windows)]
+    return split_store::save(&entries, &secret);
+    #[cfg(not(windows))]
+    entries.set(ACCOUNT, &secret)
 }
 
-/// Deletes the parts from `first` on, up to the first missing one.
-fn delete_parts(service: &str, first: usize) -> Result<(), String> {
-    for part in first.. {
-        match entry(service, part).and_then(|e| e.delete_credential()) {
-            Ok(()) => {}
-            Err(keyring::Error::NoEntry) => break,
-            Err(e) => return Err(format!("could not delete the session from the password store: {e}")),
-        }
+fn delete_from(service: &str) -> Result<(), String> {
+    let entries = Keyring(service);
+    #[cfg(windows)]
+    return split_store::delete(&entries);
+    #[cfg(not(windows))]
+    entries.remove(ACCOUNT)
+}
+
+#[cfg(any(windows, test))]
+mod split_store {
+    use super::{ACCOUNT, Credentials, LoadError, PART_LEN, split};
+
+    const PREFIX: &str = "mostik-session-v1:";
+    const DELETED: &str = "mostik-session-v1:deleted";
+    const MAX_PARTS: usize = 1024;
+
+    /// A legacy jar starts with JSON. A committed root identifies a bank and its exact length.
+    fn committed(root: &str) -> Result<Option<(usize, usize)>, LoadError> {
+        let Some(tag) = root.strip_prefix(PREFIX) else {
+            return Ok(None);
+        };
+        let found = tag.split_once(':').and_then(|(bank, count)| {
+            let bank: usize = bank.parse().ok()?;
+            let count: usize = count.parse().ok()?;
+            (bank <= 1 && (1..=MAX_PARTS).contains(&count)).then_some((bank, count))
+        });
+        found.map(Some).ok_or(LoadError::Corrupt)
     }
-    Ok(())
+
+    fn part(bank: usize, n: usize) -> String {
+        format!("{ACCOUNT}.bank{bank}.{n}")
+    }
+
+    fn legacy(n: usize) -> String {
+        format!("{ACCOUNT}.{n}")
+    }
+
+    pub(super) fn load(entries: &impl Credentials) -> Result<Option<String>, LoadError> {
+        let Some(mut root) = entries.get(ACCOUNT)? else {
+            return Ok(None);
+        };
+        if root == DELETED {
+            return Ok(None);
+        }
+        if let Some((bank, count)) = committed(&root)? {
+            let mut secret = String::new();
+            for n in 0..count {
+                let piece = entries.get(&part(bank, n))?.ok_or(LoadError::Corrupt)?;
+                secret.push_str(&piece);
+            }
+            return Ok(Some(secret));
+        }
+        for n in 1..=MAX_PARTS {
+            let Some(piece) = entries.get(&legacy(n))? else {
+                return Ok(Some(root));
+            };
+            root.push_str(&piece);
+        }
+        Err(LoadError::Corrupt)
+    }
+
+    /// Remove from the end so an interrupted cleanup still leaves a contiguous set.
+    fn clear(entries: &impl Credentials, start: usize, name: impl Fn(usize) -> String) -> Result<(), String> {
+        let mut end = start;
+        while end <= MAX_PARTS {
+            match entries.get(&name(end)) {
+                Ok(None) => break,
+                Ok(Some(_)) | Err(LoadError::Corrupt) => end += 1,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        for n in (start..end).rev() {
+            entries.remove(&name(n))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(entries: &impl Credentials, secret: &str) -> Result<(), String> {
+        let parts = split(secret, PART_LEN);
+        if parts.len() > MAX_PARTS {
+            return Err("the session has too many parts".into());
+        }
+        let active = match entries.get(ACCOUNT) {
+            Ok(Some(root)) if root != DELETED => committed(&root).unwrap_or_default(),
+            Ok(_) | Err(LoadError::Corrupt) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let bank = active.map_or(0, |(bank, _)| 1 - bank);
+        clear(entries, 0, |n| part(bank, n))?;
+        for (n, piece) in parts.iter().enumerate() {
+            entries.set(&part(bank, n), piece)?;
+        }
+        entries.set(ACCOUNT, &format!("{PREFIX}{bank}:{}", parts.len()))?;
+        // The new jar is already committed. A failed cleanup can be retried on the next save
+        // or sign-out, and does not invalidate either the new credentials or this save.
+        let cleaned = clear(entries, 0, |n| part(1 - bank, n)).and_then(|()| clear(entries, 1, legacy));
+        if let Err(e) = cleaned {
+            eprintln!("{e}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete(entries: &impl Credentials) -> Result<(), String> {
+        // Once the tombstone is written, even an interrupted sign-out cannot reload a jar.
+        entries.set(ACCOUNT, DELETED)?;
+        for bank in 0..=1 {
+            clear(entries, 0, |n| part(bank, n))?;
+        }
+        clear(entries, 1, legacy)?;
+        entries.remove(ACCOUNT)
+    }
 }
 
 /// Splits `s` into pieces of at most `max` UTF-16 code units, never inside a character.
+#[cfg(any(windows, test))]
 fn split(s: &str, max: usize) -> Vec<&str> {
     let mut parts = Vec::new();
     let (mut start, mut units) = (0, 0);
@@ -284,14 +457,19 @@ mod tests {
 
     #[test]
     fn an_expired_saved_session_is_still_loaded() {
-        let jar = decode_session(r#"{"cookies":[{"name":"Session_id","value":"s","domain":"yandex.ru","expires":1}]}"#)
-            .unwrap();
+        let jar = decode_session(Some(
+            r#"{"cookies":[{"name":"Session_id","value":"s","domain":"yandex.ru","expires":1}]}"#.into(),
+        ))
+        .unwrap()
+        .unwrap();
         assert!(!jar.has_session());
         assert_eq!(jar.header_for("telemost.360.yandex.ru", "/"), "");
-        assert!(decode_session(r#"{"cookies":[]}"#).is_none());
-        assert!(
-            decode_session(r#"{"cookies":[{"name":"Session_id","value":"noauth:1","domain":"yandex.ru"}]}"#).is_none()
-        );
+        for missing in [
+            r#"{"cookies":[]}"#,
+            r#"{"cookies":[{"name":"Session_id","value":"noauth:1","domain":"yandex.ru"}]}"#,
+        ] {
+            assert!(decode_session(Some(missing.into())).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -332,6 +510,86 @@ mod tests {
         assert_eq!(split("{}", PART_LEN), vec!["{}"]);
     }
 
+    #[derive(Default)]
+    struct Memory {
+        entries: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+        fail_get: std::cell::Cell<Option<&'static str>>,
+        fail_set: std::cell::Cell<Option<&'static str>>,
+    }
+
+    impl Credentials for Memory {
+        fn get(&self, name: &str) -> Result<Option<String>, LoadError> {
+            if self.fail_get.get() == Some(name) {
+                return Err(LoadError::Unavailable("store unavailable".into()));
+            }
+            Ok(self.entries.borrow().get(name).cloned())
+        }
+
+        fn set(&self, name: &str, value: &str) -> Result<(), String> {
+            if self.fail_set.get() == Some(name) {
+                return Err("store unavailable".into());
+            }
+            self.entries.borrow_mut().insert(name.into(), value.into());
+            Ok(())
+        }
+
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.entries.borrow_mut().remove(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn split_save_keeps_the_old_jar_until_the_root_commits() {
+        let store = Memory::default();
+        store.set(ACCOUNT, "legacy-").unwrap();
+        store.set("yandex-session.1", "jar").unwrap();
+        let long = "x".repeat(PART_LEN + 1);
+        store.fail_set.set(Some("yandex-session.bank0.1"));
+        assert!(split_store::save(&store, &long).is_err());
+        assert_eq!(split_store::load(&store).unwrap().as_deref(), Some("legacy-jar"));
+
+        store.fail_set.set(Some(ACCOUNT));
+        assert!(split_store::save(&store, &long).is_err());
+        assert_eq!(split_store::load(&store).unwrap().as_deref(), Some("legacy-jar"));
+
+        store.fail_set.set(None);
+        split_store::save(&store, &long).unwrap();
+        assert_eq!(split_store::load(&store).unwrap(), Some(long));
+        assert_eq!(store.get("yandex-session.1").unwrap(), None);
+        store.fail_set.set(Some("yandex-session.bank1.1"));
+        assert!(split_store::save(&store, &"y".repeat(PART_LEN + 1)).is_err());
+        assert_eq!(split_store::load(&store).unwrap(), Some("x".repeat(PART_LEN + 1)));
+        split_store::delete(&store).unwrap();
+        assert!(store.entries.borrow().is_empty());
+    }
+
+    #[test]
+    fn split_load_distinguishes_store_errors_and_missing_parts_from_no_session() {
+        let store = Memory::default();
+        assert_eq!(split_store::load(&store).unwrap(), None);
+        store.fail_get.set(Some(ACCOUNT));
+        assert!(matches!(split_store::load(&store), Err(LoadError::Unavailable(_))));
+        store.fail_get.set(None);
+        store.set(ACCOUNT, "legacy").unwrap();
+        store.fail_get.set(Some("yandex-session.1"));
+        assert!(split_store::load(&store).is_err());
+        store.fail_get.set(None);
+        split_store::save(&store, &"x".repeat(PART_LEN + 1)).unwrap();
+        store.remove("yandex-session.bank0.1").unwrap();
+        assert!(matches!(split_store::load(&store), Err(LoadError::Corrupt)));
+        store.set(ACCOUNT, "mostik-session-v1:invalid").unwrap();
+        assert!(matches!(split_store::load(&store), Err(LoadError::Corrupt)));
+        split_store::save(&store, "replacement").unwrap();
+        assert_eq!(split_store::load(&store).unwrap().as_deref(), Some("replacement"));
+    }
+
+    #[test]
+    fn malformed_session_json_is_corrupt() {
+        assert!(matches!(decode_session(Some("{".into())), Err(LoadError::Corrupt)));
+        assert!(decode_session(None).unwrap().is_none());
+    }
+
     /// Round trip through the real Credential Manager with a jar several credentials long.
     #[cfg(windows)]
     #[test]
@@ -357,14 +615,14 @@ mod tests {
 
         let long = jar(30);
         save_to(&service, &long).unwrap();
-        assert_eq!(load_from(&service), Some(long));
+        assert_eq!(load_from(&service).unwrap(), Some(long));
 
         // A shorter session must not pick up the leftover parts of the longer one.
         let short = jar(2);
         save_to(&service, &short).unwrap();
-        assert_eq!(load_from(&service), Some(short));
+        assert_eq!(load_from(&service).unwrap(), Some(short));
 
-        delete_parts(&service, 0).unwrap();
-        assert_eq!(load_from(&service), None);
+        delete_from(&service).unwrap();
+        assert_eq!(load_from(&service).unwrap(), None);
     }
 }

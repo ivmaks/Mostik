@@ -32,6 +32,8 @@ pub struct Ring {
     pub chat_id: String,
     /// The meeting link.
     pub url: String,
+    /// The server's `MeetingId`, passed back when the user hangs up.
+    pub meeting_id: String,
     pub caller: User,
 }
 
@@ -109,13 +111,13 @@ impl Inner {
     }
 
     /// The user joins call `url` of chat `chat_id`: the ringing of that very call, if it rings.
-    fn answer(&mut self, chat_id: &str, url: &str) -> Option<String> {
+    fn answer(&mut self, chat_id: &str, url: &str) -> Option<&Ring> {
         let ring = self.current.as_ref()?;
         if ring.chat_id != chat_id || ring.url != url {
             return None;
         }
         self.answering = Some(ring.id.clone());
-        self.answering.clone()
+        Some(ring)
     }
 
     /// The call of ringing `id` did not open: it rings again.
@@ -233,8 +235,8 @@ fn end_if(app: &AppHandle, matches: impl Fn(&Ring) -> bool) -> Option<Ring> {
 
 /// The user joins call `url` of chat `chat_id` (from the dialog or "Join" in the chat): if that very
 /// call rings, its ringtone stops here, and [`answered`] tells what came of it. Returns the ringing.
-pub fn answer(app: &AppHandle, chat_id: &str, url: &str) -> Option<String> {
-    app.state::<RingState>().0.lock().ok()?.answer(chat_id, url)
+pub fn answer(app: &AppHandle, chat_id: &str, url: &str) -> Option<Ring> {
+    app.state::<RingState>().0.lock().ok()?.answer(chat_id, url).cloned()
 }
 
 /// Whether ringing `id` goes on.
@@ -348,6 +350,7 @@ mod tests {
             id: id.into(),
             chat_id: "a_b".into(),
             url: "https://telemost.360.yandex.ru/j/1".into(),
+            meeting_id: "https://telemost.360.yandex.ru/j/1".into(),
             caller: User::named(UserId("b".into()), "Boris"),
         }
     }
@@ -388,15 +391,20 @@ mod tests {
     #[test]
     fn only_the_call_that_opened_is_answered() {
         let mut inner = Inner {
-            current: Some(ring("r1")),
+            current: Some(Ring {
+                meeting_id: "1".into(),
+                ..ring("r1")
+            }),
             last_push: Some(Instant::now()),
             ..Inner::default()
         };
         let url = ring("r1").url;
-        assert_eq!(inner.answer("a_b", "https://telemost.360.yandex.ru/j/2"), None);
-        assert_eq!(inner.answer("a_c", &url), None);
+        assert!(inner.answer("a_b", "https://telemost.360.yandex.ru/j/2").is_none());
+        assert!(inner.answer("a_c", &url).is_none());
         assert!(!inner.answers("r1"));
-        assert_eq!(inner.answer("a_b", &url).as_deref(), Some("r1"));
+        let accepted = inner.answer("a_b", &url).unwrap();
+        assert_eq!(accepted.id, "r1");
+        assert_eq!(accepted.meeting_id, "1");
         // However long its window takes to open, the dialog stays.
         inner.last_push = Instant::now().checked_sub(STALE);
         assert!(inner.answers("r1") && inner.rings("r1") && !inner.expire("r1"));

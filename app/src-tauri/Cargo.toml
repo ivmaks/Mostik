@@ -72,7 +72,8 @@ tauri-plugin-notification = "2"
 # No TLS feature of its own: its `rustls-tls` adds the ring provider next to reqwest's aws-lc-rs,
 # and rustls then panics without a process default. reqwest is shared with mostik-yandex, so the
 # updater uses the same rustls setup.
-tauri-plugin-updater = { version = "2", default-features = false, features = ["system-proxy"] }
+tauri-plugin-updater = { version = "~2.14.1", default-features = false, features = ["system-proxy"] }
+tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
@@ -98,12 +99,14 @@ windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Shell",
@@ -111,13 +114,48 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# WebKit spell checking (webview.rs) and original cookie domains (login.rs). Same versions as wry uses.
+# WebKit's spell checking switch in the app's defaults (see webview.rs); the cookies of the login window
+# with their own domains (see login.rs); cookies, the page script's requests and the state of the call
+# window (see call.rs). Same versions as wry uses.
 block2 = "0.6"
-objc2-web-kit = { version = "0.3", default-features = false, features = [
-    "std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore",
-] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSHTTPCookie", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSBundle",
+    "NSDate",
+    "NSDictionary",
+    "NSError",
+    "NSHTTPCookie",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "WKFrameInfo",
+    "WKHTTPCookieStore",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKNavigationResponse",
+    "WKOpenPanelParameters",
+    "WKPreferences",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+    "WKSecurityOrigin",
+    "WKUIDelegate",
+    "WKUserContentController",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+    "WKWindowFeatures",
+] }
 
 [target.'cfg(unix)'.dependencies]
 # fd setup for the DevTools pipe of the call browser; close-on-exec flags before the restart after an

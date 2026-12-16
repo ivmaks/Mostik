@@ -91,6 +91,11 @@ pub struct CookieJar {
 /// Without this cookie there is no Yandex ID session.
 pub const SESSION_COOKIE: &str = "Session_id";
 
+/// Whether the cookie is one of those that make up the Yandex ID session.
+pub fn is_session_cookie(name: &str) -> bool {
+    matches!(name, SESSION_COOKIE | "sessionid2" | "sessar" | "sessguard")
+}
+
 fn subdomain(host: &str, domain: &str) -> bool {
     host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
 }
@@ -153,7 +158,8 @@ impl CookieJar {
         self.cookies.iter().any(|c| c.is_session() && !c.expired())
     }
 
-    pub(crate) fn for_request<'a>(&'a self, host: &str, path: &str) -> Vec<&'a StoredCookie> {
+    /// The cookies an HTTPS or WSS request to `path` of `host` carries, most specific paths first.
+    pub fn for_request<'a>(&'a self, host: &str, path: &str) -> Vec<&'a StoredCookie> {
         let mut cookies: Vec<_> = self.cookies.iter().filter(|c| c.matches(host, path)).collect();
         cookies.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
         cookies
@@ -225,12 +231,30 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_cookie_keeps_its_http_only_flag() {
+        let mut jar = CookieJar::default();
+        let host = "telemost.360.yandex.ru";
+        jar.set_cookie(host, "/", "Session_id=fresh; HttpOnly; Secure");
+        assert!(jar.cookies[0].http_only);
+        assert_eq!(jar.header_for(host, "/"), "Session_id=fresh");
+    }
+
+    #[test]
     fn set_cookie_ignores_foreign_domains() {
         let mut jar = CookieJar::default();
         jar.set_cookie("telemost.360.yandex.ru", "/", "a=1; Domain=.example.com");
         jar.set_cookie("telemost.360.yandex.ru", "/", "b=1; Domain=passport.yandex.ru");
         jar.set_cookie("example.com", "/", "c=1");
         assert!(jar.cookies.is_empty());
+    }
+
+    #[test]
+    fn the_session_is_told_from_what_pages_read() {
+        assert!(is_session_cookie("Session_id"));
+        assert!(is_session_cookie("sessionid2"));
+        // The meeting page looks for these two in `document.cookie`.
+        assert!(!is_session_cookie("yandexuid"));
+        assert!(!is_session_cookie("yandex_login"));
     }
 
     #[test]

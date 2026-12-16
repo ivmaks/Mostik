@@ -12,14 +12,29 @@ pub mod plugins;
 
 use serde::{Deserialize, Serialize};
 
+use mostik_core::event::LiveEvent;
 use mostik_core::{Chat, ChatId, FollowedThread, Message, Snapshot, Timestamp, User};
 
 /// Result of `bootstrap` and `login`: either the login screen or a ready snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Boot {
-    NeedLogin { reason: Option<String> },
-    Ready { snapshot: Box<Snapshot> },
+    NeedLogin {
+        reason: Option<String>,
+    },
+    /// `connection` is the number of the connection the snapshot is of, as in [`Pushed`].
+    Ready {
+        connection: u64,
+        snapshot: Box<Snapshot>,
+    },
+}
+
+/// A live event and the number of the connection it came over: one held for a snapshot is for that of
+/// the same connection only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pushed {
+    pub connection: u64,
+    pub event: LiveEvent,
 }
 
 /// A history page and the authors of its messages the app has not seen yet: the chat list at
@@ -40,6 +55,9 @@ pub struct HistoryPage {
     pub newest: Option<Timestamp>,
     /// How far the others have read the chat (`LastSeenTsMcs`); 0 for a thread.
     pub peer_seen: Timestamp,
+    /// How many replies the thread has in all, whatever the page holds, without the deleted ones;
+    /// none for a chat, or when Telemost does not say.
+    pub replies: Option<u32>,
 }
 
 /// Followed threads and the people they mention.
@@ -72,10 +90,13 @@ pub struct Reacted {
 }
 
 /// Server-side message search result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundMessages {
     pub messages: Vec<Message>,
     pub users: Vec<User>,
+    /// A failed search in one or more chats. Results from other chats are still useful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A direct chat `open_dm` opened and the person it is with, as the directory knows them: a new
@@ -118,7 +139,11 @@ pub struct Sent {
 /// be sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingFile {
+    /// Opaque approval for this specific selection.
     pub path: String,
+    /// Original path for replacing a duplicate in the composer; never used to open the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub name: String,
     pub size: u64,
     pub image: bool,
@@ -185,10 +210,24 @@ pub struct VoiceEnded {
     pub file_id: String,
 }
 
+/// Maximum attachments in one message or composer draft.
+pub const ATTACHMENTS_PER_MESSAGE: usize = 10;
+
+/// An approval batch, including names of files the picker could not open.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedFiles {
+    pub files: Vec<PendingFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
+}
+
 /// Files dropped onto the chat window and where, in logical pixels of the window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dropped {
-    pub files: Vec<PendingFile>,
+    #[serde(flatten)]
+    pub picked: PickedFiles,
     pub x: f64,
     pub y: f64,
 }
@@ -289,6 +328,7 @@ mod tests {
     #[test]
     fn boot_round_trips() {
         round_trip(Boot::Ready {
+            connection: 1,
             snapshot: Box::new(mostik_core::mock::demo(1_000_000)),
         });
     }
@@ -357,13 +397,17 @@ mod tests {
         );
         pinned(
             Dropped {
-                files: vec![PendingFile {
-                    path: "/tmp/a.png".into(),
-                    name: "a.png".into(),
-                    size: 5,
-                    image: true,
-                    modified: Some(1_700_000_000_000),
-                }],
+                picked: PickedFiles {
+                    files: vec![PendingFile {
+                        path: "/tmp/a.png".into(),
+                        source: None,
+                        name: "a.png".into(),
+                        size: 5,
+                        image: true,
+                        modified: Some(1_700_000_000_000),
+                    }],
+                    ..PickedFiles::default()
+                },
                 x: 1.5,
                 y: 2.0,
             },
@@ -388,6 +432,7 @@ mod tests {
                 oldest: Some(90),
                 newest: Some(95),
                 peer_seen: 80,
+                replies: Some(120),
             },
             json!({
                 "messages": [],
@@ -395,7 +440,7 @@ mod tests {
                     "id": "u1", "display_name": "Ann", "title": null, "presence": "Offline",
                     "status": null, "availability": "Default", "is_robot": false, "avatar": null,
                 }],
-                "more": true, "oldest": 90, "newest": 95, "peer_seen": 80,
+                "more": true, "oldest": 90, "newest": 95, "peer_seen": 80, "replies": 120,
             }),
         );
         pinned(
@@ -424,6 +469,7 @@ mod tests {
         );
         pinned(
             FoundMessages {
+                error: None,
                 messages: vec![],
                 users: vec![ann()],
             },

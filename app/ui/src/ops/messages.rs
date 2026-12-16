@@ -1,7 +1,7 @@
 //! Actions on messages: sending with mentions and replies, editing, deleting, reactions,
 //! marks, typing, "Mark unread", pins and forwarding.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -16,30 +16,32 @@ use crate::i18n::tr;
 use super::snapshot::{remove, upsert};
 use super::{failed, now_mcs};
 
+/// People picked from `@` suggestions or named in an edited message, by the name the text shows:
+/// sending turns `@Name` into their `@<guid>` even when the name is not unique. Each text has its
+/// own: another person of the same name may be in the draft of another chat.
+pub type Picks = BTreeMap<String, UserId>;
+
 /// People the text may name in `@Name` mentions, as `(name, id)` for
-/// [`mostik_core::markup::names_to_ids`]: the ones picked from suggestions, then everyone known
-/// whose name is unique.
-fn mention_targets(c: Ctx) -> Vec<(String, String)> {
-    let mut known: Vec<(String, String)> = c
-        .picked
-        .with_untracked(|p| p.iter().map(|(name, id)| (name.clone(), id.0.clone())).collect());
-    c.snap.with_untracked(|s| {
-        for u in s.users.iter().filter(|u| u.has_name()) {
-            let unique = s.users.iter().filter(|x| x.display_name == u.display_name).count() == 1;
-            if unique && !known.iter().any(|(name, _)| name == &u.display_name) {
-                known.push((u.display_name.clone(), u.id.0.clone()));
-            }
+/// [`mostik_core::markup::names_to_ids`]: the ones `picked` for it, then everyone known whose name
+/// is unique.
+fn mention_targets(s: &Snapshot, picked: &Picks) -> Vec<(String, String)> {
+    let mut known: Vec<(String, String)> = picked.iter().map(|(name, id)| (name.clone(), id.0.clone())).collect();
+    for u in s.users.iter().filter(|u| u.has_name()) {
+        let unique = s.users.iter().filter(|x| x.display_name == u.display_name).count() == 1;
+        if unique && !picked.contains_key(&u.display_name) {
+            known.push((u.display_name.clone(), u.id.0.clone()));
         }
-    });
+    }
     known
 }
 
 /// Text to send: `@Name` mentions become `@<guid>`, the way Telemost writes them.
-fn with_mention_ids(c: Ctx, text: &str) -> String {
+fn with_mention_ids(c: Ctx, text: &str, picked: &Picks) -> String {
     if !text.contains('@') {
         return text.to_owned();
     }
-    mostik_core::markup::names_to_ids(text, &mention_targets(c))
+    let targets = c.snap.with_untracked(|s| mention_targets(s, picked));
+    mostik_core::markup::names_to_ids(text, &targets)
 }
 
 /// What the composer replies to: a message of its chat or thread, and the quoted fragment.
@@ -118,6 +120,7 @@ async fn send_text(c: Ctx, out: &Outgoing, send: TextSend) -> Result<Message, St
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     };
@@ -127,17 +130,13 @@ async fn send_text(c: Ctx, out: &Outgoing, send: TextSend) -> Result<Message, St
     Ok(message)
 }
 
-fn named_text(c: Ctx, rest: &str) -> String {
-    let (rest, named) = c.snap.with_untracked(|s| {
+/// Text as the user sees and edits it: `@<guid>` mentions become `@Name`, with whom they name.
+pub fn named_text(c: Ctx, text: &str) -> (String, Picks) {
+    let (text, named) = c.snap.with_untracked(|s| {
         s.mention_names()
-            .with(|who| mostik_core::markup::ids_to_names(rest, who))
+            .with(|who| mostik_core::markup::ids_to_names(text, who))
     });
-    c.picked.update(|p| {
-        for (name, id) in named {
-            p.insert(name, UserId(id));
-        }
-    });
-    rest
+    (text, named.into_iter().map(|(name, id)| (name, UserId(id))).collect())
 }
 
 /// One pending or failed send. Only text sends are saved across restarts.
@@ -164,6 +163,9 @@ pub struct Outgoing {
     pub ts: Timestamp,
     /// How it goes: without a sound, as important.
     pub options: bridge::SendOptions,
+    /// Whom its `@Name` mentions are of.
+    #[serde(default, skip_serializing_if = "Picks::is_empty")]
+    picked: Picks,
 }
 
 /// A file of an [`Outgoing`] message.
@@ -186,6 +188,7 @@ impl OutFile {
 /// waiting for that reply belongs to the next message.
 pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft: drafts::Draft) {
     super::dates::to_recent_for(c, &chat, thread);
+    super::threads::to_latest_for(c, &chat, thread);
     let files = c
         .pending_files
         .try_update(|all| all.remove(&(chat.clone(), thread)))
@@ -223,6 +226,7 @@ pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft
         attempts: 1,
         ts: super::now_mcs(),
         options: draft.options,
+        picked: draft.picked,
     };
     start_send(c, out);
 }
@@ -249,10 +253,15 @@ fn start_send(c: Ctx, mut out: Outgoing) {
         spawn_local(upload(c, id));
         return;
     }
+    let picked = out.picked.clone();
     out.prepare_parts(
-        |text| with_mention_ids(c, text),
+        |text| with_mention_ids(c, text, &picked),
         || c.snap.with_untracked(Snapshot::mention_names),
     );
+    // Restored to the field and edited, it mentions the same people, whoever else is known by then.
+    for part in &out.parts {
+        out.picked.extend(named_text(c, part).1);
+    }
     let Some(key) = enqueue_text(&mut c.outbox.write(), &mut c.sending.write(), out) else {
         return;
     };
@@ -314,7 +323,7 @@ pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
     if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(key, payload))) {
         let upload_id = c
             .outbox
-            .try_update(|o| confirm_pending(o, key, payload, |s| named_text(c, s)))
+            .try_update(|o| confirm_pending(o, key, payload, |s| named_text(c, s).0))
             .flatten();
         if let Some(id) = upload_id {
             spawn_local(upload(c, id));
@@ -324,7 +333,7 @@ pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
         .with_untracked(|all| all.get(key).is_some_and(|d| d.retry.is_some()))
     {
         c.drafts
-            .update(|all| confirm_restored(all, key, payload, |s| escaped_text(c, &named_text(c, s))));
+            .update(|all| confirm_restored(all, key, payload, |s| escaped_text(c, &named_text(c, s).0)));
     }
 }
 
@@ -404,7 +413,7 @@ async fn upload(c: Ctx, id: String) {
         .filter(|f| !f.cancelled)
         .map(|f| f.file.path.clone())
         .collect();
-    let text = with_mention_ids(c, &out.text);
+    let text = with_mention_ids(c, &out.text, &out.picked);
     let (chat, thread, options) = (out.chat, out.thread, out.options);
     let result = bridge::send_files(&chat.0, thread, paths, &text, Some(&id), options).await;
     if !c.outbox.with_untracked(|o| o.iter().any(|m| m.id == id)) {
@@ -423,8 +432,9 @@ async fn upload(c: Ctx, id: String) {
     if let Some((why, rest)) = failure {
         c.outbox.update(|o| {
             if let Some(m) = o.iter_mut().find(|m| m.id == id) {
-                if let Some((text, paths)) = rest {
+                if let Some(((text, named), paths)) = rest {
                     m.keep_remaining(text, &paths);
+                    m.picked.extend(named);
                 }
                 m.failed = Some(why);
             }
@@ -435,7 +445,7 @@ async fn upload(c: Ctx, id: String) {
         c.outbox.update(|o| {
             if let Some(sent) = take_pending(o, &id) {
                 for f in sent.files.into_iter().filter(|f| f.cancelled) {
-                    forget_pasted(c, f.file.path);
+                    forget_attachment(c, f.file.path);
                 }
             }
         });
@@ -482,6 +492,7 @@ impl Outgoing {
             options: self.options,
             reply: self.reply,
             caret: None,
+            picked: self.picked,
         }
     }
 
@@ -556,7 +567,7 @@ fn discard(c: Ctx, gone: Outgoing) {
         return;
     }
     for f in gone.files {
-        forget_pasted(c, f.file.path);
+        forget_attachment(c, f.file.path);
     }
     spawn_local(async move {
         if let Err(e) = bridge::cancel_upload(&gone.id, None).await {
@@ -568,6 +579,15 @@ fn discard(c: Ctx, gone: Outgoing) {
 /// Drop sends to vanished destinations, including their saved copies. A reply
 /// outside a deleted thread keeps its own text but loses the deleted quotation.
 pub fn forget_outgoing(c: Ctx, gone: impl Fn(&ChatId, Option<Timestamp>) -> bool) {
+    let removed = c.pending_files.try_update(|drafts| {
+        drafts
+            .extract_if(|(chat, thread), _| gone(chat, *thread))
+            .flat_map(|(_, files)| files)
+            .collect::<Vec<_>>()
+    });
+    for file in removed.into_iter().flatten() {
+        forget_attachment(c, file.path);
+    }
     if c.outbox.with_untracked(Vec::is_empty) {
         return;
     }
@@ -603,6 +623,7 @@ pub fn remove_failed_file(c: Ctx, id: &str, path: &str) {
         return drop_upload(c, id);
     }
     cancel_file(c, id, path);
+    forget_attachment(c, path.to_owned());
 }
 
 /// A click on the upload circle of a file: the message goes without it.
@@ -638,51 +659,117 @@ pub fn upload_progress(c: Ctx, p: bridge::UploadProgress) {
     });
 }
 
-/// Attaches `files` to the message being written in `chat`, or in its thread of `thread`; a file
-/// already there is not added again (see [`add_files`]).
+/// Attaches the successful picks and reports any rejected files.
+pub fn attach_picked(c: Ctx, chat: ChatId, thread: Option<Timestamp>, picked: mostik_ipc::PickedFiles) {
+    let mut errors = pick_errors(&picked);
+    attach(c, chat, thread, picked.files, &mut errors);
+    if !errors.is_empty() {
+        c.error.set(Some(errors.join("\n")));
+    }
+}
+
+pub fn picked_error(picked: &mostik_ipc::PickedFiles) -> Option<String> {
+    let errors = pick_errors(picked);
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
+
+fn pick_errors(picked: &mostik_ipc::PickedFiles) -> Vec<String> {
+    let mut errors: Vec<_> = picked
+        .unopened
+        .iter()
+        .map(|name| {
+            tr().file_open_failed
+                .replace("{name}", &mostik_core::plain_file_name(name))
+        })
+        .collect();
+    if picked.limited {
+        errors.push(tr().attachment_limit.to_owned());
+    }
+    errors
+}
+
+pub(super) fn forget_dropped(c: Ctx, picked: mostik_ipc::PickedFiles) {
+    for file in picked.files {
+        forget_attachment(c, file.path);
+    }
+}
+
+/// Attaches a batch to the composer, replacing selections already there.
 pub fn attach_files(c: Ctx, chat: ChatId, thread: Option<Timestamp>, files: Vec<bridge::PendingFile>) {
+    let mut errors = Vec::new();
+    attach(c, chat, thread, files, &mut errors);
+    if !errors.is_empty() {
+        c.error.set(Some(errors.join("\n")));
+    }
+}
+
+fn attach(c: Ctx, chat: ChatId, thread: Option<Timestamp>, files: Vec<bridge::PendingFile>, errors: &mut Vec<String>) {
     if files.is_empty() {
         return;
     }
-    // Pasted or dropped where Telemost would refuse them: a pasted file is not kept either.
     if !c
         .snap
         .with_untracked(|s| s.chat(&chat).is_none_or(|ch| ch.can(Right::SendAttachments)))
     {
         for f in files {
-            forget_pasted(c, f.path);
+            forget_attachment(c, f.path);
         }
-        return c.error.set(Some(tr().no_files_here.into()));
+        errors.push(tr().no_files_here.into());
+        return;
     }
     // Telemost refuses an empty file (`bad_file`), and the whole message with it.
     let (empty, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size == 0);
     if let Some(first) = empty.first() {
-        c.error
-            .set(Some(tr().empty_file(&mostik_core::plain_file_name(&first.name))));
+        errors.push(tr().empty_file(&mostik_core::plain_file_name(&first.name)));
     }
     for f in empty {
-        forget_pasted(c, f.path);
+        forget_attachment(c, f.path);
     }
     if files.is_empty() {
         return;
     }
-    c.pending_files
-        .update(|all| add_files(all.entry((chat, thread)).or_default(), files));
-}
-
-/// Adds `files` to the attached `list`: one already there keeps its place and takes the size and
-/// time it has now, so its card shows the file as it is (#74).
-fn add_files(list: &mut Vec<bridge::PendingFile>, files: Vec<bridge::PendingFile>) {
-    for f in files {
-        match list.iter_mut().find(|x| x.path == f.path) {
-            Some(there) => *there = f,
-            None => list.push(f),
+    let replaced = c
+        .pending_files
+        .try_update(|all| add_files(all.entry((chat, thread)).or_default(), files));
+    if let Some((unused, limited)) = replaced {
+        for path in unused {
+            forget_attachment(c, path);
+        }
+        if limited && !errors.iter().any(|e| e == tr().attachment_limit) {
+            errors.push(tr().attachment_limit.into());
         }
     }
 }
 
+/// Adds `files` to the attached `list`: one already there keeps its place and takes the size and
+/// time it has now, so its card shows the file as it is (#74).
+fn add_files(list: &mut Vec<bridge::PendingFile>, files: Vec<bridge::PendingFile>) -> (Vec<String>, bool) {
+    let mut replaced = Vec::new();
+    let mut limited = false;
+    for f in files {
+        let room = list.len() < mostik_ipc::ATTACHMENTS_PER_MESSAGE;
+        match list
+            .iter_mut()
+            .find(|x| x.path == f.path || (f.source.is_some() && x.source == f.source))
+        {
+            Some(there) => {
+                if there.path != f.path {
+                    replaced.push(there.path.clone());
+                }
+                *there = f;
+            }
+            None if room => list.push(f),
+            None => {
+                limited = true;
+                replaced.push(f.path);
+            }
+        }
+    }
+    (replaced, limited)
+}
+
 /// Takes the file at `path` off the message being written in `chat` (in the thread of `thread`);
-/// a pasted file is no longer kept in memory.
+/// the file selection is revoked.
 pub fn detach_file(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, path: &str) {
     let key = (chat.clone(), thread);
     c.pending_files.update(|all| {
@@ -693,11 +780,11 @@ pub fn detach_file(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, path: &str)
             }
         }
     });
-    forget_pasted(c, path.to_owned());
+    forget_attachment(c, path.to_owned());
 }
 
-/// The bytes of a pasted file at `path`, kept in memory for its sending, are not needed any more.
-fn forget_pasted(c: Ctx, path: String) {
+/// Revokes a selection the composer or outbox no longer uses.
+fn forget_attachment(c: Ctx, path: String) {
     if c.live {
         spawn_local(async move {
             if let Err(e) = bridge::forget_file(&path).await {
@@ -716,16 +803,18 @@ pub fn has_attachments(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool
 /// Replaces the text of `m`. The new text goes over the message as it is now: `m` is the copy
 /// taken when the editor opened, and its reactions and marks may have changed since.
 pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
-    let text = with_mention_ids(c, &text);
-    if c.live {
-        bridge::edit_message(&m, &text).await?;
-    }
-    let now = c.snap.with_untracked(|s| {
-        s.messages
-            .iter()
-            .find(|x| x.chat_id == m.chat_id && x.ts == m.ts)
-            .cloned()
-    });
+    // The people the editor showed by name, as they were in `m`.
+    let text = with_mention_ids(c, &text, &named_text(c, &m.text).1);
+    let key = (m.chat_id.clone(), m.ts);
+    c.saving_edits.update(|s| _ = s.insert(key.clone()));
+    let sent = if c.live {
+        bridge::edit_message(&m, &text).await
+    } else {
+        Ok(())
+    };
+    c.saving_edits.update(|s| _ = s.remove(&key));
+    sent?;
+    let now = as_it_is(c, &m);
     // Gone meanwhile (deleted, or the chat was left): nothing to show it in.
     if let Some(now) = now {
         upsert(
@@ -739,6 +828,49 @@ pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Message `m` as the snapshot has it now, if it is still there.
+fn as_it_is(c: Ctx, m: &Message) -> Option<Message> {
+    c.snap.with_untracked(|s| {
+        s.messages
+            .iter()
+            .find(|x| x.chat_id == m.chat_id && x.ts == m.ts)
+            .cloned()
+    })
+}
+
+/// Whether an edit of `m` is on its way: another editor of it would start from the text before that
+/// edit and, saved, undo it.
+pub fn edit_saving(c: Ctx, m: &Message) -> bool {
+    c.saving_edits
+        .with_untracked(|s| s.contains(&(m.chat_id.clone(), m.ts)))
+}
+
+/// What an editor of a message goes by: the message and its text as the editor shows it, with the people
+/// mentioned by name.
+#[derive(Clone, Debug)]
+pub struct EditBase {
+    pub msg: Message,
+    pub shown: String,
+}
+
+impl EditBase {
+    pub fn new(c: Ctx, msg: Message) -> Self {
+        let shown = named_text(c, &msg.text).0;
+        EditBase { msg, shown }
+    }
+
+    /// An edit of the message on its way as the editor was built is over: the editor goes by the message as
+    /// it is now, or going back to the text before that edit would look like no change.
+    pub fn renewed(self, c: Ctx) -> Self {
+        as_it_is(c, &self.msg).map_or(self, |now| Self::new(c, now))
+    }
+
+    /// Whether `text` typed is the message's own.
+    pub fn unchanged(&self, text: &str) -> bool {
+        self.shown.trim() == text.trim()
+    }
 }
 
 pub fn delete(c: Ctx, m: Message) {
@@ -846,7 +978,9 @@ pub struct UnreadMark {
     op: u64,
     unread: u32,
     mentions: u32,
+    personal_mentions: BTreeSet<Timestamp>,
     seen_seq: Option<u64>,
+    seen_ts: Timestamp,
     uncounted: Vec<u64>,
     /// The number of the latest message known then: those after it came meanwhile.
     latest: u64,
@@ -894,7 +1028,9 @@ pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Messag
         op,
         unread: ch.unread,
         mentions: ch.mentions,
+        personal_mentions: ch.personal_mentions.clone(),
         seen_seq: ch.seen_seq,
+        seen_ts: ch.seen_ts,
         uncounted: ch.uncounted.clone(),
         latest,
     };
@@ -941,36 +1077,63 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
         kept.remove(chat);
     }
     // What came after it, as `add_new` counted it.
-    let came: Vec<&Message> = s
+    let came = s
         .messages
         .iter()
         .filter(|m| &m.chat_id == chat && m.thread_parent.is_none() && m.seq_no > mark.latest)
-        .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no))
-        .collect();
-    let mentions = came.iter().filter(|m| s.mentions_me(&m.text)).count() as u32;
-    let came = came.len() as u32;
+        .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no));
+    let (came, mentions, personal) = unread_counts(s, came);
     let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) else {
         return false;
     };
     ch.unread = mark.unread.saturating_add(came);
-    ch.mentions = mark.mentions.saturating_add(mentions);
-    ch.seen_seq = mark.seen_seq;
+    ch.mentions = mark
+        .mentions
+        .saturating_add(mentions)
+        .saturating_add(personal.len() as u32);
+    ch.personal_mentions = mark.personal_mentions;
+    ch.personal_mentions.extend(personal);
+    (ch.seen_seq, ch.seen_ts) = (mark.seen_seq, mark.seen_ts);
     ch.uncounted = mark.uncounted;
     true
+}
+
+/// Messages, mentions and personal mentions covered by a change of the read position.
+fn unread_counts<'a>(s: &Snapshot, messages: impl Iterator<Item = &'a Message>) -> (u32, u32, BTreeSet<Timestamp>) {
+    let mut unread = 0;
+    let mut mentions = 0;
+    let mut personal = BTreeSet::new();
+    for m in messages {
+        unread += 1;
+        if m.author != s.me && !m.is_ringing() {
+            if m.personal_mention
+                || s.chat(&m.chat_id)
+                    .is_some_and(|ch| ch.personal_mentions.contains(&m.ts))
+            {
+                personal.insert(m.ts);
+            } else if s.mentions_me(&m.text) {
+                mentions += 1;
+            }
+        }
+    }
+    (unread, mentions, personal)
 }
 
 /// The chat of message `m` unread from it on: its read position just before it, as Telemost's
 /// goes, and every loaded message from it on counted.
 pub(super) fn unread_from(s: &mut Snapshot, m: &Message) {
-    let n = s
+    let unread = s
         .messages
         .iter()
-        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts)
-        .count() as u32;
+        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts);
+    let (unread, mentions, personal) = unread_counts(s, unread);
     if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-        ch.unread = n.max(1);
+        ch.unread = unread.max(1);
+        ch.personal_mentions.retain(|ts| *ts >= m.ts);
+        ch.personal_mentions.extend(personal);
+        ch.mentions = mentions.saturating_add(ch.personal_mentions.len() as u32);
         if m.seq_no > 0 {
-            ch.seen_seq = Some(m.seq_no - 1);
+            (ch.seen_seq, ch.seen_ts) = (Some(m.seq_no - 1), m.ts.saturating_sub(1));
         }
         // Every message from it on is counted now.
         ch.uncounted.clear();
@@ -1001,7 +1164,7 @@ pub(super) fn set_pinned(c: Ctx, chat: &ChatId, ts: Option<Timestamp>) {
 
 /// Forwards a message to another chat with a comment, its mentions by id as in any message.
 pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(), String> {
-    let text = with_mention_ids(c, &text);
+    let text = with_mention_ids(c, &text, &Picks::new());
     let me = c.snap.with_untracked(|s| s.me.clone());
     let author_name = c
         .snap
@@ -1045,6 +1208,7 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
         call: None,
         system: None,
         media: None,
+        personal_mention: false,
         reads: None,
     };
     upsert(c, message, None);
@@ -1055,6 +1219,28 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
 mod tests {
     use super::super::session::gone_at_startup;
     use super::*;
+
+    /// An editor built again while an edit of its message is on its way goes by the text that edit saved:
+    /// going back to the text before it is a change to save.
+    #[test]
+    fn an_editor_built_while_an_edit_saves_goes_by_the_text_saved() {
+        let c = crate::ops::test_ctx();
+        let mut m = mostik_core::mock::demo(0).messages.remove(0);
+        m.text = "X".into();
+        c.snap.update(|s| s.messages = vec![m.clone()]);
+        let base = EditBase::new(c, m.clone());
+        assert!(base.unchanged(" X ") && !edit_saving(c, &m));
+        let saved = std::pin::pin!(edit(c, m.clone(), "Y".into()))
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert_eq!(saved, std::task::Poll::Ready(Ok(())));
+        assert!(!edit_saving(c, &m));
+        let base = base.renewed(c);
+        assert!(base.unchanged("Y") && !base.unchanged("X"));
+        assert_eq!(base.msg.text, "Y");
+        // Deleted meanwhile: nothing newer to go by.
+        c.snap.update(|s| s.messages.clear());
+        assert!(base.renewed(c).unchanged("Y"));
+    }
 
     /// "Mark unread" keeps the chat unread whatever read marker of the user's comes (a late one of
     /// the read before it, one that does not say how far) until the user comes back to it. A refused
@@ -1080,6 +1266,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         };
         s.messages = vec![message(1000, 10), message(1100, 11), message(1200, 12)];
@@ -1094,8 +1281,8 @@ mod tests {
         unread_taken(&mut kept, &general, 1);
         assert_eq!(state(&s), Some((2, Some(10))));
         // The marker of the read when the chat was opened comes late; one that says nothing.
-        assert!(!own_seen(&mut s, &kept, &general, 12, &[]));
-        assert!(!own_seen(&mut s, &kept, &general, 0, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 12, 1200, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 0, 0, &[]));
         assert_eq!(state(&s), Some((2, Some(10))));
         // Marked unread again from 12; 13 comes meanwhile; Telemost refuses it: the chat is as the
         // first one left it, kept unread by it, with 13 counted.
@@ -1104,10 +1291,10 @@ mod tests {
         assert!(crate::ops::snapshot::add_new(&mut s, &message(1300, 13), false, None));
         assert!(unread_refused(&mut s, &mut kept, &general, 2, &[]));
         assert_eq!((state(&s), ops(&kept)), (Some((3, Some(10))), Some(vec![1])));
-        assert!(!own_seen(&mut s, &kept, &general, 13, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 13, 1300, &[]));
         // The user comes back (`chats::release_unread`): a read marker counts again.
         kept.remove(&general);
-        assert!(own_seen(&mut s, &kept, &general, 13, &[]));
+        assert!(own_seen(&mut s, &kept, &general, 13, 1300, &[]));
         assert_eq!(state(&s), Some((0, Some(13))));
         // From 11 and then from 12, both on their way; the first is refused: nothing changes yet,
         // and the second, refused too, puts back what was before both.
@@ -1122,6 +1309,7 @@ mod tests {
     fn file(path: &str, size: u64, modified: u64) -> bridge::PendingFile {
         bridge::PendingFile {
             path: path.into(),
+            source: None,
             name: path.rsplit('/').next().unwrap_or(path).into(),
             size,
             image: true,
@@ -1143,7 +1331,56 @@ mod tests {
             attempts: 1,
             ts: 1,
             options: bridge::SendOptions::default(),
+            picked: Picks::new(),
         }
+    }
+
+    /// Two people of one name picked in two drafts: each text mentions its own, after a failure and
+    /// a restart too. A name picked nowhere goes to its only bearer, or stays text.
+    #[test]
+    fn a_mention_goes_to_the_person_picked_in_its_own_text() {
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let (one, two, only) = ("a".repeat(16), "b".repeat(16), "c".repeat(16));
+        for (id, name) in [(&one, "Alex Smith"), (&two, "Alex Smith"), (&only, "Kim Only")] {
+            s.users.push(User::named(UserId(id.clone()), name));
+        }
+        let wire = |picked: &Picks| markup::names_to_ids("@Alex Smith, @Kim Only", &mention_targets(&s, picked));
+        for id in [&one, &two] {
+            let mut out = outgoing();
+            out.picked = [("Alex Smith".to_owned(), UserId(id.clone()))].into();
+            out.failed = Some("offline".into());
+            let saved = serde_json::to_string(&Outgoing::saved_texts(&[out])).unwrap();
+            let loaded = serde_json::from_str::<Vec<Outgoing>>(&saved).unwrap().remove(0);
+            assert_eq!(wire(&loaded.picked), format!("@{id}, @{only}"));
+            assert_eq!(
+                wire(&loaded.into_draft("same".into()).picked),
+                format!("@{id}, @{only}")
+            );
+        }
+        assert_eq!(wire(&Picks::new()), format!("@Alex Smith, @{only}"));
+    }
+
+    #[test]
+    fn attaching_in_several_batches_respects_the_message_limit() {
+        let limit = mostik_ipc::ATTACHMENTS_PER_MESSAGE;
+        let mut list = (0..limit - 1).map(|i| file(&format!("{i}"), 1, 0)).collect();
+        let added = vec![file("fits", 1, 0), file("extra", 1, 0)];
+        assert_eq!(add_files(&mut list, added), (vec!["extra".into()], true));
+        assert_eq!(list.len(), limit);
+    }
+
+    #[test]
+    fn reselecting_a_file_replaces_and_releases_the_old_approval() {
+        let mut old = file("old-handle", 1, 0);
+        old.source = Some("/tmp/report.png".into());
+        let mut new = file("new-handle", 2, 1);
+        new.source.clone_from(&old.source);
+        let mut list = vec![old, file("pasted", 1, 0)];
+        assert_eq!(
+            add_files(&mut list, vec![new.clone()]),
+            (vec!["old-handle".to_owned()], false)
+        );
+        assert_eq!(list, vec![new, file("pasted", 1, 0)]);
     }
 
     #[test]

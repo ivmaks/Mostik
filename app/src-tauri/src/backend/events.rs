@@ -12,14 +12,14 @@ use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::shape;
 use mostik_yandex::xiva_client::Incoming;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::calls::{note_calls, note_calls_missed, note_meeting};
 use super::chats::chat_info_raw;
 use super::connection::{probing, reconnect_loop};
 use super::notify::{Gap, may_ring, notify};
 use super::threads::{refresh_threads, reply_notifies_now};
-use super::{AppState, EVENT, Live, Shared, fill_profiles, live, note_files, service};
+use super::{AppState, Live, Shared, emit_live, fill_profiles, live, note_files, service};
 
 /// Socket events written to `probe-events.jsonl` per run.
 const MAX_DIAG_EVENTS: usize = 300;
@@ -66,7 +66,7 @@ pub(super) fn handle_incoming(
                 crate::ring::stop(app, id);
                 return;
             }
-            let me = shared.lock().ok().and_then(|sh| sh.me.clone());
+            let (me, connection) = shared.lock().map_or((None, 0), |sh| (sh.me.clone(), sh.connection));
             let Some(ev) = convert::from_push(&body, me.as_ref()) else {
                 return;
             };
@@ -78,18 +78,19 @@ pub(super) fn handle_incoming(
             if service::swallows(app, shared, &ev) {
                 return;
             }
-            match (&ev, &me) {
+            let forward = match (&ev, &me) {
                 (LiveEvent::Upsert { message, .. }, Some(me)) => {
                     let state = app.state::<AppState>();
                     note_files(&state, me, [message.as_ref()]);
                     note_calls(&state, generation, me, [message.as_ref()], true);
+                    true
                 }
                 (LiveEvent::Meeting(meeting), Some(me)) => {
-                    note_meeting(&app.state::<AppState>(), generation, me, meeting);
+                    note_meeting(&app.state::<AppState>(), generation, me, meeting)
                 }
-                _ => {}
-            }
-            if !sync_shared(app, shared, &ev) {
+                _ => true,
+            };
+            if !forward || !sync_shared(app, shared, &ev) {
                 return;
             }
             if let LiveEvent::ChatRemoved { chat_id } = &ev {
@@ -108,7 +109,7 @@ pub(super) fn handle_incoming(
             // A call rings with a dialog in the main window and a ringtone instead of a notification.
             if let LiveEvent::Upsert { message, author, .. } = &ev {
                 match (&message.call, &ringing) {
-                    (Some(CallNote::Ringing { url }), Some(convert::Ringing::Incoming { id }))
+                    (Some(CallNote::Ringing { url }), Some(convert::Ringing::Incoming { id, meeting_id }))
                         if may_ring(app, shared, message) =>
                     {
                         // The dialog gets a name the push did not bring from the directory.
@@ -117,6 +118,7 @@ pub(super) fn handle_incoming(
                             id: id.clone(),
                             chat_id: message.chat_id.0.clone(),
                             url: url.clone(),
+                            meeting_id: meeting_id.clone(),
                             caller,
                         };
                         crate::ring::incoming(app, ring);
@@ -144,8 +146,9 @@ pub(super) fn handle_incoming(
                 }
                 sh.pending.entry(chat.clone()).or_default().push(ev);
                 if first {
+                    let departures = sh.departures(&chat);
                     let (app, shared) = (app.clone(), shared.clone());
-                    tauri::async_runtime::spawn(async move { add_chat(app, shared, chat).await });
+                    tauri::async_runtime::spawn(async move { add_chat(app, shared, chat, departures).await });
                 }
                 return;
             }
@@ -160,7 +163,7 @@ pub(super) fn handle_incoming(
             {
                 notify(app, shared, message, author.as_ref(), *alert);
             }
-            let _ = app.emit(EVENT, &ev);
+            emit_live(app, connection, ev);
         }
         Incoming::Text(_) => {}
         Incoming::Closed => {
@@ -182,7 +185,8 @@ pub(super) fn handle_incoming(
                     not_followed: sh.not_followed.clone(),
                 });
             }
-            let _ = app.emit(EVENT, &LiveEvent::Connection { online: false });
+            let connection = shared.lock().map_or(0, |sh| sh.connection);
+            emit_live(app, connection, LiveEvent::Connection { online: false });
             let app = app.clone();
             tauri::async_runtime::spawn(async move { reconnect_loop(app, generation).await });
         }
@@ -202,11 +206,7 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
             false
         }
         LiveEvent::ChatRemoved { chat_id } => {
-            let id = &chat_id.0;
-            sh.forget_title(id);
-            sh.last.remove(id);
-            sh.muted.remove(id);
-            sh.pending.remove(id);
+            sh.forget_chat(&chat_id.0);
             true
         }
         LiveEvent::ChatChanged {
@@ -227,6 +227,7 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
             true
         }
         LiveEvent::Mutings { chats } => {
+            sh.muted_threads.clear();
             sh.muted = chats.iter().map(|(id, level)| (id.0.clone(), *level)).collect();
             true
         }
@@ -295,19 +296,21 @@ fn newer_reactions(
 /// command that did it records the chat a moment later: only a chat still unknown is fetched.
 async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String) {
     tokio::time::sleep(Duration::from_secs(2)).await;
-    {
+    let departures = {
         let Ok(mut sh) = shared.lock() else { return };
         if sh.titles.contains_key(&chat_id) || sh.pending.contains_key(&chat_id) {
             return;
         }
         sh.pending.insert(chat_id.clone(), vec![]);
-    }
-    add_chat(app, shared, chat_id).await;
+        sh.departures(&chat_id)
+    };
+    add_chat(app, shared, chat_id, departures).await;
 }
 
 /// Fetches a chat that is not in the list yet (`get_chats_info`, plus the profile of a direct
 /// chat's peer the app does not know) and hands it to the UI together with the events held for it.
-async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String) {
+/// Not if the user has left it meanwhile: `departures` is how many times they had by the start.
+async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String, departures: u64) {
     let state = app.state::<AppState>();
     let mut fetched = None;
     // Right after a (re)connection the new `Live` may not be stored yet.
@@ -332,8 +335,11 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
             _ => false,
         };
         if vouched {
-            if let Ok(mut sh) = shared.lock() {
-                sh.pending.remove(&chat_id);
+            let waited = shared
+                .lock()
+                .is_ok_and(|mut sh| sh.take_pending(&chat_id, departures).is_some());
+            if !waited {
+                return;
             }
             service::adopt(&app, &shared, chat);
             return;
@@ -341,7 +347,9 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
     }
     let held = {
         let Ok(mut sh) = shared.lock() else { return };
-        let held = sh.pending.remove(&chat_id).unwrap_or_default();
+        let Some(held) = sh.take_pending(&chat_id, departures) else {
+            return;
+        };
         match fetched {
             Some((chat, users)) => {
                 let peer_name = match &chat.kind {
@@ -356,7 +364,7 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
                 sh.note_chat(&chat, title);
                 sh.learn_names(&users);
                 let section = chat.home_section().to_owned();
-                let _ = app.emit(EVENT, &LiveEvent::ChatAdded { chat, section, users });
+                emit_live(&app, sh.connection, LiveEvent::ChatAdded { chat, section, users });
             }
             // Known from now on even if the fetch failed: its messages are not held again.
             None => {
@@ -365,7 +373,7 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
         }
         // Emitted under the lock: events that arrive meanwhile wait and come after these.
         for ev in &held {
-            let _ = app.emit(EVENT, ev);
+            emit_live(&app, sh.connection, ev.clone());
         }
         held
     };
@@ -432,10 +440,9 @@ fn learn_mentions(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, m: &Message, 
         if users.is_empty() {
             return;
         }
-        if let Ok(mut sh) = shared.lock() {
-            sh.learn_names(&users);
-        }
-        let _ = app.emit(EVENT, &LiveEvent::Users { users });
+        let Ok(mut sh) = shared.lock() else { return };
+        sh.learn_names(&users);
+        emit_live(&app, sh.connection, LiveEvent::Users { users });
     });
 }
 

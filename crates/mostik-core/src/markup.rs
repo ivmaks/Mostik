@@ -279,11 +279,15 @@ fn hides(c: char) -> bool {
 /// Hosts of the Telemost meeting pages.
 pub const MEETING_HOSTS: [&str; 2] = ["telemost.360.yandex.ru", "telemost.yandex.ru"];
 
+/// Whether a URL has one of the approved HTTPS Telemost origins.
+pub fn is_meeting_origin(url: &Url) -> bool {
+    url.scheme() == "https" && url.port().is_none() && url.host_str().is_some_and(|h| MEETING_HOSTS.contains(&h))
+}
+
 /// Whether the link is a Telemost meeting, including bare `/private-join/` pages.
 pub fn is_meeting_url(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| {
-        u.scheme() == "https"
-            && u.host_str().is_some_and(|h| MEETING_HOSTS.contains(&h))
+        is_meeting_origin(&u)
             && ["/j/", "/private-join/"]
                 .iter()
                 .any(|p| u.path().strip_prefix(p).is_some_and(|id| !id.is_empty()))
@@ -1598,6 +1602,23 @@ mod tests {
 
     const ANNA: &str = "aaaa0001-0000-4000-8000-000000000001";
     const IVAN: &str = "bbbb0002-0000-4000-8000-000000000002";
+
+    #[test]
+    fn text_mentions_include_group_and_personal_references() {
+        let who = Mentionable {
+            people: &["Ivan", "here"],
+            channels: &["backend", "channel"],
+            ids: &[],
+        };
+        let user = Me { id: IVAN, name: "Ivan" };
+        for text in ["@ALL", "@backend", "@channel", "@all `@Ivan`", "@all **@Ivan**"] {
+            assert!(mentions_me(text, &who, user), "{text}");
+        }
+        assert!(mentions_me("@here", &who, me("here")));
+        assert!(!mentions_me("@here", &who, user));
+        assert!(!mentions_me(&format!("@{ANNA}"), &who, user));
+        assert!(mentions_me(&format!("[@{IVAN}](https://x.y) @all"), &who, user));
+    }
 
     #[test]
     fn mentions_by_id() {

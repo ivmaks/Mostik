@@ -313,9 +313,12 @@ mod tests {
         });
         let json = round_trip(LiveEvent::Status(PresenceInfo {
             user: UserId("u1".into()),
-            online: Some(true),
+            heartbeat_ago_ms: Some(1000),
+            heartbeat_at_ms: None,
             availability: Availability::Away,
             status: None,
+            status_unknown: false,
+            heartbeat_unknown: false,
         }));
         // A newtype variant carries the tag among the fields of its content.
         assert_eq!(json["type"], "status");
@@ -334,31 +337,44 @@ mod tests {
         pinned(
             LiveEvent::Status(PresenceInfo {
                 user: UserId("u1".into()),
-                online: Some(true),
+                heartbeat_ago_ms: Some(1000),
+                heartbeat_at_ms: None,
                 availability: Availability::DoNotDisturb,
                 status: Some(CustomStatus {
+                    until: None,
                     emoji: "🌴".into(),
                     text: "Vacation".into(),
                     in_meeting: false,
                 }),
+                status_unknown: false,
+                heartbeat_unknown: false,
             }),
             json!({
-                "type": "status", "user": "u1", "online": true, "availability": "DoNotDisturb",
+                "type": "status", "user": "u1", "heartbeat_ago_ms": 1000, "availability": "DoNotDisturb",
                 "status": { "emoji": "🌴", "text": "Vacation" },
             }),
         );
+        let meeting = Meeting {
+            chat_id: chat("c1"),
+            url: "https://telemost.yandex.ru/j/1".into(),
+            started: 100,
+            participants: 2,
+            ended: false,
+            version: Some(9_007_199_254_740_993),
+        };
+        let payload = json!({
+            "type": "meeting", "chat_id": "c1", "url": "https://telemost.yandex.ru/j/1",
+            "started": 100, "participants": 2, "ended": false, "version": "9007199254740993",
+        });
+        pinned(LiveEvent::Meeting(meeting.clone()), payload.clone());
+        let mut numeric_payload = payload;
+        numeric_payload["version"] = json!(200);
         pinned(
             LiveEvent::Meeting(Meeting {
-                chat_id: chat("c1"),
-                url: "https://telemost.yandex.ru/j/1".into(),
-                started: 100,
-                participants: 2,
-                ended: false,
+                version: Some(200),
+                ..meeting
             }),
-            json!({
-                "type": "meeting", "chat_id": "c1", "url": "https://telemost.yandex.ru/j/1",
-                "started": 100, "participants": 2, "ended": false,
-            }),
+            numeric_payload,
         );
         pinned(
             LiveEvent::ThreadLeft {

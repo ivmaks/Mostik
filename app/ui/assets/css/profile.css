@@ -36,4 +36,4 @@
 
 /* ── DMs and “Drafts & sent” ────────────────────────────────────── */
 
-.sb-scroll.hidden { display: none; }
+.sb-list.hidden { display: none; }

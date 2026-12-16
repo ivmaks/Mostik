@@ -14,7 +14,7 @@ const RECENT_MAX: usize = 27;
 pub enum Source {
     /// Any Unicode emoji: inserted into the message text.
     Text,
-    /// Telemost reactions: the server accepts only types `100101…100157`.
+    /// Telemost reactions: the server accepts only types `100101…100159`.
     Reactions,
 }
 

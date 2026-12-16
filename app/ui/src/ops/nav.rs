@@ -14,6 +14,9 @@ use crate::bridge;
 /// How many chats [`Memory`] keeps: the one visited longest ago goes first.
 const KEPT: usize = 50;
 
+/// How many threads of a chat keep where they were left: the one left longest ago goes first.
+const THREADS_KEPT: usize = 30;
+
 /// Where a thread was left: at its bottom, following new replies, or with message `ts` this far
 /// below the top of the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +34,9 @@ pub struct Found {
     pub org: Option<u64>,
     pub messages: Vec<Message>,
     pub people: Vec<User>,
+    /// The messages are of other forms of the words, and more of them may be there than came: the
+    /// words are asked for again, not answered by these.
+    pub partial: bool,
 }
 
 impl Found {
@@ -70,8 +76,8 @@ struct ChatView {
     /// Where its feed was left: the message at the top of the view and how far below the top it
     /// started; none at the bottom.
     feed: Option<(Timestamp, f64)>,
-    /// Where its thread was left, with the thread's parent.
-    thread: Option<(Timestamp, Spot)>,
+    /// Where its threads were left, by their parents, the latest last.
+    threads: Vec<(Timestamp, Spot)>,
     /// What lay over it as it was left; none while it is open (that is `Ctx::panes`).
     panes: Vec<Pane>,
     search: Option<Search>,
@@ -132,7 +138,14 @@ impl Memory {
             && Pane::thread(&view.panes) == Some(ts)
         {
             view.panes.retain(|p| !matches!(p, Pane::Thread(_)));
-            view.thread = None;
+        }
+        self.forget_spot(chat, ts);
+    }
+
+    /// Where the thread of message `parent` of chat `chat` was left is forgotten.
+    fn forget_spot(&mut self, chat: &ChatId, parent: Timestamp) {
+        if let Some((_, view)) = self.0.iter_mut().find(|(id, _)| id == chat) {
+            view.threads.retain(|(of, _)| *of != parent);
         }
     }
 
@@ -265,16 +278,15 @@ pub fn close_details(c: Ctx) {
 }
 
 /// The thread of message `parent` of the current chat, opened by the user: in place of what the
-/// right pane shows. The same thread goes on where it was; another one opens anew.
+/// right pane shows, which keeps where it was.
 pub(super) fn show_thread(c: Ctx, parent: Timestamp) {
-    if c.thread.get_untracked() != Some(parent) {
-        forget_thread_spot(&c.current.get_untracked());
-    }
     open(c, Pane::Thread(parent));
 }
 
 /// "×" of the thread pane: the thread closes, and stays closed when the user comes back to the chat.
+/// Opened again, it goes on where it was.
 pub fn close_thread(c: Ctx) {
+    measure();
     drop_thread(c);
 }
 
@@ -283,13 +295,12 @@ pub(super) fn drop_thread(c: Ctx) {
     if c.thread.with_untracked(Option::is_none) {
         return;
     }
-    forget_thread_spot(&c.current.get_untracked());
     c.panes.update(|p| p.retain(|p| !matches!(p, Pane::Thread(_))));
 }
 
 /// Nothing over the current chat: the chat itself is wanted, which in a narrow window a pane covers.
 pub(super) fn close_all(c: Ctx) {
-    forget_thread_spot(&c.current.get_untracked());
+    measure();
     c.panes.set(vec![]);
 }
 
@@ -326,7 +337,7 @@ pub(super) fn switch(c: Ctx, from: &ChatId, to: &ChatId) -> Vec<Pane> {
         });
         if !there {
             back.retain(|p| !matches!(p, Pane::Thread(_)));
-            forget_thread_spot(to);
+            forget_thread_spot(to, parent);
         }
     }
     back
@@ -343,7 +354,7 @@ pub(super) fn thread_gone(c: Ctx, chat: &ChatId, ts: Timestamp) {
         if c.thread.get_untracked() == Some(ts) {
             drop_thread(c);
         }
-        return;
+        return forget_thread_spot(chat, ts);
     }
     MEMORY.with_borrow_mut(|m| m.thread_gone(chat, ts));
 }
@@ -396,30 +407,65 @@ pub fn keep_feed_spot(id: &ChatId, spot: Option<(Timestamp, f64)>) {
     });
 }
 
+thread_local! {
+    /// The chat whose feed follows its bottom, being near it, without showing its very end: the last
+    /// messages may be out of view.
+    static SHORT_OF_END: RefCell<Option<ChatId>> = const { RefCell::new(None) };
+}
+
+/// Keeps whether the feed of chat `id`, the open one, is `short` of its very end though it follows it.
+pub fn keep_short_of_end(id: &ChatId, short: bool) {
+    SHORT_OF_END.with_borrow_mut(|s| {
+        if short {
+            *s = Some(id.clone());
+        } else if s.as_ref() == Some(id) {
+            *s = None;
+        }
+    });
+}
+
+/// Whether the feed of chat `id` is at its bottom: what comes shows at once, and what is there has been
+/// in view.
+pub(super) fn feed_at_end(id: &ChatId) -> bool {
+    feed_spot(id).is_none() && SHORT_OF_END.with_borrow(|s| s.as_ref() != Some(id))
+}
+
+/// Whether the thread of message `parent` of chat `id` is at its bottom, as far as known.
+pub(super) fn thread_at_end(id: &ChatId, parent: Timestamp) -> bool {
+    !matches!(thread_spot(id, parent), Some(Spot::At(..)))
+}
+
+/// Whether the thread of message `parent` of chat `id` is known to be at its bottom: its last reply in view.
+pub(super) fn thread_at_bottom(id: &ChatId, parent: Timestamp) -> bool {
+    matches!(thread_spot(id, parent), Some(Spot::Bottom))
+}
+
 /// Where the thread of message `parent` of chat `id` was left, if it was.
 pub fn thread_spot(id: &ChatId, parent: Timestamp) -> Option<Spot> {
     MEMORY.with_borrow(|m| {
-        m.get(id)
-            .and_then(|view| view.thread)
-            .filter(|(of, _)| *of == parent)
-            .map(|(_, spot)| spot)
+        let view = m.get(id)?;
+        view.threads.iter().find(|(of, _)| *of == parent).map(|(_, spot)| *spot)
     })
 }
 
 /// Keeps where the thread of message `parent` of chat `id` is.
 pub fn keep_thread_spot(id: &ChatId, parent: Timestamp, spot: Spot) {
     if !id.0.is_empty() {
-        MEMORY.with_borrow_mut(|m| m.entry(id).thread = Some((parent, spot)));
+        MEMORY.with_borrow_mut(|m| {
+            let threads = &mut m.entry(id).threads;
+            threads.retain(|(of, _)| *of != parent);
+            if threads.len() >= THREADS_KEPT {
+                threads.remove(0);
+            }
+            threads.push((parent, spot));
+        });
     }
 }
 
-/// The thread of chat `id` opens anew next time: at its top, or at the reply jumped to.
-pub(super) fn forget_thread_spot(id: &ChatId) {
-    MEMORY.with_borrow_mut(|m| {
-        if let Some((_, view)) = m.0.iter_mut().find(|(chat, _)| chat == id) {
-            view.thread = None;
-        }
-    });
+/// Where the thread of message `parent` of chat `id` was left does not count: it is gone, or it goes to
+/// a reply jumped to.
+pub(super) fn forget_thread_spot(id: &ChatId, parent: Timestamp) {
+    MEMORY.with_borrow_mut(|m| m.forget_spot(id, parent));
 }
 
 /// Keeps the search the user leaves chat `id` with, if there is one to come back to.
@@ -444,6 +490,20 @@ mod tests {
 
     fn user(id: &str) -> Pane {
         Pane::Profile(UserId(id.into()))
+    }
+
+    /// Near the bottom the feed follows it, but what is below the view is not at its end yet.
+    #[test]
+    fn a_feed_short_of_its_end_is_not_at_it() {
+        let (a, b) = (chat("short-a"), chat("short-b"));
+        assert!(feed_at_end(&a));
+        keep_short_of_end(&a, true);
+        assert!(!feed_at_end(&a) && feed_at_end(&b));
+        // Another chat's feed says nothing of this one.
+        keep_short_of_end(&b, false);
+        assert!(!feed_at_end(&a));
+        keep_short_of_end(&a, false);
+        assert!(feed_at_end(&a));
     }
 
     /// Each pane opened goes over the one before, and closing it shows that one again.
@@ -534,8 +594,7 @@ mod tests {
         assert!(m.get(&chat("5")).is_none());
     }
 
-    /// A chat's feed keeps where it was left, and its thread where that thread was left: another
-    /// thread opens anew.
+    /// A chat's feed keeps where it was left, and so does each of its threads.
     #[test]
     fn where_lists_were_left_is_kept_per_chat_and_thread() {
         let (a, b) = (chat("a"), chat("b"));
@@ -547,11 +606,22 @@ mod tests {
         assert_eq!(thread_spot(&a, 7), Some(Spot::At(9, 30.0)));
         assert_eq!(thread_spot(&a, 8), None);
         assert_eq!(thread_spot(&b, 8), Some(Spot::Bottom));
-        // At the bottom again: nothing kept. A thread opened anew forgets where the last one was.
+        // Another thread opened in its place does not take the first one's.
+        keep_thread_spot(&a, 8, Spot::Bottom);
+        keep_thread_spot(&a, 7, Spot::At(11, 5.0));
+        assert_eq!(thread_spot(&a, 7), Some(Spot::At(11, 5.0)));
+        assert_eq!(thread_spot(&a, 8), Some(Spot::Bottom));
+        // At the bottom again: nothing kept.
         keep_feed_spot(&a, None);
         assert_eq!(feed_spot(&a), None);
-        forget_thread_spot(&a);
+        forget_thread_spot(&a, 7);
         assert_eq!(thread_spot(&a, 7), None);
+        assert_eq!(thread_spot(&a, 8), Some(Spot::Bottom));
+        for parent in 100..100 + THREADS_KEPT as Timestamp {
+            keep_thread_spot(&a, parent, Spot::Bottom);
+        }
+        assert_eq!(thread_spot(&a, 8), None);
+        assert_eq!(thread_spot(&a, 100), Some(Spot::Bottom));
         // A chat gone takes everything with it.
         forget(&b);
         assert_eq!(thread_spot(&b, 8), None);
@@ -563,12 +633,12 @@ mod tests {
         let mut m = Memory::default();
         let a = chat("a");
         m.switch(Some(&a), vec![Pane::Thread(5), user("x")], &chat("b"));
-        m.entry(&a).thread = Some((5, Spot::Bottom));
+        m.entry(&a).threads = vec![(5, Spot::Bottom)];
         m.thread_gone(&a, 6);
         assert_eq!(m.get(&a).map(|v| v.panes.len()), Some(2));
         m.thread_gone(&a, 5);
         assert_eq!(m.get(&a).map(|v| v.panes.clone()), Some(vec![user("x")]));
-        assert_eq!(m.get(&a).and_then(|v| v.thread), None);
+        assert_eq!(m.get(&a).map(|v| v.threads.len()), Some(0));
     }
 
     /// Only a thread nothing is over is in front of the user: its replies are read as they come.
@@ -601,6 +671,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         };
         let reply = |chat_id: &str, ts, parent| Message {

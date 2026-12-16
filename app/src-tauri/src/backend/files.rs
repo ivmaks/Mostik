@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mostik_core::{ChatId, Message, Timestamp, UserId};
-use mostik_ipc::cmd::{
-    self, Args, DownloadArgs, FileArgs, Out, PathArgs, SaveArgs, SendFilesArgs, UploadFileArgs, UrlArgs,
-};
+use mostik_ipc::cmd::{self, Args, DownloadArgs, FileArgs, Out, SaveArgs, SendFilesArgs, UploadFileArgs, UrlArgs};
 use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::id_pattern;
 use mostik_yandex::web::{DiskFile, WebClient, WebError, percent_decode};
@@ -16,13 +14,13 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::messages::sent_from_reply;
-use super::{AppState, Live, PendingFile, allow_files, live, push, sending_options, service, target_chat, text};
+use super::{AppState, Live, PendingFile, live, push, sending_options, service, target_chat, text};
 use crate::call;
 
 /// In-memory attachment cache: showing an image again does not hit the network.
 #[derive(Default)]
 pub(super) struct FileCache {
-    items: std::collections::HashMap<String, (Arc<Vec<u8>>, String)>,
+    items: std::collections::HashMap<String, (bytes::Bytes, String)>,
     order: std::collections::VecDeque<String>,
     bytes: usize,
 }
@@ -30,12 +28,36 @@ pub(super) struct FileCache {
 const FILE_CACHE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The largest attachment served to the UI (an image, whole or a preview): it is held in memory.
-const SERVED_FILE_LIMIT: u64 = 50 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const SERVED_FILE_LIMIT: u64 = 50 * MIB;
+pub(super) const PREVIEW_LIMIT: u64 = 12 * MIB;
+static PREVIEW_BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+
+fn remote_limit(size: Option<&str>) -> u64 {
+    if size.is_some() {
+        PREVIEW_LIMIT
+    } else {
+        SERVED_FILE_LIMIT
+    }
+}
+
+async fn preview_budget(
+    budget: &tokio::sync::Semaphore,
+    limit: u64,
+    prefetch: bool,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    let permits = limit.div_ceil(MIB) as u32;
+    if prefetch {
+        budget.try_acquire_many(permits).ok()
+    } else {
+        budget.acquire_many(permits).await.ok()
+    }
+}
 
 /// The largest attachment saved to "Downloads".
 const SAVED_FILE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 
-use mostik_ipc::SAVES_AT_ONCE;
+use mostik_ipc::{ATTACHMENTS_PER_MESSAGE, PickedFiles, SAVES_AT_ONCE};
 
 /// The attachments of the messages the UI got, by file id: their names and sizes as the messages
 /// give them. Only these are saved, under these names: a script in the window cannot have any
@@ -296,11 +318,11 @@ impl Drop for Saving<'_> {
 }
 
 impl FileCache {
-    fn get(&self, key: &str) -> Option<(Arc<Vec<u8>>, String)> {
+    fn get(&self, key: &str) -> Option<(bytes::Bytes, String)> {
         self.items.get(key).cloned()
     }
 
-    fn put(&mut self, key: String, bytes: Arc<Vec<u8>>, kind: String) {
+    fn put(&mut self, key: String, bytes: bytes::Bytes, kind: String) {
         if self.items.contains_key(&key) || bytes.len() > FILE_CACHE_LIMIT / 4 {
             return;
         }
@@ -377,76 +399,129 @@ fn thumbnail(mut source: impl std::io::BufRead + std::io::Seek, size: u64) -> Op
     Some(png.into_inner())
 }
 
-async fn serve_thumbnail(path: String, kept: Option<bytes::Bytes>) -> Result<(Vec<u8>, String), String> {
+async fn serve_thumbnail(file: SelectedFile) -> Result<(bytes::Bytes, String), String> {
     let permit = THUMBNAILS.acquire().await.map_err(|e| e.to_string())?;
+    let data = file.read(mostik_ipc::THUMB_MAX).await.map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        match kept {
-            Some(data) => thumbnail(std::io::Cursor::new(&data), data.len() as u64),
-            None => {
-                let file = std::fs::File::open(path).ok()?;
-                let size = file.metadata().ok()?.len();
-                thumbnail(std::io::BufReader::new(file), size)
-            }
-        }
+        thumbnail(std::io::Cursor::new(&data), data.len() as u64)
     })
     .await
     .map_err(|e| e.to_string())?
-    .map(|png| (png, "image/png".into()))
+    .map(|png| (png.into(), "image/png".into()))
     .ok_or_else(|| "no thumbnail".into())
 }
 
-/// Serves an attachment for the `mostikfile://localhost/<id>?size=…` scheme.
-pub async fn serve_file(app: &AppHandle, path: &str, query: Option<&str>) -> Result<(Vec<u8>, String), String> {
-    let id = percent_decode(path.trim_start_matches('/'));
-    if id.is_empty() || id.contains("..") {
+#[derive(Debug, PartialEq, Eq)]
+enum FileRoute<'a> {
+    Remote(&'a str),
+    Local(&'a str),
+    Emoji(&'a str),
+}
+
+/// Route before decoding so anything inside a remote identifier stays remote.
+fn file_route(path: &str) -> Option<FileRoute<'_>> {
+    let (route, id) = path.strip_prefix('/')?.split_once('/')?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    match route {
+        "remote" => Some(FileRoute::Remote(id)),
+        "local" if id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') => {
+            Some(FileRoute::Local(id))
+        }
+        "emoji" => Some(FileRoute::Emoji(id)),
+        _ => None,
+    }
+}
+
+/// Holds a local preview reservation through the protocol response.
+pub struct ServedFile {
+    pub bytes: bytes::Bytes,
+    pub kind: String,
+    pub local: bool,
+    _budget: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+/// Serves a remote attachment, a local selection or a cached emoji image.
+pub async fn serve_file(app: &AppHandle, path: &str, query: Option<&str>) -> Result<ServedFile, String> {
+    let route = file_route(path).ok_or("bad file identifier")?;
+    let id = match route {
+        FileRoute::Emoji(id) => {
+            let (bytes, kind) = service::serve(app, &percent_decode(id)).await?;
+            return Ok(ServedFile {
+                bytes: bytes.into(),
+                kind,
+                local: false,
+                _budget: None,
+            });
+        }
+        FileRoute::Local(id) => {
+            let state = app.state::<AppState>();
+            let thumb = query == Some("size=thumb");
+            let budget = if thumb {
+                None
+            } else {
+                preview_budget(&PREVIEW_BUDGET, PREVIEW_LIMIT, false).await
+            };
+            let file = selection(&state, id)?;
+            let (bytes, kind) = if thumb {
+                serve_thumbnail(file).await?
+            } else {
+                let bytes = file.read(PREVIEW_LIMIT).await.map_err(|e| e.to_string())?;
+                if imagesize::blob_size(&bytes)
+                    .is_ok_and(|d| (d.width as u64).saturating_mul(d.height as u64) > PREVIEW_PIXELS)
+                {
+                    return Err("too large to preview".into());
+                }
+                (
+                    bytes,
+                    mime_guess::from_path(&file.name)
+                        .first_or_octet_stream()
+                        .essence_str()
+                        .to_owned(),
+                )
+            };
+            // A card can be removed while a preview waits to be read or decoded.
+            selection(&state, id)?;
+            return Ok(ServedFile {
+                bytes,
+                kind,
+                local: true,
+                _budget: budget,
+            });
+        }
+        FileRoute::Remote(id) => percent_decode(id),
+    };
+    if !mostik_yandex::web::valid_file_id(&id) {
         return Err("bad file identifier".into());
-    }
-    if let Some(emoji) = id.strip_prefix("emoji/") {
-        return service::serve(app, emoji).await;
-    }
-    // A preview of a file the user picked, pasted or dropped (the image of a new custom emoji, a
-    // picture attached to a message); no other files. A pasted one is in memory.
-    if let Some(path) = id.strip_prefix("local/") {
-        let state = app.state::<AppState>();
-        if !state.allowed_files.lock().is_ok_and(|a| a.contains(path)) {
-            return Err("not a picked file".into());
-        }
-        let kept = state.kept_files.lock().ok().and_then(|k| k.get(path).cloned());
-        if query.is_some_and(|q| q.split('&').any(|kv| kv == "size=thumb")) {
-            return serve_thumbnail(path.to_owned(), kept).await;
-        }
-        let bytes = match kept {
-            Some(bytes) => bytes.to_vec(),
-            None => tokio::fs::read(path).await.map_err(|e| e.to_string())?,
-        };
-        // Decoded, a picture of many pixels takes far more memory than its file: none for a preview.
-        if imagesize::blob_size(&bytes).is_ok_and(|d| (d.width as u64).saturating_mul(d.height as u64) > PREVIEW_PIXELS)
-        {
-            return Err("too large to preview".into());
-        }
-        let kind = mime_guess::from_path(path)
-            .first_or_octet_stream()
-            .essence_str()
-            .to_owned();
-        return Ok((bytes, kind));
     }
     let size = query
         .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("size=")))
-        .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     let started = std::time::Instant::now();
     let live = live(&app.state::<AppState>()).await?;
-    let (bytes, kind) = cached_file(&live, &id, size).await?;
+    let (bytes, kind) = cached_file(&live, &id, size, false).await?;
     eprintln!(
         "file {} {size:?}: {} bytes, {kind}, {:?}",
         id_pattern(&id),
         bytes.len(),
         started.elapsed()
     );
-    Ok((bytes.as_ref().clone(), kind))
+    Ok(ServedFile {
+        bytes,
+        kind,
+        local: false,
+        _budget: None,
+    })
 }
 
-async fn cached_file(live: &Live, id: &str, size: Option<&str>) -> Result<(Arc<Vec<u8>>, String), String> {
+async fn cached_file(
+    live: &Live,
+    id: &str,
+    size: Option<&str>,
+    prefetch: bool,
+) -> Result<(bytes::Bytes, String), String> {
     let key = format!("{id}?{}", size.unwrap_or(""));
     let cached = || live.files.lock().ok().and_then(|c| c.get(&key));
     if let Some(hit) = cached() {
@@ -459,25 +534,35 @@ async fn cached_file(live: &Live, id: &str, size: Option<&str>) -> Result<(Arc<V
         .entry(key.clone())
         .or_default()
         .clone();
-    let _guard = lock.lock().await;
+    let _guard = if prefetch {
+        lock.try_lock().map_err(|_| "preview is already loading")?
+    } else {
+        lock.lock().await
+    };
     // Someone else may have fetched it while we waited for the lock.
-    if let Some(hit) = cached() {
-        return Ok(hit);
-    }
-    let fetched = live
-        .web
-        .fetch_file(id, size, SERVED_FILE_LIMIT)
-        .await
-        .map_err(|e| e.to_string());
-    if let Ok(mut d) = live.downloads.lock() {
+    let result = if let Some(hit) = cached() {
+        Ok(hit)
+    } else if let Some(_budget) = preview_budget(&PREVIEW_BUDGET, remote_limit(size), prefetch).await {
+        live.web
+            .fetch_file(id, size, remote_limit(size))
+            .await
+            .map(|(bytes, kind)| {
+                let bytes = bytes::Bytes::from(bytes);
+                if let Ok(mut c) = live.files.lock() {
+                    c.put(key.clone(), bytes.clone(), kind.clone());
+                }
+                (bytes, kind)
+            })
+            .map_err(|e| e.to_string())
+    } else {
+        Err("preview budget is busy".into())
+    };
+    if let Ok(mut d) = live.downloads.lock()
+        && Arc::strong_count(&lock) == 2
+    {
         d.remove(&key);
     }
-    let (bytes, kind) = fetched?;
-    let bytes = Arc::new(bytes);
-    if let Ok(mut c) = live.files.lock() {
-        c.put(key, bytes.clone(), kind.clone());
-    }
-    Ok((bytes, kind))
+    result
 }
 
 /// How many image previews are fetched at the same time.
@@ -502,7 +587,7 @@ pub(super) fn prefetch_previews(live: Arc<Live>, messages: &[Message]) {
             .map(|id| {
                 let live = live.clone();
                 async move {
-                    let _ = cached_file(&live, &id, Some("middle")).await;
+                    let _ = cached_file(&live, &id, Some("middle"), true).await;
                 }
             })
             .collect();
@@ -532,12 +617,15 @@ pub async fn save_file(
         download,
     } = args;
     // Before anything else waits: a cancel coming meanwhile finds the save.
+    let generation = state.session.current();
     let mut stopped = match state.saves.lock() {
-        Ok(mut saves) => saves.start(download),
-        Err(_) => return Err("could not save the file".into()),
+        Ok(mut saves) if state.session.is_current(generation) => saves.start(download),
+        _ => return Err("could not save the file".into()),
     };
-    let saved = save_file_as(&app, &state, file_id, name, download, &mut stopped).await;
-    if let Ok(mut saves) = state.saves.lock() {
+    let saved = save_file_as(&app, &state, file_id, name, (download, generation), &mut stopped).await;
+    if let Ok(mut saves) = state.saves.lock()
+        && state.session.is_current(generation)
+    {
         saves.end(download);
     }
     saved
@@ -549,15 +637,16 @@ async fn save_file_as(
     state: &AppState,
     file_id: String,
     name: String,
-    download: u64,
+    (download, generation): (u64, u64),
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<String, String> {
     if !mostik_yandex::web::valid_file_id(&file_id) {
         return Err("bad file identifier".into());
     }
-    // Read before the connection: a sign-out taking it away has renewed the session first.
-    let generation = state.session.current();
     let live = live(state).await?;
+    if !state.session.is_current(generation) {
+        return Err(STOPPED.into());
+    }
     let rule = state
         .known_files
         .lock()
@@ -573,16 +662,42 @@ async fn save_file_as(
         None => {
             let _saving = Saving::start(&state.saving).ok_or(cmd::DOWNLOADS_BUSY)?;
             // Stopped while it waited: nothing is written.
-            if stopped.try_recv().is_ok() {
+            if !matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
                 return Err(STOPPED.into());
             }
             let dir = app.path().download_dir().map_err(|e| e.to_string())?;
-            let (path, file) = crate::downloads::create_new(&dir, &crate::downloads::safe_name(&name))
+            let staging = dir.clone();
+            let save_failed = |e: std::io::Error| {
+                eprintln!("could not save the file: {e}");
+                cmd::DOWNLOAD_SAVE_FAILED.to_owned()
+            };
+            let (file, staged) = tokio::task::spawn_blocking(move || crate::downloads::stage(&staging))
                 .await
-                .map_err(|e| format!("could not save the file: {e}"))?;
-            download_to(app, &live, (&file_id, download), file, &path, rule.limit, stopped).await?;
-            crate::downloads::mark_from_internet(&path);
-            if let Ok(mut known) = state.known_files.lock() {
+                .map_err(|e| e.to_string())?
+                .map_err(save_failed)?;
+            download_to(app, &live, (&file_id, download), file.into(), rule.limit, stopped).await?;
+            if !matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                return Err(STOPPED.into());
+            }
+            let safe = crate::downloads::safe_name(&name);
+            let handle = app.clone();
+            let path = tokio::task::spawn_blocking(move || {
+                if !super::session_goes_on(&handle, generation) {
+                    return Err(STOPPED.into());
+                }
+                crate::downloads::publish(staged, &dir, &safe).map_err(save_failed)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if let Ok(mut known) = state.known_files.lock()
+                && state.session.is_current(generation)
+            {
                 known.saved(&file_id, &name, path.clone());
             }
             remember_saved(app, state, generation, &live.me, &file_id, &name, path.clone());
@@ -662,15 +777,14 @@ impl<W: tokio::io::AsyncWrite + Unpin, F: FnMut(u64) + Unpin> tokio::io::AsyncWr
 /// What a save stopped by [`cancel_download`] fails with.
 const STOPPED: &str = "the download was cancelled";
 
-/// Writes attachment `file_id` into `file`, just created at `path`, as it arrives, up to `limit`
+/// Writes attachment `file_id` into the staging `file`, as it arrives, up to `limit`
 /// bytes, telling the UI how far download `download` has got ([`DOWNLOAD_EVENT`]), until `stopped`
-/// says to stop ([`cancel_download`]); a failed or stopped download leaves no file behind.
+/// says to stop ([`cancel_download`]). The caller publishes the staging file on success.
 async fn download_to(
     app: &AppHandle,
     live: &Live,
     (file_id, download): (&str, u64),
     file: tokio::fs::File,
-    path: &std::path::Path,
     limit: u64,
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
@@ -690,16 +804,22 @@ async fn download_to(
         got: 0,
         report,
     };
-    let downloaded = tokio::select! {
-        done = live.web.download(file_id, &mut out, limit) => done.map_err(|e| e.to_string()),
-        Ok(()) = stopped => Err(STOPPED.to_owned()),
-    };
-    drop(out);
-    if let Err(e) = downloaded {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(e);
+    tokio::select! {
+        done = live.web.download(file_id, &mut out, limit) => done.map(drop).map_err(|e| e.to_string()),
+        _ = stopped => Err(STOPPED.to_owned()),
     }
-    Ok(())
+}
+
+pub(super) fn end_session(state: &AppState) {
+    if let Ok(mut uploads) = state.uploads.lock() {
+        uploads.reset();
+    }
+    if let Ok(mut saves) = state.saves.lock() {
+        *saves = Saves::default();
+    }
+    if let Ok(mut picked) = state.selected_files.lock() {
+        picked.clear();
+    }
 }
 
 /// × on the card of a download going on: it stops, and the part saved goes.
@@ -755,7 +875,7 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("xdg-open");
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
-    command.arg(url);
+    command.arg(mostik_yandex::endpoints::service_url(url).as_ref());
     // With the AppImage's libraries xdg-open and the browser it starts would crash on startup.
     #[cfg(target_os = "linux")]
     crate::appimage::outside(&mut command);
@@ -783,7 +903,7 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{HSTRING, PCWSTR, w};
 
-    let target = HSTRING::from(url);
+    let target = HSTRING::from(mostik_yandex::endpoints::service_url(url).as_ref());
     // SAFETY: both strings are NUL-terminated UTF-16 that live until the call returns.
     let result = unsafe { ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     // Values above 32 mean success; the rest are error codes.
@@ -807,7 +927,8 @@ pub(crate) async fn pick(
     app: &AppHandle,
     dialog: tauri_plugin_dialog::FileDialogBuilder<tauri::Wry>,
     many: bool,
-) -> Result<Vec<PendingFile>, String> {
+) -> Result<PickedFiles, String> {
+    let generation = app.state::<AppState>().session.current();
     let (tx, rx) = tokio::sync::oneshot::channel();
     if many {
         dialog.pick_files(move |picked| {
@@ -820,11 +941,133 @@ pub(crate) async fn pick(
     }
     let picked: Vec<tauri_plugin_dialog::FilePath> = rx.await.map_err(|e| e.to_string())?;
     let paths: Vec<std::path::PathBuf> = picked.into_iter().filter_map(|f| f.into_path().ok()).collect();
-    Ok(allow_files(app, &paths))
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || approve_files(&app, &paths, generation))
+        .await
+        .map_err(|e| e.to_string())
 }
 
-/// Path prefix of the files kept by [`keep_file`]: they have no path on disk.
-pub(super) const KEPT: &str = "kept:";
+#[derive(Clone)]
+pub(super) struct SelectedFile {
+    source: DiskFile,
+    pub(super) name: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    _slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl SelectedFile {
+    pub(super) async fn read(&self, limit: u64) -> Result<bytes::Bytes, WebError> {
+        self.source.read(self.size, limit).await
+    }
+}
+
+pub(super) fn selection(state: &AppState, id: &str) -> Result<SelectedFile, String> {
+    state
+        .selected_files
+        .lock()
+        .ok()
+        .and_then(|picked| picked.get(id).cloned())
+        .ok_or_else(|| cmd::FILE_NOT_SELECTED.to_owned())
+}
+
+fn open_selection(path: &std::path::Path) -> Option<(PendingFile, SelectedFile)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A selected path might have become a pipe before it could be opened.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok().filter(|m| m.is_file())?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let modified = meta.modified().ok()?;
+    let source = DiskFile::from_open(file, modified);
+    let display = PendingFile {
+        path: request_id(),
+        source: Some(path.to_string_lossy().into_owned()),
+        name: name.clone(),
+        size: meta.len(),
+        image: mime_guess::from_path(path)
+            .first()
+            .is_some_and(|m| m.type_() == "image"),
+        modified: modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64),
+    };
+    Some((
+        display,
+        SelectedFile {
+            source,
+            name,
+            size: meta.len(),
+            modified: Some(modified),
+            _slot: None,
+        },
+    ))
+}
+
+/// Leave room for sockets and other app files even with attachments in several drafts.
+static PICKED_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
+
+fn approve_paths(
+    slots: &Arc<tokio::sync::Semaphore>,
+    paths: &[std::path::PathBuf],
+) -> (PickedFiles, Vec<SelectedFile>) {
+    let mut picked = PickedFiles::default();
+    let mut opened = Vec::new();
+    for path in paths {
+        let permit = (opened.len() < ATTACHMENTS_PER_MESSAGE)
+            .then(|| slots.clone().try_acquire_owned().ok())
+            .flatten();
+        let Some(permit) = permit else {
+            picked.limited = true;
+            break;
+        };
+        match open_selection(path) {
+            Some((display, mut file)) => {
+                file._slot = Some(Arc::new(permit));
+                picked.files.push(display);
+                opened.push(file);
+            }
+            None => picked.unopened.push(
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        }
+    }
+    (picked, opened)
+}
+
+fn approve_files(app: &AppHandle, paths: &[std::path::PathBuf], generation: u64) -> PickedFiles {
+    let (picked, opened) = approve_paths(&PICKED_SLOTS, paths);
+    let state = app.state::<AppState>();
+    let Ok(mut selections) = state.selected_files.lock() else {
+        return PickedFiles::default();
+    };
+    if !state.session.is_current(generation) {
+        return PickedFiles::default();
+    }
+    selections.extend(
+        picked
+            .files
+            .iter()
+            .zip(opened)
+            .map(|(display, file)| (display.path.clone(), file)),
+    );
+    picked
+}
+
+/// Allows the files dropped into the main window.
+pub fn allow_files(app: &AppHandle, paths: &[std::path::PathBuf]) -> PickedFiles {
+    approve_files(app, paths, app.state::<AppState>().session.current())
+}
 
 /// The largest file kept in memory by [`keep_file`].
 const KEPT_FILE_LIMIT: usize = 200 * 1024 * 1024;
@@ -832,9 +1075,7 @@ const KEPT_FILE_LIMIT: usize = 200 * 1024 * 1024;
 /// The most bytes all kept files take together.
 const KEPT_TOTAL_LIMIT: usize = 512 * 1024 * 1024;
 
-/// Whether a file of `size` bytes may be kept next to the `kept` ones.
-fn fits(kept: &BTreeMap<String, bytes::Bytes>, size: usize) -> bool {
-    let total: usize = kept.values().map(bytes::Bytes::len).sum();
+fn fits(total: usize, size: usize) -> bool {
     size <= KEPT_FILE_LIMIT && total.saturating_add(size) <= KEPT_TOTAL_LIMIT
 }
 
@@ -861,9 +1102,10 @@ pub async fn keep_file(
         .next()
         .filter(|n| !n.trim().is_empty() && !n.chars().any(char::is_control))
         .unwrap_or("file");
-    let path = format!("{KEPT}{}/{name}", request_id());
+    let path = request_id();
     let file = PendingFile {
         path: path.clone(),
+        source: None,
         name: name.to_owned(),
         size: bytes.len() as u64,
         image: mime_guess::from_path(name)
@@ -872,8 +1114,15 @@ pub async fn keep_file(
         modified: None,
     };
     {
-        let mut kept = state.kept_files.lock().map_err(|e| e.to_string())?;
-        if !fits(&kept, bytes.len()) {
+        let mut picked = state.selected_files.lock().map_err(|e| e.to_string())?;
+        let total = picked
+            .values()
+            .filter_map(|f| match &f.source {
+                DiskFile::Memory(bytes) => Some(bytes.len()),
+                DiskFile::Open { .. } => None,
+            })
+            .sum();
+        if !fits(total, bytes.len()) {
             return Err(text(
                 &app,
                 "Файл слишком большой, чтобы вставить его: прикрепите его кнопкой «+»",
@@ -882,26 +1131,31 @@ pub async fn keep_file(
             .into());
         }
         // The request owns its body: one copy, which the upload then shares.
-        kept.insert(path.clone(), bytes::Bytes::copy_from_slice(bytes));
-    }
-    if let Ok(mut allowed) = state.allowed_files.lock() {
-        allowed.insert(path);
+        picked.insert(
+            path,
+            SelectedFile {
+                source: DiskFile::Memory(bytes::Bytes::copy_from_slice(bytes)),
+                name: file.name.clone(),
+                size: file.size,
+                modified: None,
+                _slot: None,
+            },
+        );
     }
     Ok(file)
 }
 
-/// A file taken off the message (× on its card): a pasted one is no longer kept.
+/// Revokes a selection taken off the message or the emoji dialog.
 #[tauri::command]
 pub fn forget_file(state: tauri::State<'_, AppState>, args: Args<cmd::ForgetFile>) -> Out<cmd::ForgetFile> {
-    let PathArgs { path } = args;
-    if !path.starts_with(KEPT) {
-        return;
-    }
-    if let Ok(mut kept) = state.kept_files.lock() {
-        kept.remove(&path);
-    }
-    if let Ok(mut allowed) = state.allowed_files.lock() {
-        allowed.remove(&path);
+    forget_selections(&state, std::iter::once(&args.path));
+}
+
+pub(super) fn forget_selections<'a>(state: &AppState, ids: impl IntoIterator<Item = &'a String>) {
+    if let Ok(mut picked) = state.selected_files.lock() {
+        for id in ids {
+            picked.remove(id);
+        }
     }
 }
 
@@ -923,6 +1177,7 @@ const UPLOAD_ANSWER: std::time::Duration = std::time::Duration::from_secs(180);
 /// [`cancel_upload`].
 #[derive(Default)]
 pub(super) struct Uploads {
+    requests: std::collections::HashMap<String, futures_util::future::AbortHandle>,
     running: std::collections::HashMap<(String, String), futures_util::future::AbortHandle>,
     /// Files cancelled before their upload began.
     cancelled: std::collections::BTreeSet<(String, String)>,
@@ -1041,8 +1296,9 @@ impl Moved {
 fn mark_sent(state: &AppState, upload: Option<&String>, change: impl FnOnce(&mut SentParts)) {
     if let Some(upload) = upload
         && let Ok(mut uploads) = state.uploads.lock()
+        && let Some(sent) = uploads.sent.get_mut(upload)
     {
-        change(uploads.sent.entry(upload.clone()).or_default());
+        change(sent);
     }
 }
 
@@ -1056,8 +1312,35 @@ pub fn cancel_upload(state: tauri::State<'_, AppState>, args: Args<cmd::CancelUp
 }
 
 impl Uploads {
+    fn start(
+        &mut self,
+        key: String,
+        upload: Option<&String>,
+        abort: futures_util::future::AbortHandle,
+    ) -> Result<(), &'static str> {
+        use std::collections::hash_map::Entry;
+        let Entry::Vacant(request) = self.requests.entry(key) else {
+            return Err(cmd::UPLOAD_BUSY);
+        };
+        request.insert(abort);
+        if let Some(id) = upload {
+            self.sent.entry(id.clone()).or_default();
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for abort in self.requests.values() {
+            abort.abort();
+        }
+        *self = Self::default();
+    }
+
     fn cancel(&mut self, UploadFileArgs { upload, path }: UploadFileArgs) {
         let Some(path) = path else {
+            if let Some(abort) = self.requests.get(&upload) {
+                abort.abort();
+            }
             self.sent.remove(&upload);
             self.cancelled.retain(|(u, _)| u != &upload);
             return;
@@ -1084,6 +1367,38 @@ pub async fn send_files(
     state: tauri::State<'_, AppState>,
     args: Args<cmd::SendFiles>,
 ) -> Result<Out<cmd::SendFiles>, String> {
+    use futures_util::future::{AbortHandle, Abortable};
+    let generation = state.session.current();
+    if args.paths.len() > ATTACHMENTS_PER_MESSAGE {
+        return Err(cmd::TOO_MANY_ATTACHMENTS.into());
+    }
+    let live = live(&state).await?;
+    let key = args.upload.clone().unwrap_or_else(request_id);
+    let (abort, registration) = AbortHandle::new_pair();
+    {
+        let mut uploads = state.uploads.lock().map_err(|e| e.to_string())?;
+        if !state.session.is_current(generation) {
+            return Err(cmd::UPLOAD_OFFLINE.to_owned());
+        }
+        uploads.start(key.clone(), args.upload.as_ref(), abort)?;
+    }
+    let result = Abortable::new(send_selected(app, &state, live, args), registration).await;
+    if let Ok(mut uploads) = state.uploads.lock()
+        && state.session.is_current(generation)
+    {
+        uploads.requests.remove(&key);
+        uploads.running.retain(|(id, _), _| id != &key);
+        uploads.cancelled.retain(|(id, _)| id != &key);
+    }
+    result.unwrap_or_else(|_| Err(cmd::UPLOAD_OFFLINE.to_owned()))
+}
+
+async fn send_selected(
+    app: AppHandle,
+    state: &AppState,
+    live: Arc<Live>,
+    args: SendFilesArgs,
+) -> Result<Out<cmd::SendFiles>, String> {
     let SendFilesArgs {
         chat_id: ChatId(chat_id),
         thread,
@@ -1095,35 +1410,30 @@ pub async fn send_files(
     if mostik_core::split::utf16_len(&text) > wire::TEXT_MAX {
         return Err(cmd::MESSAGE_TOO_LONG.to_owned());
     }
-    let live = live(&state).await?;
-    let allowed = state.allowed_files.lock().map(|a| a.clone()).unwrap_or_default();
-    if let Some(bad) = paths.iter().find(|p| !allowed.contains(*p)) {
-        return Err(format!("the file was not picked by the user: {bad}"));
-    }
     let target = target_chat(&chat_id, thread)?;
-    let gallery_id = payload_id(&state, upload.as_ref(), Part::Gallery);
+    let gallery_id = payload_id(state, upload.as_ref(), Part::Gallery);
     // A retry of a sending that failed halfway sends only what has not gone.
     let done = upload
         .as_ref()
         .and_then(|u| state.uploads.lock().ok()?.sent.get(u).cloned())
         .unwrap_or_default();
     let to_send: Vec<&String> = paths.iter().filter(|p| !done.paths.contains(*p)).collect();
-    let kept: Vec<Option<bytes::Bytes>> = {
-        let all = state.kept_files.lock().map_err(|e| e.to_string())?;
-        to_send.iter().map(|p| all.get(*p).cloned()).collect()
-    };
+    let selections = to_send
+        .iter()
+        .map(|path| selection(state, path))
+        .collect::<Result<Vec<_>, _>>()?;
     // Files are read and uploaded a few at a time. The gallery keeps their order.
     let uploads: Vec<_> = to_send
         .iter()
-        .zip(kept)
-        .map(|(path, kept)| {
+        .zip(selections)
+        .map(|(path, selected)| {
             let file = Upload {
                 web: live.web.clone_light(),
                 target: target.clone(),
                 gallery_id: gallery_id.clone(),
-                file_payload: payload_id(&state, upload.as_ref(), Part::File((*path).clone())),
+                file_payload: payload_id(state, upload.as_ref(), Part::File((*path).clone())),
                 path: (*path).clone(),
-                kept,
+                selected,
                 disk: done.disk.get(*path).cloned().unwrap_or_default(),
                 disk_step: disk_progress(&app, upload.as_ref(), path),
             };
@@ -1146,12 +1456,6 @@ pub async fn send_files(
         all.sort_by_key(|(i, _)| *i);
         all.into_iter().map(|(i, u)| u.map(|u| (i, u))).collect()
     };
-    if let Some(upload) = &upload
-        && let Ok(mut uploads) = state.uploads.lock()
-    {
-        uploads.running.retain(|(u, _), _| u != upload);
-        uploads.cancelled.retain(|(u, _)| u != upload);
-    }
     let mut uploaded = uploaded?;
     uploaded.sort_by_key(|(i, _)| *i);
     let (mut images, mut image_paths, mut files) = (Vec::new(), Vec::new(), Vec::new());
@@ -1170,7 +1474,7 @@ pub async fn send_files(
         Some(parts) => parts,
         None => super::messages::split_text(&live, text.trim()),
     };
-    mark_sent(&state, upload.as_ref(), |s| {
+    mark_sent(state, upload.as_ref(), |s| {
         s.parts.get_or_insert_with(|| parts.clone());
     });
     // The next part of the text to go: an earlier try may have sent some.
@@ -1202,7 +1506,7 @@ pub async fn send_files(
     }
     for (i, part) in parts.iter().enumerate().skip(next) {
         let (notify, important) = how();
-        let payload = payload_id(&state, upload.as_ref(), Part::Text(i));
+        let payload = payload_id(state, upload.as_ref(), Part::Text(i));
         let msg = wire::with_options(wire::plain_text(&target, &payload, part), notify, important);
         queue.push(Queued {
             msg,
@@ -1221,7 +1525,7 @@ pub async fn send_files(
             paths: vec![path],
         });
     }
-    let sent = send_parts(&state, upload.as_ref(), &parts, done.texts, queue, |msg, caption| {
+    let sent = send_parts(state, upload.as_ref(), &parts, done.texts, queue, |msg, caption| {
         send_plain(&live, &chat_id, thread, msg, caption)
     })
     .await?;
@@ -1231,17 +1535,13 @@ pub async fn send_files(
     {
         uploads.sent.remove(upload);
     }
-    if let Ok(mut kept) = state.kept_files.lock() {
-        let finished = if sent.unsent.is_some() {
-            &sent.sent_paths
-        } else {
-            &paths
-        };
-        for p in finished {
-            kept.remove(p);
-        }
-    }
-    note_files(&state, &live.me, &sent.messages);
+    let finished = if sent.unsent.is_some() {
+        &sent.sent_paths
+    } else {
+        &paths
+    };
+    forget_selections(state, finished);
+    note_files(state, &live.me, &sent.messages);
     Ok(sent)
 }
 
@@ -1310,7 +1610,7 @@ struct Upload {
     gallery_id: String,
     file_payload: String,
     path: String,
-    kept: Option<bytes::Bytes>,
+    selected: SelectedFile,
     disk: DiskUpload,
     disk_step: Arc<dyn Fn(DiskUpload) + Send + Sync>,
 }
@@ -1345,7 +1645,7 @@ async fn upload_tracked(app: AppHandle, upload: Option<String>, file: Upload) ->
     if let Some(key) = &key
         && let Ok(mut uploads) = state.uploads.lock()
     {
-        if uploads.cancelled.remove(key) {
+        if !uploads.sent.contains_key(&key.0) || uploads.cancelled.remove(key) {
             return Ok(Uploaded::Cancelled);
         }
         uploads.running.insert(key.clone(), abort);
@@ -1378,7 +1678,7 @@ async fn upload_tracked(app: AppHandle, upload: Option<String>, file: Upload) ->
             }
         }
     };
-    let name = file_name(&file.path);
+    let name = file.selected.name.clone();
     let job = Abortable::new(upload_one(file, Arc::new(report)), registration);
     // Once the whole file is handed over, the answer has a longer while to come.
     let stalled = async {
@@ -1405,14 +1705,6 @@ async fn upload_tracked(app: AppHandle, upload: Option<String>, file: Upload) ->
     result
 }
 
-/// The name of the file at `path`, as it is uploaded.
-fn file_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into())
-}
-
 /// Reads a file without blocking the runtime (unless its contents are `kept` in memory) and
 /// uploads it to the Messenger storage, or one over [`cmd::MAX_UPLOAD`] to Yandex Disk, telling
 /// `progress` how many of how many bytes have gone.
@@ -1422,39 +1714,34 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         target,
         gallery_id,
         file_payload,
-        path,
-        kept,
+        selected,
         disk,
         disk_step,
+        ..
     } = file;
-    let path = path.as_str();
-    let p = std::path::Path::new(path);
-    let name = file_name(path);
-    let mime = mime_guess::from_path(p).first_or_octet_stream();
-    let (on_disk, stamp) = match &kept {
-        Some(bytes) => (bytes.len() as u64, None),
-        None => {
-            let meta = tokio::fs::metadata(p).await.map_err(|e| format!("{path}: {e}"))?;
-            (meta.len(), meta.modified().ok())
-        }
-    };
+    let name = &selected.name;
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    let on_disk = selected.size;
     if on_disk > cmd::MAX_UPLOAD {
-        let video = mime.type_() == "video";
+        selected
+            .source
+            .check(on_disk)
+            .await
+            .map_err(|e| upload_start_error(name, e))?;
         let to = DiskTarget {
-            path: p,
             chat: &target,
-            name: &name,
-            video,
+            name,
+            video: mime.type_() == "video",
             payload: file_payload,
             size: on_disk,
-            stamp,
+            stamp: selected.modified,
         };
-        return upload_to_disk(&mut web, to, kept, disk, disk_step, progress).await;
+        return upload_to_disk(&mut web, to, &selected.source, disk, disk_step, progress).await;
     }
-    let bytes = match kept {
-        Some(bytes) => bytes,
-        None => tokio::fs::read(p).await.map_err(|e| format!("{path}: {e}"))?.into(),
-    };
+    let bytes = selected
+        .read(cmd::MAX_UPLOAD)
+        .await
+        .map_err(|e| upload_start_error(name, e))?;
     let size = bytes.len();
     progress(0, size as u64);
     let dims = (mime.type_() == "image")
@@ -1466,14 +1753,14 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         .upload_file_with_progress(
             &target,
             &payload,
-            &name,
+            name,
             mime.essence_str(),
             bytes,
             Arc::new(move |sent| progress(sent, total)),
         )
         .await
-        .map_err(|e| upload_error(&name, e))?;
-    let info = wire::file_info(&id, &name, size);
+        .map_err(|e| upload_error(name, e))?;
+    let info = wire::file_info(&id, name, size);
     Ok(match dims {
         Some(d) => Uploaded::Image(wire::gallery_image(d.width as u64, d.height as u64, info)),
         None => Uploaded::File(payload, info),
@@ -1481,9 +1768,17 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
 }
 
 /// Both upload routes report the same known errors. The transport details stay in the log.
+fn upload_start_error(name: &str, error: WebError) -> String {
+    if matches!(error, WebError::FileChanged) {
+        return format!("{name}: {}", cmd::FILE_REATTACH);
+    }
+    upload_error(name, error)
+}
+
 fn upload_error(name: &str, error: WebError) -> String {
     let reason = match &error {
         WebError::DiskFull => cmd::DISK_FULL,
+        WebError::BadDiskAddress => cmd::DISK_BAD_DESTINATION,
         WebError::FileChanged => cmd::FILE_CHANGED,
         WebError::DiskTooLarge => cmd::DISK_FILE_TOO_LARGE,
         WebError::Stalled => cmd::UPLOAD_STALLED,
@@ -1514,7 +1809,6 @@ fn carried(done: DiskUpload, size: u64, stamp: Option<std::time::SystemTime>) ->
 /// Where a file through Yandex Disk goes: chat `chat`, under `name`; a `video` gets a preview.
 /// `size` and `stamp` (when it was last changed) tell the file from one changed since a try before.
 struct DiskTarget<'a> {
-    path: &'a std::path::Path,
     chat: &'a str,
     name: &'a str,
     video: bool,
@@ -1532,13 +1826,12 @@ struct DiskTarget<'a> {
 async fn upload_to_disk(
     web: &mut WebClient,
     to: DiskTarget<'_>,
-    kept: Option<bytes::Bytes>,
+    file: &DiskFile,
     done: DiskUpload,
     step: Arc<dyn Fn(DiskUpload) + Send + Sync>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<Uploaded, String> {
     let DiskTarget {
-        path,
         chat,
         name,
         video,
@@ -1558,10 +1851,6 @@ async fn upload_to_disk(
             location
         }
         None => {
-            let file = match kept {
-                Some(bytes) => DiskFile::Memory(bytes),
-                None => DiskFile::open(path, size, stamp).await.map_err(&failed)?,
-            };
             progress(0, size);
             let moved = Arc::new(Moved::default());
             let sent = {
@@ -1573,7 +1862,7 @@ async fn upload_to_disk(
             };
             let old = old_url_to_use(&disk, std::time::Instant::now(), async |url| web.disk_offset(url).await).await;
             let fresh = match old {
-                Some(url) => match web.disk_put(&url, &file, size, true, sent.clone()).await {
+                Some(url) => match web.disk_put(&url, file, size, true, sent.clone()).await {
                     Ok(location) => Some(location),
                     // Broken off again: the next retry goes on at the same address, unless it
                     // moved nothing too many times.
@@ -1582,7 +1871,12 @@ async fn upload_to_disk(
                         step(disk.clone());
                         return Err(failed(e));
                     }
-                    Err(e @ (WebError::DiskTooLarge | WebError::FileChanged | WebError::Read(_))) => {
+                    Err(
+                        e @ (WebError::DiskTooLarge
+                        | WebError::FileChanged
+                        | WebError::Read(_)
+                        | WebError::BadDiskAddress),
+                    ) => {
                         return Err(failed(e));
                     }
                     // The address no longer takes the file (an expired one may answer as if the
@@ -1610,7 +1904,7 @@ async fn upload_to_disk(
                             progress(sent, size);
                         }) as Arc<dyn Fn(u64) + Send + Sync>
                     };
-                    match web.disk_put(&url, &file, size, false, sent).await {
+                    match web.disk_put(&url, file, size, false, sent).await {
                         Ok(location) => location,
                         Err(e) => {
                             if transient(&e) {
@@ -1700,6 +1994,145 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_routes_keep_remote_ids_out_of_local_previews() {
+        let handle = "8d6ded1f-6ad3-4503-b9a2-e33bcca11957";
+        let local = format!("/local/{handle}");
+        let remote = format!("/remote/local%2F{handle}");
+        assert_eq!(file_route(&local), Some(FileRoute::Local(handle)));
+        assert_eq!(file_route(&remote), Some(FileRoute::Remote(&remote[8..])));
+        assert_eq!(
+            file_route("/remote/report..final.png"),
+            Some(FileRoute::Remote("report..final.png"))
+        );
+        assert_eq!(file_route("/emoji/disk%2Fx.1"), Some(FileRoute::Emoji("disk%2Fx.1")));
+        assert_eq!(file_route("/local/report..final.png"), None);
+        assert_eq!(file_route("/local%2Freport..final.png"), None);
+        assert_eq!(file_route("/remote/local/more"), None);
+    }
+
+    #[tokio::test]
+    async fn picked_files_use_the_approved_handle_and_revoke_by_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report..final.png");
+        std::fs::write(&path, b"original").unwrap();
+        let (first, original) = open_selection(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("old.png")).unwrap();
+        std::fs::write(&path, b"new file").unwrap();
+        let (second, replacement) = open_selection(&path).unwrap();
+        assert_eq!(first.name, "report..final.png");
+        assert_ne!(first.path, second.path);
+        let state = AppState::default();
+        state
+            .selected_files
+            .lock()
+            .unwrap()
+            .extend([(first.path.clone(), original), (second.path.clone(), replacement)]);
+        let approved = selection(&state, &first.path).unwrap();
+        assert!(matches!(approved.read(7).await, Err(WebError::TooLarge(7))));
+        assert_eq!(approved.read(8).await.unwrap(), &b"original"[..]);
+        assert_eq!(approved.read(8).await.unwrap(), &b"original"[..]);
+        forget_selections(&state, [&first.path]);
+        assert!(selection(&state, &first.path).is_err());
+        let approved = selection(&state, &second.path).unwrap();
+        assert_eq!(approved.read(8).await.unwrap(), &b"new file"[..]);
+        std::fs::write(&path, b"grown file").unwrap();
+        assert!(matches!(approved.read(8).await, Err(WebError::FileChanged)));
+    }
+
+    #[test]
+    fn picker_reports_failures_and_releases_slots_with_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+        let file = dir.path().join("readable.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let paths = [missing, file.clone(), file];
+        let (picked, approvals) = approve_paths(&slots, &paths);
+        assert_eq!(picked.unopened, ["missing.txt"]);
+        assert_eq!(picked.files.len(), 1);
+        assert!(picked.limited);
+        let held = approvals[0].clone();
+        drop(approvals);
+        assert_eq!(slots.available_permits(), 0);
+        drop(held);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn changed_attachment_before_upload_asks_for_a_new_selection() {
+        assert_eq!(
+            upload_start_error("file.txt", WebError::FileChanged),
+            format!("file.txt: {}", cmd::FILE_REATTACH)
+        );
+        assert_eq!(
+            upload_error("file.txt", WebError::FileChanged),
+            format!("file.txt: {}", cmd::FILE_CHANGED)
+        );
+    }
+
+    #[tokio::test]
+    async fn leaving_a_session_revokes_and_aborts_transfers() {
+        use futures_util::future::{AbortHandle, Abortable};
+        let state = AppState::default();
+        let mut download = state.saves.lock().unwrap().start(1);
+        state.saves.lock().unwrap().stop(2);
+        state.selected_files.lock().unwrap().insert(
+            "picked".into(),
+            SelectedFile {
+                source: DiskFile::Memory(bytes::Bytes::from_static(b"selected")),
+                name: "test.txt".into(),
+                size: 8,
+                modified: None,
+                _slot: None,
+            },
+        );
+        let (abort, registration) = AbortHandle::new_pair();
+        let upload = "sending".to_owned();
+        {
+            let mut uploads = state.uploads.lock().unwrap();
+            uploads.requests.insert(upload.clone(), abort);
+            uploads.sent.entry(upload.clone()).or_default();
+        }
+        end_session(&state);
+        assert!(selection(&state, "picked").is_err());
+        assert_eq!(
+            download.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert!(Abortable::new(std::future::ready(()), registration).await.is_err());
+        mark_sent(&state, Some(&upload), |s| s.texts = 1);
+        assert!(state.uploads.lock().unwrap().sent.is_empty());
+        assert_eq!(
+            state.saves.lock().unwrap().start(2).try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    fn cached_previews_share_the_response_buffer() {
+        let bytes = bytes::Bytes::from(vec![42; 4096]);
+        let mut cache = FileCache::default();
+        cache.put("x?middle".into(), bytes.clone(), "image/png".into());
+        let (hit, _) = cache.get("x?middle").unwrap();
+        assert_eq!(hit.as_ptr(), bytes.as_ptr());
+    }
+
+    #[tokio::test]
+    async fn remote_previews_share_one_byte_budget() {
+        let budget = tokio::sync::Semaphore::new(64);
+        let full = preview_budget(&budget, SERVED_FILE_LIMIT, false).await.unwrap();
+        let preview = preview_budget(&budget, PREVIEW_LIMIT, true).await.unwrap();
+        assert!(preview_budget(&budget, PREVIEW_LIMIT, true).await.is_none());
+        let next = preview_budget(&budget, PREVIEW_LIMIT, false);
+        let mut next = std::pin::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(full);
+        assert!(next.await.is_some());
+        assert_eq!(remote_limit(Some("middle")), 12 * MIB);
+        drop(preview);
+    }
+
+    #[test]
     fn both_storage_services_report_connection_errors_without_details() {
         let network = reqwest::Client::new().get("://").build().unwrap_err();
         for err in [
@@ -1718,6 +2151,7 @@ mod tests {
             ),
             (WebError::FileChanged, cmd::FILE_CHANGED),
             (WebError::DiskFull, cmd::DISK_FULL),
+            (WebError::BadDiskAddress, cmd::DISK_BAD_DESTINATION),
             (WebError::DiskTooLarge, cmd::DISK_FILE_TOO_LARGE),
             (WebError::Stalled, cmd::UPLOAD_STALLED),
         ] {
@@ -1734,12 +2168,20 @@ mod tests {
         let data = png.into_inner();
         let path = std::env::temp_dir().join(format!("mostik-thumb-{}.png", std::process::id()));
         std::fs::write(&path, &data).unwrap();
-        let picked = serve_thumbnail(path.display().to_string(), None).await.unwrap();
+        let (_, selected) = open_selection(&path).unwrap();
+        let picked = serve_thumbnail(selected).await.unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(picked.1, "image/png");
         let thumb = image::load_from_memory(&picked.0).unwrap();
         assert_eq!((thumb.width(), thumb.height()), (64, 32));
-        assert_eq!(serve_thumbnail(String::new(), Some(data.into())).await.unwrap(), picked);
+        let pasted = SelectedFile {
+            size: data.len() as u64,
+            name: "pasted.png".into(),
+            source: DiskFile::Memory(data.into()),
+            modified: None,
+            _slot: None,
+        };
+        assert_eq!(serve_thumbnail(pasted).await.unwrap(), picked);
     }
 
     #[test]
@@ -1849,6 +2291,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -1937,6 +2380,7 @@ mod tests {
                 part(3, vec!["d".into()]),
             ];
             let mut calls = 0;
+            state.uploads.lock().unwrap().sent.entry(id.clone()).or_default();
             let sent = send_parts(&state, Some(&id), &parts, 0, queue, |_, _| {
                 let failed = calls == fail_at;
                 calls += 1;
@@ -1968,6 +2412,20 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_upload_reports_busy_and_keeps_the_first_request() {
+        use futures_util::future::AbortHandle;
+        let mut uploads = Uploads::default();
+        let id = String::from("sending");
+        let (first, registration) = AbortHandle::new_pair();
+        let (second, _) = AbortHandle::new_pair();
+        assert_eq!(uploads.start(id.clone(), Some(&id), first), Ok(()));
+        assert_eq!(uploads.start(id.clone(), Some(&id), second), Err(cmd::UPLOAD_BUSY));
+        assert!(!registration.handle().is_aborted());
+        uploads.cancel(UploadFileArgs { upload: id, path: None });
+        assert!(registration.handle().is_aborted());
+    }
+
+    #[test]
     fn removing_a_failed_send_releases_only_its_retry_state() {
         let mut uploads = Uploads::default();
         for id in ["one", "two"] {
@@ -1994,6 +2452,11 @@ mod tests {
         let state = AppState::default();
         let id = "up1".to_owned();
         let other = "up2".to_owned();
+        {
+            let mut uploads = state.uploads.lock().unwrap();
+            uploads.sent.entry(id.clone()).or_default();
+            uploads.sent.entry(other.clone()).or_default();
+        }
         let mut ids = std::collections::BTreeSet::new();
         for part in [
             Part::Gallery,
@@ -2016,6 +2479,7 @@ mod tests {
         let id = "up1".to_owned();
         mark_sent(&state, None, |s| s.texts = 1);
         assert!(state.uploads.lock().unwrap().sent.is_empty());
+        state.uploads.lock().unwrap().sent.entry(id.clone()).or_default();
         mark_sent(&state, Some(&id), |s| s.texts = 1);
         mark_sent(&state, Some(&id), |s| {
             s.paths.insert("/tmp/a.pdf".into());
@@ -2049,7 +2513,6 @@ mod tests {
         let steps = Arc::new(std::sync::Mutex::new(0));
         let counted = steps.clone();
         let to = DiskTarget {
-            path: std::path::Path::new("/nonexistent/x.bin"),
             chat: "0/0/c",
             name: "x.bin",
             video: false,
@@ -2060,7 +2523,7 @@ mod tests {
         let got = upload_to_disk(
             &mut web,
             to,
-            None,
+            &DiskFile::Memory(bytes::Bytes::new()),
             done,
             Arc::new(move |_| *counted.lock().unwrap() += 1),
             Arc::new(|_, _| {}),
@@ -2276,11 +2739,9 @@ mod tests {
 
     #[test]
     fn kept_files_stay_within_the_limits() {
-        let mut kept = BTreeMap::new();
-        assert!(fits(&kept, KEPT_FILE_LIMIT));
-        assert!(!fits(&kept, KEPT_FILE_LIMIT + 1));
-        kept.insert("a".to_owned(), bytes::Bytes::from(vec![0; KEPT_TOTAL_LIMIT - 10]));
-        assert!(fits(&kept, 10));
-        assert!(!fits(&kept, 11));
+        assert!(fits(0, KEPT_FILE_LIMIT));
+        assert!(!fits(0, KEPT_FILE_LIMIT + 1));
+        assert!(fits(KEPT_TOTAL_LIMIT - 10, 10));
+        assert!(!fits(KEPT_TOTAL_LIMIT - 10, 11));
     }
 }

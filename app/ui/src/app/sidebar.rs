@@ -14,16 +14,28 @@ use crate::settings::{SidebarFilter, SidebarSort};
 use crate::{bridge, folders, hidden, ops, order};
 
 use super::avatar::{Avatar, Mark, chat_face, chat_person, display_title, kind_icon, status_view};
-use super::feed::typers;
+use super::fit_name::FitName;
 use super::menus::open_menu_below;
 use super::org::{in_current_org, org_name};
 use super::state::{ChatDrag, Ctx, CtxMenu, CtxTarget, DropAt, NewChannel, ViewMode, ctx};
+use super::typing::typers;
+use super::unread::MoreUnreads;
 use super::views::{ActivityList, DmList};
+
+/// Count a followed thread once, respecting both its own settings and the parent chat's.
+fn unread_threads(s: &Snapshot, list: &[FollowedThread]) -> usize {
+    list.iter()
+        .filter(|t| t.counts_as_unread(s.chat(&t.parent.chat_id).map_or(NotifyLevel::All, Chat::notify_level)))
+        .count()
+}
 
 #[component]
 pub(super) fn Sidebar() -> impl IntoView {
     let c = ctx();
     let elsewhere = find_elsewhere(c);
+    let thread_count = Memo::new(move |_| c.snap.with(|s| c.threads.with(|list| unread_threads(s, list))));
+    let (list, body) = (NodeRef::<html::Div>::new(), NodeRef::<html::Div>::new());
+    let moved = Trigger::new();
     view! {
         <aside class="sidebar" style=move || format!("width:{:.0}px", c.sidebar_w.get())>
             <div class="sb-header">
@@ -65,11 +77,13 @@ pub(super) fn Sidebar() -> impl IntoView {
                 <ActivityList/>
             </Show>
             <SidebarFind/>
-            <div class="sb-scroll" class:hidden=move || matches!(c.view.get(), ViewMode::Dms | ViewMode::Activity)>
+            <div class="sb-list" class:hidden=move || matches!(c.view.get(), ViewMode::Dms | ViewMode::Activity)>
+            <div class="sb-scroll" node_ref=list on:scroll=move |_| moved.notify()>
+                <div node_ref=body>
                 <div class="sb-quick" hidden=move || searching(c)>
                     {move || {
                         // Bold with the number of threads that have new replies, as in Slack.
-                        let unread = c.threads.with(|l| l.iter().filter(|t| t.unread > 0 && t.has_replies()).count());
+                        let unread = thread_count.get();
                         let mut cls = String::from("sb-row");
                         if c.view.get() == ViewMode::Threads {
                             cls.push_str(" selected");
@@ -107,6 +121,11 @@ pub(super) fn Sidebar() -> impl IntoView {
                     <div class="sb-find-empty">{tr().no_conversations_found}</div>
                 </Show>
                 <FoundElsewhere found=elsewhere/>
+                </div>
+            </div>
+            <Show when=move || !searching(c)>
+                <MoreUnreads list=list body=body moved=moved/>
+            </Show>
             </div>
             <CallBar/>
         </aside>
@@ -295,7 +314,7 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
             <div class="sb-section-head">
                 <div class="sb-section-title with-icon">
                     <span class="sb-section-slot"><span class="sb-section-icon"><Icon icon=icon size=15/></span></span>
-                    <span class="sb-section-name">{title}</span>
+                    <FitName name=title.to_owned()/>
                 </div>
             </div>
         }
@@ -310,11 +329,12 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
                         let id = id.clone();
                         move || joining.with(|j| j.as_ref() == Some(&id))
                     };
+                    let hint = tr().members_count(ch.member_count);
                     view! {
-                        <button class="sb-row" disabled=busy.clone() title=tr().members_count(ch.member_count)
+                        <button class="sb-row" disabled=busy.clone() title=hint.clone()
                             on:click=move |_| join(id.clone())>
                             <span class="sb-icon">{kind_icon(&Mark::of(&ch), 15)}</span>
-                            <span class="sb-name">{split_chat_icon(&ch.name).1.to_owned()}</span>
+                            <FitName class="sb-name" name=split_chat_icon(&ch.name).1.to_owned() tooltip_hint=hint.clone()/>
                             <span class="sb-join">{tr().join_btn}</span>
                         </button>
                     }
@@ -329,12 +349,12 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
                     let title = u.title.clone().unwrap_or_default();
                     let name = u.display_name.clone();
                     view! {
-                        <button class="sb-row" data-person="" title=title on:click=move |_| {
+                        <button class="sb-row" data-person="" title=title.clone() on:click=move |_| {
                             c.sb_query.set(String::new());
                             ops::message_user(c, id.clone());
                         }>
                             <span class="sb-icon face"><Avatar user=u size=20/></span>
-                            <span class="sb-name">{name}</span>
+                            <FitName class="sb-name" name=name tooltip_hint=title.clone()/>
                         </button>
                     }
                 }).collect_view()}
@@ -553,7 +573,7 @@ fn SidebarSection(section: Section) -> impl IntoView {
                             <Icon icon=I::ChevronDown size=12/>
                         </span>
                     </span>
-                    <span class="sb-section-name">{tr().section(&section.id, &section.title)}</span>
+                    <FitName name=tr().section(&section.id, &section.title)/>
                 </button>
                 // "+" and "⋮" on hover, as in Slack: they work even when the section is collapsed.
                 <div class="sb-section-tools">
@@ -753,9 +773,11 @@ pub(super) fn chat_drop(c: Ctx) {
     };
     // Into a folder, or out of one back home.
     if to != d.section {
-        let into = folders::is_folder(&to).then_some(to.as_str());
-        let anchor = anchor.as_ref().map(|(id, after)| (id, *after));
-        ops::change_folders(c, |f| folders::move_chat(f, &d.chat, into, anchor));
+        let into = folders::is_folder(&to).then_some(to);
+        ops::change_folders(c, move |f| {
+            let anchor = anchor.as_ref().map(|(id, after)| (id, *after));
+            folders::move_chat(f, &d.chat, into.as_deref(), anchor)
+        });
         return;
     }
     let Some((anchor, after)) = anchor else { return };
@@ -798,10 +820,17 @@ pub(super) fn chat_drop(c: Ctx) {
         .chain(shown)
         .partition(|(id, _, _)| folders::is_folder(id));
     if !in_folders.is_empty() {
-        ops::change_folders(c, |f| {
+        ops::change_folders(c, move |f| {
+            if in_folders
+                .iter()
+                .any(|(id, _, _)| !f.iter().any(|folder| folder.id == *id))
+            {
+                return false;
+            }
             for (id, order, _) in &in_folders {
                 folders::reorder(f, id, order);
             }
+            true
         });
     }
     c.chat_order.update(|o| {
@@ -846,6 +875,7 @@ fn keeps_found(ch: &Chat, filter: SidebarFilter, hide_muted: bool, now: Timestam
     let read = Chat {
         unread: 0,
         mentions: 0,
+        personal_mentions: Default::default(),
         ..ch.clone()
     };
     !shown_in_sidebar(&read, filter, hide_muted, now, has_draft, false)
@@ -855,7 +885,7 @@ fn keeps_found(ch: &Chat, filter: SidebarFilter, hide_muted: bool, now: Timestam
 /// A conversation without new messages for longer than this is inactive ("Active only" in Slack).
 const INACTIVE_AFTER_MCS: Timestamp = 30 * 24 * 3600 * 1_000_000;
 
-/// Whether to show a conversation in the sidebar with the selected filter. Mentions are always
+/// Whether to show a conversation in the sidebar with the selected filter. Counted mentions are always
 /// visible. Active includes chats with drafts or no known last message time, so an empty joined
 /// channel stays visible after a restart.
 /// A kept conversation passes "Active" and "Hide muted". "Unreads" and "Mentions" still show
@@ -868,7 +898,7 @@ fn shown_in_sidebar(
     has_draft: bool,
     kept: bool,
 ) -> bool {
-    if ch.mentions > 0 || ch.kind == ChatKind::Notes {
+    if ch.counted_mentions() > 0 || ch.kind == ChatKind::Notes {
         return true;
     }
     if hide_muted && ch.muted && !kept {
@@ -989,7 +1019,8 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
     // Someone is typing in the chat: three dots on the right, the names in the tooltip.
     let typing = {
         let id = id.clone();
-        Memo::new(move |_| tr().typing(&typers(c, &id)))
+        let (shown, snap) = (c.typing.shown, c.snap);
+        Memo::new(move |_| tr().typing(&typers(shown, snap, &id)))
     };
     let typing_mark = move || {
         typing.get().map(|hint| {
@@ -1062,7 +1093,7 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
                 <button class=cls data-chat=data_chat.clone() on:mousedown=hold.clone() on:click=select.clone() on:contextmenu=on_ctx.clone()>
                     {icon}
                     <span class="sb-label">
-                        <span class="sb-name truncate" title=title>{title.clone()}</span>
+                        <FitName class="sb-name" name=title/>
                         {you}
                         {face_status}
                     </span>
@@ -1121,7 +1152,7 @@ fn PluginChats() -> impl IntoView {
                     <button class="sb-row" class:selected=selected class:unread=has_unread title=tr().plugin_chats
                         on:click=move |_| super::open_plugin_chat(c, open.clone())>
                         <span class="sb-icon">{super::plugins::plugin_icon(icon.as_ref(), 15)}</span>
-                        <span class="sb-name">{name}</span>
+                        <FitName class="sb-name" name=name tooltip_hint=tr().plugin_chats.to_owned()/>
                         {has_unread.then(|| view! { <span class="badge">{unread}</span> })}
                     </button>
                 }
@@ -1176,6 +1207,54 @@ mod tests {
         for filter in [SidebarFilter::Unreads, SidebarFilter::Mentions] {
             assert!(!shown_in_sidebar(&channel, filter, false, now, false, false));
         }
+    }
+
+    #[test]
+    fn muted_chats_need_a_personal_mention_to_pass_unread_filters() {
+        let mut ch = Chat {
+            unread: 4,
+            mentions: 2,
+            ..Chat::new(ChatId("c".into()), ChatKind::Broadcast)
+        };
+        for filter in [SidebarFilter::Unreads, SidebarFilter::Mentions] {
+            let shown = |ch: &Chat| shown_in_sidebar(ch, filter, true, 0, false, false);
+            ch.set_notify_level(NotifyLevel::Mentions);
+            ch.personal_mentions.clear();
+            assert!(!shown(&ch));
+            ch.personal_mentions.insert(1);
+            assert!(shown(&ch));
+            ch.set_notify_level(NotifyLevel::Nothing);
+            assert!(!shown(&ch));
+            ch.set_notify_level(NotifyLevel::All);
+            assert!(shown(&ch));
+        }
+    }
+
+    #[test]
+    fn threads_total_skips_muted_chats_and_read_threads() {
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let thread = |id: &str, unread| FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
+            parent: Message {
+                chat_id: ChatId(id.into()),
+                thread: None,
+                ..s.messages[0].clone()
+            },
+            unread,
+            last_ts: 1,
+            last_seq: 3,
+            seen_seq: Some(0),
+            seen_ts: 0,
+        };
+        let list = [thread("general", 3), thread("random", 1), thread("dev", 0)];
+        assert_eq!(unread_threads(&s, &list), 1);
+        s.chats
+            .iter_mut()
+            .find(|ch| ch.id.0 == "general")
+            .unwrap()
+            .set_notify_level(NotifyLevel::Nothing);
+        assert_eq!(unread_threads(&s, &list), 0);
     }
 
     #[test]

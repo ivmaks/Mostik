@@ -5,6 +5,7 @@
   "identifier": "dev.mostik.client",
   "build": {
     "frontendDist": "../ui/dist",
+    "beforeDevCommand": { "script": "bash ../scripts/ui.sh build", "wait": true },
     "beforeBuildCommand": "bash ../scripts/ui.sh build --release"
   },
   "app": {
@@ -42,14 +43,15 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "entitlements": "Entitlements.plist"
     }
   },
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyQjhDMTZGQzJEMTE2QTgKUldTb0Z0SENiOEc0RW1Id2J6MDM5K3BMeEp4WEpTT2k1aTdSK2sxVXlpUFhjMHFnV2tIbjZ0VTgK",
       "endpoints": [
-        "https://github.com/tsarev-i/Mostik/releases/latest/download/latest.json"
+        "https://github.com/mostik-dev/Mostik/releases/latest/download/latest.json"
       ],
       "requireSignedVersion": true,
       "windows": {

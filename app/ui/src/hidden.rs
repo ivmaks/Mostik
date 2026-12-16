@@ -1,6 +1,6 @@
 //! Chats hidden from the sidebar with "×", as closing a conversation in Slack. Kept in
 //! `localStorage`: chat → time of its last message when it was hidden. A hidden chat comes back
-//! with a new message (a muted one only with a mention) or when it is opened. The other way round,
+//! with a new message (a muted one only with a counted mention) or when it is opened. The other way round,
 //! a chat opened from "Find a conversation" stays in the sidebar whatever its filter, until "×".
 
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,7 @@ pub fn save(hidden: &Hidden) {
 
 /// Whether the chat, hidden when its last message was at `at`, has something new to show again.
 pub fn came_back(ch: &Chat, at: Timestamp) -> bool {
-    ch.mentions > 0 || (ch.last_ts > at && !ch.muted)
+    ch.counted_mentions() > 0 || (ch.last_ts > at && !ch.muted)
 }
 
 /// Whether the sidebar hides the chat.
@@ -68,9 +68,21 @@ mod tests {
         let hidden = Hidden::from([(ChatId("c".into()), 10)]);
         assert!(hides(&hidden, &chat(10, false, 0)));
         assert!(!hides(&hidden, &chat(11, false, 0)));
-        // A muted chat waits for a mention.
+        // A muted chat waits for a personal mention.
         assert!(hides(&hidden, &chat(11, true, 0)));
-        assert!(!hides(&hidden, &chat(11, true, 1)));
+        assert!(hides(&hidden, &chat(11, true, 1)));
+        let personal = Chat {
+            personal_mentions: [11].into(),
+            ..chat(11, true, 1)
+        };
+        assert!(!hides(&hidden, &personal));
+        assert!(hides(
+            &hidden,
+            &Chat {
+                mute_mentions: true,
+                ..personal
+            }
+        ));
         assert!(!hides(&Hidden::new(), &chat(10, false, 0)));
     }
 }

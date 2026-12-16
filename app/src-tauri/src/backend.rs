@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mostik_core::{Chat, ChatId, ChatKind, Message, NotifyLevel, Timestamp, User, UserId};
-pub use mostik_ipc::{Boot, Dropped, OpenTarget, PendingFile};
+pub use mostik_ipc::{Boot, Dropped, OpenTarget, PendingFile, Pushed};
 use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::shape;
 use mostik_yandex::web::{WebClient, WebError};
 use mostik_yandex::wire::PushRequest;
 use mostik_yandex::xiva_client::XivaClient;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 
 use connection::Session;
@@ -41,11 +41,16 @@ pub mod voice;
 pub(crate) use calls::open_call;
 pub(crate) use connection::{probing, write_probe};
 pub(crate) use files::open_external;
-pub use files::{serve_file, served_type};
+pub use files::{allow_files, serve_file, served_type};
 pub use presence::clear_meeting_status_later;
 
 /// Live event for the UI.
 pub const EVENT: &str = "mostik://event";
+
+/// Sends live event `event` of connection `connection` to the UI.
+fn emit_live(app: &AppHandle, connection: u64, event: LiveEvent) {
+    let _ = app.emit(EVENT, Pushed { connection, event });
+}
 /// Open a message: the user clicked its notification.
 pub const OPEN_EVENT: &str = "mostik://open";
 
@@ -66,6 +71,8 @@ pub const SIGNED_OUT_EVENT: &str = "mostik://signed_out";
 /// State updated from live events.
 #[derive(Default)]
 struct Shared {
+    /// The number of the connection.
+    connection: u64,
     me: Option<UserId>,
     /// Notifications paused on every device ("Do not disturb"): none are shown meanwhile.
     paused: Option<mostik_core::Pause>,
@@ -76,6 +83,8 @@ struct Shared {
     seen_sent: BTreeMap<String, (Timestamp, u64)>,
     /// What muted chats still notify about; chats not here notify about everything.
     muted: BTreeMap<String, NotifyLevel>,
+    /// Threads marked Muted by history, before the next complete chat_mutings update.
+    muted_threads: BTreeSet<ChatId>,
     titles: BTreeMap<String, String>,
     names: BTreeMap<String, String>,
     /// Public group chats the user is in: `@<name>` mentions them too.
@@ -86,6 +95,9 @@ struct Shared {
     /// Events of chats that are not in the list yet, held until the chat itself is fetched, so
     /// the UI gets the chat first and then its messages in order.
     pending: BTreeMap<String, Vec<LiveEvent>>,
+    /// How many times the user left each chat over this connection: a fetch of a chat begun before
+    /// that does not bring it back.
+    departures: BTreeMap<String, u64>,
     /// Threads the user follows, as `(chat, parent)`: Telemost's list plus the ones the user
     /// has replied in since. Only replies in them notify, as in Telemost and Slack.
     followed: BTreeSet<(String, Timestamp)>,
@@ -130,6 +142,30 @@ impl Shared {
         if ts > entry.0 && seq >= entry.1 && seq > 0 {
             *entry = (ts, seq);
         }
+    }
+
+    /// The user is no longer in chat `id`: a fetch of it on its way has nothing to bring
+    /// ([`Shared::take_pending`]).
+    fn forget_chat(&mut self, id: &str) {
+        *self.departures.entry(id.to_owned()).or_default() += 1;
+        self.forget_title(id);
+        self.last.remove(id);
+        self.muted.remove(id);
+        self.pending.remove(id);
+    }
+
+    /// How many times the user has left chat `id`: taken when a fetch of it begins.
+    fn departures(&self, id: &str) -> u64 {
+        self.departures.get(id).copied().unwrap_or(0)
+    }
+
+    /// Chat `id` is fetched: the events held for it, if it is still waited for. Not when the user has
+    /// left it since the fetch began, `departures` times by then; those held now are for another one.
+    fn take_pending(&mut self, id: &str, departures: u64) -> Option<Vec<LiveEvent>> {
+        if self.departures(id) != departures {
+            return None;
+        }
+        self.pending.remove(id)
     }
 
     /// Records the names of `users`; a stand-in name is no name.
@@ -242,51 +278,19 @@ pub struct TrayItems {
     pub quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 
-fn pending_file(path: &std::path::Path) -> Option<PendingFile> {
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    let image = mime_guess::from_path(path)
-        .first()
-        .is_some_and(|m| m.type_() == "image");
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64);
-    Some(PendingFile {
-        path: path.display().to_string(),
-        name,
-        size: meta.len(),
-        image,
-        modified,
-    })
-}
-
 /// Files dropped onto the window: the [`PendingFile`]s to attach.
 pub const FILES_EVENT: &str = "mostik://files";
 /// Files are dragged over the chat window: where, in logical pixels of the window; `None` when
 /// the drag leaves or ends.
 pub const DRAG_EVENT: &str = "mostik://drag";
 
-/// Allows sending the files (dialog, drag and drop) and returns their description for the UI.
-pub fn allow_files(app: &AppHandle, paths: &[std::path::PathBuf]) -> Vec<PendingFile> {
-    let files: Vec<PendingFile> = paths.iter().filter_map(|p| pending_file(p)).collect();
-    if let Some(state) = app.try_state::<AppState>()
-        && let Ok(mut allowed) = state.allowed_files.lock()
-    {
-        allowed.extend(files.iter().map(|f| f.path.clone()));
-    }
-    files
-}
-
 #[derive(Default)]
 pub struct AppState {
     pub prefs: StdMutex<Prefs>,
     /// The unread mark on the tray icon, kept to draw it again in another colour.
     pub tray_badge: StdMutex<mostik_core::UnreadBadge>,
-    allowed_files: StdMutex<BTreeSet<String>>,
-    /// Contents of the files pasted or dropped into the message field, by their [`KEPT`](files::KEPT) path.
-    kept_files: StdMutex<BTreeMap<String, bytes::Bytes>>,
+    /// Open files or pasted bytes, by the approval returned for each selection.
+    selected_files: StdMutex<BTreeMap<String, files::SelectedFile>>,
     /// The attachments the UI may save (see [`files::KnownFiles`]): kept across reconnections, as
     /// the UI keeps the messages it has loaded.
     known_files: StdMutex<files::KnownFiles>,
@@ -542,6 +546,23 @@ fn rpc_ok(v: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chat left while it was being fetched does not come back; added again meanwhile, it comes with
+    /// its own fetch and the events held for that one.
+    #[test]
+    fn a_fetch_from_before_the_user_left_brings_no_chat() {
+        let mut sh = Shared::default();
+        sh.pending.insert("c".into(), vec![]);
+        let first = sh.departures("c");
+        sh.forget_chat("c");
+        assert_eq!(sh.take_pending("c", first), None);
+        let online = LiveEvent::Connection { online: true };
+        sh.pending.insert("c".into(), vec![online.clone()]);
+        let second = sh.departures("c");
+        assert_eq!(sh.take_pending("c", first), None);
+        assert_eq!(sh.take_pending("c", second), Some(vec![online]));
+        assert_eq!(sh.take_pending("c", second), None);
+    }
 
     /// A late history page does not take the read marker back from a message that came meanwhile,
     /// and the marker's time and number stay those of one message.

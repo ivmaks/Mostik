@@ -542,19 +542,42 @@ pub(super) fn AddEmojiDialog() -> impl IntoView {
     let name = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let error: RwSignal<Option<String>> = RwSignal::new(None);
-    let close = move || c.adding_emoji.set(false);
+    let forget = |path: String| {
+        spawn_local(async move {
+            if let Err(e) = bridge::forget_file(&path).await {
+                leptos::logging::warn!("forget_file: {e}");
+            }
+        })
+    };
+    let close = move || {
+        if let Some(old) = file.try_update(Option::take).flatten() {
+            forget(old.path);
+        }
+        c.adding_emoji.set(false);
+    };
     let pick = move |_| {
         spawn_local(async move {
             // The dialog may be closed while the file dialog is open: its signals are gone then.
             match bridge::pick_emoji_image().await {
-                Ok(Some(f)) => {
+                Ok(picked) => {
+                    let problem = crate::ops::picked_error(&picked);
+                    let Some(f) = picked.files.into_iter().next() else {
+                        if let Some(problem) = problem {
+                            error.try_set(Some(problem));
+                        }
+                        return;
+                    };
                     if name.try_with_untracked(|n| n.trim().is_empty()) == Some(true) {
                         name.try_set(mostik_core::custom_emoji::name_from_file(&f.name));
                     }
-                    file.try_set(Some(f));
-                    error.try_set(None);
+                    if let Some(old) = file.try_update(Option::take).flatten() {
+                        forget(old.path);
+                    }
+                    if let Some(Some(unused)) = file.try_set(Some(f)) {
+                        forget(unused.path);
+                    }
+                    error.try_set(problem);
                 }
-                Ok(None) => {}
                 Err(e) => {
                     error.try_set(Some(e));
                 }
@@ -577,7 +600,7 @@ pub(super) fn AddEmojiDialog() -> impl IntoView {
                     close();
                 }
                 Err(e) => {
-                    error.try_set(Some(e));
+                    error.try_set(Some(crate::ops::in_own_words(&e)));
                 }
             }
             busy.try_set(false);
@@ -595,7 +618,7 @@ pub(super) fn AddEmojiDialog() -> impl IntoView {
             <label class="field-label">{tr().emoji_upload_step}</label>
             <div class="add-emoji-upload">
                 <div class="add-emoji-preview">
-                    {move || file.get().map(|f| view! { <img src=bridge::local_file_url(&f) alt=""/> })}
+                    {move || file.get().map(|f| view! { <img src=bridge::local_file_url(&f, None) alt=""/> })}
                 </div>
                 <div>
                     <p class="muted">{tr().emoji_image_hint}</p>

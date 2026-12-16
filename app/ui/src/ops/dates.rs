@@ -14,9 +14,10 @@ use crate::bridge::{self, Page};
 use crate::i18n::tr;
 
 use super::chats::{
-    add_page, cursor, history_loaded, load_latest, older_retry_pause, read_in_sight, set_cursor, stop_older,
+    add_page, cursor, history_loaded, is_deleted, load_latest, older_retry_pause, read_end, set_cursor, stop_older,
 };
 use super::failed;
+use super::threads::departures;
 
 thread_local! {
     /// The latest part of the detached chat's feed as it was before the jump: where its loaded
@@ -176,7 +177,6 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
         place(c, None);
         if let Some(chat) = left {
             close_gone(c, &chat);
-            read_in_sight(c);
         }
         return;
     }
@@ -206,24 +206,44 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
 /// page back to it. Returns whether the message is there to be shown: not if it is gone, the
 /// page failed or the jump has been dropped.
 pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> bool {
-    open_from(c, id, ts, token, true).await.is_some()
+    matches!(open_from(c, id, ts, token, true).await, Ok(Some(_)))
 }
 
 /// [`open_message`] for a place the user left the chat at: a message deleted meanwhile opens at
-/// the next one the page has. Returns the message opened at.
-pub(super) async fn open_near(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Option<Timestamp> {
+/// the next one the page has. Returns the message opened at; none when there is none from it on,
+/// an error when the page failed or the jump was dropped.
+pub(super) async fn open_near(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Result<Option<Timestamp>, ()> {
     open_from(c, id, ts, token, false).await
 }
 
 /// Opens the history of chat `id` at its feed message `ts`, or, unless `exact`, at the next one if
-/// it is gone; returns the message opened at.
-async fn open_from(c: Ctx, id: &ChatId, ts: Timestamp, token: u64, exact: bool) -> Option<Timestamp> {
-    let after = ts.saturating_sub(1);
-    let page = page_after(c, id, after, token, tr().err_jump_message).await?;
-    // A deleted message opens nothing, but for a place left.
-    let at = landing(&page.messages, ts, exact)?;
-    open_at(c, id, after, page);
-    Some(at)
+/// it is gone; returns the message opened at, as [`open_near`].
+async fn open_from(c: Ctx, id: &ChatId, ts: Timestamp, token: u64, exact: bool) -> Result<Option<Timestamp>, ()> {
+    let mut after = ts.saturating_sub(1);
+    for _ in 0..NEAR_PAGES {
+        let page = page_after(c, id, after, token, tr().err_jump_message).await.ok_or(())?;
+        if let Some(at) = landing(&page.messages, ts, exact) {
+            open_at(c, id, after, page);
+            return Ok(Some(at));
+        }
+        // A deleted message opens nothing, but for a place left.
+        match further(&page, after, exact) {
+            Some(newest) => after = newest,
+            None => return Ok(None),
+        }
+    }
+    // Still none: the place stays, rather than the bottom with all that is unread between.
+    Err(())
+}
+
+/// Pages [`open_near`] goes through for the next message there is.
+const NEAR_PAGES: usize = 10;
+
+/// For a place left (not `exact`), where to look on for its next message after `page`, asked for
+/// after `after`, has none: a page of deleted messages and records not shown is not the end of the
+/// history while the server has more. `None` when there is nothing further.
+fn further(page: &bridge::HistoryPage, after: Timestamp, exact: bool) -> Option<Timestamp> {
+    page.newest.filter(|&newest| !exact && page.more && newest > after)
 }
 
 /// Of the feed messages of a page from message `ts` on, the one to open at: `ts` itself, or, unless
@@ -258,16 +278,21 @@ async fn page_after(
             return None;
         }
     }
-    let page = bridge::history(&id.0, Page::After(after), None, None).await;
+    let left = departures(id);
+    let page = super::chats::history_with_reads(c, id, Page::After(after)).await;
     if !going(token) {
         return None;
     }
     c.jumping.set(None);
-    // The user has gone to another chat meanwhile.
-    if c.current.get_untracked() != *id {
+    // The user has gone to another chat meanwhile, or has left this one.
+    if c.current.get_untracked() != *id || departures(id) != left {
         return None;
     }
-    page.map_err(|e| failed(c, err, e)).ok()
+    let mut page = page.map_err(|e| failed(c, err, e)).ok()?;
+    // Those deleted while it was on its way are nothing to open at.
+    c.deleted
+        .with_untracked(|deleted| page.messages.retain(|m| !is_deleted(deleted, m)));
+    Some(page)
 }
 
 /// Shows `page` of chat `id`, asked for after `after`: as part of the latest messages if it
@@ -293,7 +318,6 @@ fn open_at(c: Ctx, id: &ChatId, after: Timestamp, page: bridge::HistoryPage) -> 
         }
         if left.is_some() {
             close_gone(c, id);
-            read_in_sight(c);
         }
         return None;
     }
@@ -324,6 +348,7 @@ fn open_at(c: Ctx, id: &ChatId, after: Timestamp, page: bridge::HistoryPage) -> 
         }
     });
     let to = newest.unwrap_or(after);
+    super::chats::stretch_opened(id);
     c.detached.set(Some(Detached { chat: id.clone(), to }));
     Some(to)
 }
@@ -420,8 +445,9 @@ pub fn jump_to_recent(c: Ctx) {
     };
     leave_stretch(c);
     close_gone(c, &chat);
+    super::nav::keep_feed_spot(&chat, None);
     c.place.set(Some((chat, ListPlace::Bottom)));
-    read_in_sight(c);
+    read_end(c);
 }
 
 /// A message is being sent to the feed of chat `chat`: it shows at the bottom, with the latest
@@ -445,7 +471,7 @@ pub fn load_newer(c: Ctx) {
     NEWER_FAILS.set(fails);
     c.loading_newer.set(true);
     spawn_local(async move {
-        let page = bridge::history(&id.0, Page::After(to), None, None).await;
+        let page = super::chats::history_with_reads(c, &id, Page::After(to)).await;
         if !going(token) {
             return;
         }
@@ -483,7 +509,6 @@ pub fn load_newer(c: Ctx) {
             // The latest part goes on from the stretch: one history from the stretch's start.
             LATEST.with_borrow_mut(|l| *l = None);
             c.detached.set(None);
-            read_in_sight(c);
         } else if let Some(newest) = newest.filter(|n| *n > to) {
             c.detached.set(Some(Detached { chat: id, to: newest }));
         }
@@ -511,6 +536,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -553,6 +579,27 @@ mod tests {
         assert_eq!(landing(&page, 11, false), Some(12));
         assert_eq!(landing(&page, 14, false), Some(15));
         assert_eq!(landing(&page, 16, false), None);
+    }
+
+    /// A page of deleted messages after a place left is not the end of the history while there is
+    /// more: the next page is looked at, from its newest record.
+    #[test]
+    fn a_place_left_looks_past_a_page_of_deleted_messages() {
+        let page = |more, newest| bridge::HistoryPage {
+            messages: vec![],
+            users: vec![],
+            more,
+            oldest: Some(5),
+            newest,
+            peer_seen: 0,
+            replies: None,
+        };
+        assert_eq!(further(&page(true, Some(50)), 10, false), Some(50));
+        // The end of the history, a jump to that very message, or no progress.
+        assert_eq!(further(&page(false, Some(50)), 10, false), None);
+        assert_eq!(further(&page(true, Some(50)), 10, true), None);
+        assert_eq!(further(&page(true, Some(10)), 10, false), None);
+        assert_eq!(further(&page(true, None), 10, false), None);
     }
 
     /// Whether a thread goes with the date as it closes, however it was opened: what stays of the

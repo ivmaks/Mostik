@@ -60,6 +60,7 @@ pub(super) fn steady_chat(ch: &Chat) -> Chat {
         peer_seen_ts: 0,
         last_seq: 0,
         seen_seq: None,
+        seen_ts: 0,
         uncounted: vec![],
         unread: ch.unread.min(1),
         ..ch.clone()
@@ -253,7 +254,51 @@ pub(super) fn availability_label(u: &User) -> &'static str {
 /// Photo URL by `AvatarId`: the public file host of the Messenger (`publicAvatarUrl`).
 pub(super) fn avatar_url(id: &str, size: u32) -> String {
     let size = if size > 48 { "middle" } else { "small" };
-    format!("https://files.messenger.yandex.net/{id}?size={size}")
+    let base = "https://files.messenger.yandex.net";
+    #[cfg(debug_assertions)]
+    let stand = js_sys::Reflect::get(&js_sys::global(), &"__MOSTIK_STAND_ORIGIN__".into())
+        .ok()
+        .and_then(|value| value.as_string());
+    #[cfg(debug_assertions)]
+    let base = stand.as_deref().unwrap_or(base);
+    format!("{base}/{id}?size={size}")
+}
+
+/// How long after a photo failed to load it is asked for again, each time it fails; then it is given
+/// up on, as one that is not there.
+const PHOTO_RETRY_SECS: [u64; 4] = [2, 10, 60, 300];
+
+/// A photo over what stands for it till it has loaded. One that fails hides and is asked for again:
+/// the window asks for a hundred of them as it starts, and one failure must not take a face away for
+/// the whole session. Hidden, not taken out: when the view around is built again, the same `<img>`
+/// stays and does not load again, so the photo does not blink.
+#[component]
+pub(super) fn Photo(src: String, class: &'static str, #[prop(optional)] style: String) -> impl IntoView {
+    let failed = RwSignal::new(false);
+    let fails = StoredValue::new(0);
+    let again = src.clone();
+    let on_error = move |e: web_sys::ErrorEvent| {
+        failed.set(true);
+        let Some(pause) = PHOTO_RETRY_SECS.get(fails.get_value()) else {
+            return;
+        };
+        fails.update_value(|n| *n += 1);
+        let (img, src) = (event_target::<web_sys::Element>(&e), again.clone());
+        // The same address set anew loads again. The view built again for another person has the same
+        // `<img>`: it has their address by now.
+        set_timeout(
+            move || {
+                if img.get_attribute("src").as_ref() == Some(&src) {
+                    let _ = img.set_attribute("src", &src);
+                }
+            },
+            std::time::Duration::from_secs(*pause),
+        );
+    };
+    view! {
+        <img class=class src=src alt="" style=style hidden=move || failed.get()
+            on:error=on_error on:load=move |_| failed.set(false)/>
+    }
 }
 
 #[component]
@@ -273,17 +318,10 @@ pub(crate) fn Avatar(user: User, #[prop(default = 36)] size: u32, #[prop(optiona
         };
         view! { <span class=class></span> }
     });
-    // The photo goes over the initials; if it fails to load, it hides and the initials stay. Hidden,
-    // not taken out: when the view around is built again, the same `<img>` stays and does not
-    // load again, so the photo does not blink.
-    let photo = user.avatar.clone().map(|id| {
-        let failed = RwSignal::new(false);
-        let src = avatar_url(&id, size);
-        view! {
-            <img class="avatar-img" src=src alt="" style=format!("border-radius:{radius}px")
-                hidden=move || failed.get() on:error=move |_| failed.set(true)/>
-        }
-    });
+    // The photo goes over the initials.
+    let photo = user.avatar.clone().map(
+        |id| view! { <Photo src=avatar_url(&id, size) class="avatar-img" style=format!("border-radius:{radius}px")/> },
+    );
     view! {
         <span class="avatar" style=style title=user.display_name.clone()>
             {initials(&user.display_name, size)}
@@ -363,6 +401,7 @@ mod tests {
     #[test]
     fn status_tip_shows_text() {
         let st = |emoji: &str, text: &str, in_meeting| CustomStatus {
+            until: None,
             emoji: emoji.into(),
             text: text.into(),
             in_meeting,

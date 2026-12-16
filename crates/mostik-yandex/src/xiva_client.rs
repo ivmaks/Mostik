@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::clock::now_ms;
-use crate::endpoints::{WEB_ORIGIN, xiva_ws_url};
+use crate::endpoints::{service_host, web_origin, xiva_ws_url};
 use crate::session::CookieJar;
 use crate::xiva::{self, Frame};
 
@@ -46,6 +46,9 @@ pub enum XivaError {
     Ws(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("{0}")]
     Net(#[from] crate::net::NetError),
+    #[cfg(debug_assertions)]
+    #[error("plain WebSocket requires the active stand origin")]
+    StandAddress,
     #[error("no connection to Telemost within {0} s")]
     ConnectTimeout(u64),
     #[error("frame: {0}")]
@@ -215,20 +218,39 @@ impl XivaClient {
         let session = uuid::Uuid::new_v4().to_string();
         let mut req = xiva_ws_url(&session, puid).into_client_request()?;
         let h = req.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(&jar.header_for("ws.push.yandex.ru", "/v2/subscribe/websocket")) {
+        if let Ok(v) =
+            HeaderValue::from_str(&jar.header_for(service_host("ws.push.yandex.ru"), "/v2/subscribe/websocket"))
+        {
             h.insert("Cookie", v);
         }
         if let Ok(v) = HeaderValue::from_str(user_agent) {
             h.insert("User-Agent", v);
         }
-        h.insert("Origin", HeaderValue::from_static(WEB_ORIGIN));
+        h.insert("Origin", HeaderValue::from_static(web_origin()));
         let host = req.uri().host().unwrap_or_default().to_owned();
         let port = req.uri().port_u16().unwrap_or(443);
         let open = async {
-            let tls = crate::net::connect_tls(&host, port).await?;
-            let (ws, _) =
-                tokio_tungstenite::client_async_with_config(req, Box::new(tls) as Box<dyn Io>, Some(socket_config()))
-                    .await?;
+            #[cfg(debug_assertions)]
+            let stream: Option<Box<dyn Io>> = if req.uri().scheme_str() == Some("ws") {
+                let url = reqwest::Url::parse(&req.uri().to_string()).map_err(|_| XivaError::StandAddress)?;
+                if !crate::endpoints::is_stand_url(&url) {
+                    return Err(XivaError::StandAddress);
+                }
+                let tcp =
+                    tokio::net::TcpStream::connect((host.trim_matches(['[', ']']), req.uri().port_u16().unwrap_or(80)))
+                        .await
+                        .map_err(crate::net::NetError::Io)?;
+                Some(Box::new(tcp))
+            } else {
+                None
+            };
+            #[cfg(not(debug_assertions))]
+            let stream: Option<Box<dyn Io>> = None;
+            let stream = match stream {
+                Some(stream) => stream,
+                None => Box::new(crate::net::connect_tls(&host, port).await?),
+            };
+            let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(socket_config())).await?;
             Ok::<_, XivaError>(ws)
         };
         let ws = tokio::time::timeout(CONNECT_TIMEOUT, open)
@@ -427,10 +449,14 @@ impl XivaClient {
         if let Ok(mut m) = self.pending.lock() {
             m.insert(seq, tx);
         }
+        // Forgotten however the call ends, also dropped by a caller that gave up on it sooner.
+        let _waits = Waits {
+            pending: &self.pending,
+            seq,
+        };
         // Checked after registering: the reader marks the socket closed before it drops the waiters,
         // so either the check sees the close or the waiter is dropped and `rx` fails at once.
         if self.is_closed() {
-            self.forget(seq);
             return Err(XivaError::Closed);
         }
         if crate::diag::traffic_logging() {
@@ -462,10 +488,7 @@ impl XivaClient {
             }
             Err(e) => Err(e.into()),
         };
-        if let Err(e) = sent {
-            self.forget(seq);
-            return Err(e);
-        }
+        sent?;
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(XivaError::BadResponse(method.to_owned(), e)),
@@ -474,7 +497,6 @@ impl XivaClient {
                 crate::diag::traffic_log(
                     serde_json::json!({ "dir": "in", "via": "ws", "seq": seq, "timeout": method }),
                 );
-                self.forget(seq);
                 // Maybe the connection is dead: then it is dropped and made again.
                 self.liveness
                     .check_unanswered(timeout_s.saturating_mul(1000), timeouts_at_send);
@@ -482,10 +504,18 @@ impl XivaClient {
             }
         }
     }
+}
 
-    fn forget(&self, seq: u64) {
+/// A request waits for its answer, until this goes.
+struct Waits<'a> {
+    pending: &'a Pending,
+    seq: u64,
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
         if let Ok(mut m) = self.pending.lock() {
-            m.remove(&seq);
+            m.remove(&self.seq);
         }
     }
 }
@@ -701,6 +731,21 @@ mod tests {
         let (answer, ()) = tokio::join!(xiva.call("whoami", &request, 5), serve);
         assert!(matches!(answer, Err(XivaError::BadResponse(m, _)) if m == "whoami"));
         assert!(!xiva.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_on_waits_no_more() {
+        let (_, handler) = recorder();
+        let (xiva, _server) = pair(handler).await;
+        let request = serde_json::json!({});
+        {
+            let call = xiva.call("history", &request, 60);
+            let gave_up = tokio::time::timeout(Duration::from_millis(50), call).await;
+            assert!(gave_up.is_err());
+        }
+        // The socket stays open and the server says nothing: nothing of the call is left.
+        assert!(!xiva.is_closed());
+        assert!(xiva.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
