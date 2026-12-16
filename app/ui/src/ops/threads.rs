@@ -1120,6 +1120,8 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, opened:
     // Opened by the user, it is read once they get to its last reply, whatever the setting ([`TO_READ`]);
     // not for replies come while it opened, which they may not have got to.
     match opened {
+        // One open in its place meanwhile keeps its own.
+        _ if !is_open(c, &thread) => {}
         Some(known) if !came_since(known, last_reply(c, &thread)) => TO_READ.set(Some((thread.clone(), known))),
         Some(_) => not_to_read(&thread),
         None => {}
@@ -1302,9 +1304,12 @@ fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread
     let same =
         |a: &FollowedThread, b: &FollowedThread| a.parent.chat_id == b.parent.chat_id && a.parent.ts == b.parent.ts;
     for t in &mut out {
-        if let Some(old) = list.iter().find(|o| same(o, t))
-            && old.last_ts > t.last_ts
-        {
+        let newer = list.iter().find(|o| same(o, t) && o.last_ts > t.last_ts);
+        if newer.is_none() {
+            // Telemost's count takes in what was seen here and not counted.
+            UNCOUNTED.with_borrow_mut(|u| u.remove(&(t.parent.chat_id.clone(), t.parent.ts)));
+        }
+        if let Some(old) = newer {
             t.personal_mentions
                 .extend(old.personal_mentions.iter().filter(|&&ts| ts > t.last_ts));
             if old.unread == 0 {
@@ -1762,6 +1767,69 @@ mod tests {
         assert_eq!(unread(), 1);
         super::super::snapshot::remove(c, &key.0, 700, Some(10));
         assert_eq!(unread(), 1);
+    }
+
+    /// The latest page of a thread the user has left for another one leaves the read of that one waiting.
+    #[test]
+    fn a_late_page_of_a_thread_left_does_not_take_the_read_of_the_one_open() {
+        let c = crate::ops::test_ctx();
+        let chat = ChatId("c".into());
+        let (left, open): (Thread, Thread) = ((chat.clone(), 10), (chat.clone(), 20));
+        c.threads.set(vec![thread(10), thread(20)]);
+        c.current.set(chat);
+        let waiting = || TO_READ.with_borrow(|t| t.as_ref().map(|(of, _)| of.1));
+        let late = |of: &Thread| {
+            let asked = Asked::new(c, of, Page::Latest);
+            let page = HistoryPage {
+                messages: vec![],
+                users: vec![],
+                more: false,
+                oldest: None,
+                newest: None,
+                peer_seen: 0,
+                replies: None,
+            };
+            take_latest(c, of.clone(), &asked, page, Some(last_reply(c, of)));
+        };
+        c.panes.set(vec![crate::app::Pane::Thread(20)]);
+        to_read(&open, Goal::New(mark(3, 30)), Some(true), last_reply(c, &open));
+        late(&left);
+        assert_eq!(waiting(), Some(20));
+        // Open again, it is the one to read.
+        c.panes.set(vec![crate::app::Pane::Thread(10)]);
+        late(&left);
+        assert_eq!(waiting(), Some(10));
+        TO_READ.set(None);
+    }
+
+    /// Telemost's count taken with the list takes in a reply seen as it came: deleted later, it leaves the
+    /// count. While what is known here is newer than the list, it stays out of it.
+    #[test]
+    fn a_list_with_new_counts_counts_the_replies_seen_too() {
+        let c = crate::ops::test_ctx();
+        let key: Thread = (ChatId("c".into()), 10);
+        let counted = |unread, last_ts, last_seq| FollowedThread {
+            unread,
+            last_ts,
+            last_seq,
+            seen_seq: Some(5),
+            ..thread(10)
+        };
+        c.snap.update(|s| {
+            s.me = UserId("me".into());
+            s.messages = vec![thread(10).parent, reply_of(600, 6, "anna"), reply_of(700, 7, "anna")];
+        });
+        c.threads.set(vec![counted(1, 700, 7)]);
+        note_uncounted(&key, 7);
+        // Asked for before reply 7.
+        merge_threads(c, vec![counted(1, 600, 6)]);
+        assert_eq!(uncounted(&key), [7]);
+        merge_threads(c, vec![counted(2, 700, 7)]);
+        assert!(uncounted(&key).is_empty());
+        for ts in [600, 700] {
+            super::super::snapshot::remove(c, &key.0, ts, Some(10));
+        }
+        assert_eq!(c.threads.with_untracked(|l| l[0].unread), 0);
     }
 
     /// The replies of a thread evicted go, those of others and the parent with its count stay.
