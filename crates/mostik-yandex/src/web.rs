@@ -12,7 +12,7 @@ use reqwest::header::{
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::endpoints::{API_URL, CSRF_URL, FILES_HOST, WEB_ORIGIN};
+use crate::endpoints::{API_URL, CSRF_URL, FILES_HOST, WEB_ORIGIN, is_yandex_host};
 use crate::rpc::{FORM_FIELD, RpcRequest};
 use crate::session::CookieJar;
 
@@ -20,7 +20,7 @@ use crate::session::CookieJar;
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
     #[error("network: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("session expired: please sign in again")]
     Unauthorized,
     #[error("the Telemost page has no {0} parameter")]
@@ -55,6 +55,8 @@ pub enum WebError {
     Write(#[from] std::io::Error),
     #[error("could not read the file: {0}")]
     Read(std::io::Error),
+    #[error("disk upload: the file changed")]
+    FileChanged,
     /// Yandex Disk has no room left for a file sent through it (`507`, and `403` as the web
     /// client takes it).
     #[error("there is no room left on Yandex Disk")]
@@ -65,6 +67,26 @@ pub enum WebError {
     /// Not a file id that [`valid_file_id`] lets into an address.
     #[error("bad file identifier")]
     BadFileId,
+    /// Not a chat or message id that may be in the address of an upload.
+    #[error("bad chat identifier")]
+    BadChatId,
+}
+
+// Upload addresses can contain chat ids or grant access to the user's Disk.
+impl From<reqwest::Error> for WebError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
+fn check_server(method: &str, status: StatusCode) -> Result<(), WebError> {
+    if status.is_server_error() {
+        return Err(WebError::Unavailable {
+            method: method.to_owned(),
+            status: status.as_u16(),
+        });
+    }
+    Ok(())
 }
 
 impl WebError {
@@ -78,6 +100,12 @@ impl WebError {
         }
     }
 }
+
+// Limit the bytes read before decoding, including answers without Content-Length.
+const PAGE_LIMIT: u64 = 2 * 1024 * 1024;
+const TOKEN_LIMIT: u64 = 64 * 1024;
+const UPLOAD_LIMIT: u64 = 1024 * 1024;
+const RPC_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// How long one API call may take before it counts as failed.
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -181,28 +209,47 @@ pub struct PageParams {
     pub logged_in: bool,
 }
 
-/// Extracts the value of `"key": "…"` or `"key": 123` from the page HTML.
-fn find_param(html: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":");
-    let start = html.find(&needle)? + needle.len();
-    let rest = html[start..].trim_start();
-    if let Some(quoted) = rest.strip_prefix('"') {
-        quoted.find('"').map(|end| quoted[..end].to_owned())
+/// The raw scalar, including any quotes, up to the next field or end of the object.
+fn find_param<'a>(html: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = html.split_once(&format!("\"{key}\":"))?;
+    Some(rest[..rest.find([',', '}'])?].trim())
+}
+
+fn unquote(value: &str) -> Option<&str> {
+    if let Some(quoted) = value.strip_prefix('"') {
+        quoted.strip_suffix('"')
     } else {
-        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))?;
-        Some(rest[..end].to_owned())
+        Some(value)
     }
 }
 
 /// Reads the user parameters from the web client page.
 fn parse_page_params(html: &str) -> Result<PageParams, WebError> {
-    let logged_in = find_param(html, "loggedIn").as_deref() == Some("true");
     let puid = find_param(html, "puid")
-        .filter(|p| !p.is_empty() && p != "null")
+        .and_then(unquote)
+        .filter(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
         .ok_or(WebError::MissingParam("puid"))?;
+    let logged_in = match find_param(html, "loggedIn") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return Err(WebError::MissingParam("loggedIn")),
+    };
+    let service_id = match find_param(html, "serviceId") {
+        None | Some("null" | "\"\"") => None,
+        Some(raw) => Some(
+            unquote(raw)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+                .ok_or(WebError::MissingParam("serviceId"))?
+                .to_owned(),
+        ),
+    };
     Ok(PageParams {
-        puid,
-        service_id: find_param(html, "serviceId").filter(|s| !s.is_empty() && s != "null"),
+        puid: puid.to_owned(),
+        service_id,
         logged_in,
     })
 }
@@ -226,9 +273,8 @@ fn parse_csrf(body: &str) -> Option<String> {
 
 /// HTTP client with the session cookies, CSRF token and page parameters.
 pub struct WebClient {
+    /// Page and file redirects are handled explicitly. No other request follows a redirect.
     http: reqwest::Client,
-    /// For the page only: it follows redirects itself to take the cookies they set.
-    page_http: reqwest::Client,
     jar: CookieJar,
     user_agent: String,
     /// Shared by all `clone_light` copies, so a refreshed token reaches every one of them.
@@ -243,26 +289,19 @@ pub struct WebClient {
 const PAGE_REDIRECTS: usize = 8;
 
 impl WebClient {
-    /// Both clients share the TLS setup of the socket ([`crate::net`]). Every request has a time
-    /// limit: an API call or the token [`RPC_TIMEOUT`], a page step [`PAGE_TIMEOUT`], a file one
-    /// that grows with its size ([`transfer_timeout`]).
     pub fn new(jar: CookieJar, user_agent: String) -> Result<Self, WebError> {
-        let tls = crate::net::http_tls()?;
-        let http = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls.clone())
-            .redirect(reqwest::redirect::Policy::limited(5))
+        Self::with_http(jar, user_agent, reqwest::Client::builder().https_only(true))
+    }
+
+    fn with_http(jar: CookieJar, user_agent: String, builder: reqwest::ClientBuilder) -> Result<Self, WebError> {
+        let http = builder
+            .tls_backend_preconfigured(crate::net::http_tls()?)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(RPC_TIMEOUT)
             .build()?;
-        let page_http = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(PAGE_TIMEOUT)
-            .build()?;
         Ok(Self {
             http,
-            page_http,
             jar,
             user_agent,
             csrf: Arc::default(),
@@ -275,7 +314,6 @@ impl WebClient {
     pub fn clone_light(&self) -> Self {
         Self {
             http: self.http.clone(),
-            page_http: self.page_http.clone(),
             jar: self.jar.clone(),
             user_agent: self.user_agent.clone(),
             csrf: self.csrf.clone(),
@@ -288,16 +326,11 @@ impl WebClient {
         &self.jar
     }
 
-    fn headers(&self, host: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str(&self.jar.header_for(host)) {
+    fn headers(&self, host: &str, path: &str) -> HeaderMap {
+        let mut h = self.anonymous_headers();
+        if let Ok(v) = HeaderValue::from_str(&self.jar.header_for(host, path)) {
             h.insert(COOKIE, v);
         }
-        if let Ok(v) = HeaderValue::from_str(&self.user_agent) {
-            h.insert(USER_AGENT, v);
-        }
-        h.insert(ORIGIN, HeaderValue::from_static(WEB_ORIGIN));
-        h.insert(REFERER, HeaderValue::from_static("https://telemost.360.yandex.ru/"));
         h
     }
 
@@ -312,33 +345,24 @@ impl WebClient {
         for _ in 0..=PAGE_REDIRECTS {
             let host = url.host_str().unwrap_or_default().to_owned();
             let resp = self
-                .page_http
+                .http
                 .get(url.clone())
-                .headers(self.headers(&host))
+                .headers(self.headers(&host, url.path()))
+                .timeout(PAGE_TIMEOUT)
                 .send()
                 .await?;
             let status = resp.status();
             self.page_hops.push(format!("{} {host}{}", status.as_u16(), url.path()));
             for header in resp.headers().get_all(SET_COOKIE) {
                 if let Ok(header) = header.to_str() {
-                    self.jar.set_cookie(&host, header);
+                    self.jar.set_cookie(&host, url.path(), header);
                 }
             }
             if status.is_redirection() {
-                url = resp
-                    .headers()
-                    .get(LOCATION)
-                    .and_then(|l| l.to_str().ok())
-                    .and_then(|l| url.join(l).ok())
-                    .filter(|next| next.scheme() == "https")
-                    .ok_or_else(|| WebError::BadResponse(format!("page: HTTP {status} without a usable Location")))?;
+                url = redirect_target(&url, resp.headers())?;
                 continue;
             }
-            let html = resp.text().await?;
-            let params = parse_page_params(&html)?;
-            if !params.logged_in {
-                return Err(WebError::Unauthorized);
-            }
+            let params = page_answer(resp).await?;
             self.page = Some(params.clone());
             return Ok(params);
         }
@@ -353,23 +377,24 @@ impl WebClient {
         let resp = self
             .http
             .post(CSRF_URL)
-            .headers(self.headers("messenger.360.yandex.ru"))
+            .headers(self.headers("messenger.360.yandex.ru", "/csrf-token/"))
             .send()
             .await?;
         let status = resp.status();
         let wait = retry_after(resp.headers());
-        let body = resp.text().await?;
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(WebError::Unauthorized);
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(Self::too_many("csrf", wait));
         }
+        check_server("csrf", status)?;
         // The body of an error page is no token, whatever it reads as.
-        let token = Some(&body)
-            .filter(|_| status.is_success())
-            .and_then(|b| parse_csrf(b))
-            .ok_or_else(|| WebError::BadResponse(format!("csrf: HTTP {status}")))?;
+        if !status.is_success() {
+            return Err(WebError::BadResponse(format!("csrf: HTTP {status}")));
+        }
+        let body = response_text(resp, TOKEN_LIMIT).await?;
+        let token = parse_csrf(&body).ok_or_else(|| WebError::BadResponse(format!("csrf: HTTP {status}")))?;
         if let Ok(mut c) = self.csrf.lock() {
             *c = Some(token.clone());
         }
@@ -460,16 +485,28 @@ impl WebClient {
     }
 
     /// Requests a file; refuses it at once when its `Content-Length` is over `limit`.
-    async fn open(&self, url: reqwest::Url, limit: u64, stall: Duration) -> Result<Download, WebError> {
-        let request = self
-            .http
-            .get(url)
-            .headers(self.headers(FILES_HOST))
-            .timeout(transfer_timeout(limit))
-            .send();
-        let resp = tokio::time::timeout(stall, request)
-            .await
-            .map_err(|_| WebError::Stalled)??;
+    async fn open(&self, mut url: reqwest::Url, limit: u64, stall: Duration) -> Result<Download, WebError> {
+        let deadline = tokio::time::Instant::now() + transfer_timeout(limit);
+        let mut redirects = 0;
+        let resp = loop {
+            let request = self
+                .http
+                .get(url.clone())
+                .headers(self.file_headers(&url))
+                .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .send();
+            let resp = tokio::time::timeout(stall, request)
+                .await
+                .map_err(|_| WebError::Stalled)??;
+            if !resp.status().is_redirection() {
+                break resp;
+            }
+            if redirects == 5 {
+                return Err(WebError::BadResponse("file: too many redirects".into()));
+            }
+            url = redirect_target(&url, resp.headers())?;
+            redirects += 1;
+        };
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(WebError::Unauthorized);
@@ -477,24 +514,16 @@ impl WebClient {
         if !status.is_success() {
             return Err(WebError::BadResponse(format!("file: HTTP {status}")));
         }
-        let expected = resp.content_length().unwrap_or(0);
-        if expected > limit {
-            return Err(WebError::TooLarge(limit));
+        Download::new(resp, limit, stall)
+    }
+
+    /// Only the files host gets cookies. Redirects to storage use the signed URL alone.
+    fn file_headers(&self, url: &reqwest::Url) -> HeaderMap {
+        if url.host_str() == Some(FILES_HOST) {
+            self.headers(FILES_HOST, url.path())
+        } else {
+            self.anonymous_headers()
         }
-        let kind = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        Ok(Download {
-            resp,
-            kind,
-            expected,
-            limit,
-            got: 0,
-            stall,
-        })
     }
 
     /// File upload: `POST media_upload/{chatId}/{messageId}/{filename}`, the body is the file bytes.
@@ -523,17 +552,11 @@ impl WebClient {
         bytes: bytes::Bytes,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Result<String, WebError> {
-        // Like `encodeURI` in the web client: the chat ID goes in with its slashes as is,
-        // only the file name is encoded (and a `/` in it is escaped so it cannot break the path).
-        let url = format!(
-            "https://{}/media_upload/{chat_id}/{message_id}/{}",
-            FILES_HOST,
-            encode_uri_component(filename)
-        );
+        let url = media_upload_url(chat_id, message_id, filename)?;
         let mut retried = false;
         let (status, body) = loop {
             let csrf = self.csrf_token().await?;
-            let mut headers = self.headers(FILES_HOST);
+            let mut headers = self.headers(FILES_HOST, url.path());
             if let Ok(v) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-TOKEN", v);
             }
@@ -547,18 +570,18 @@ impl WebClient {
             };
             let resp = self
                 .http
-                .post(&url)
+                .post(url.clone())
                 .headers(headers)
                 .body(reqwest::Body::wrap(body))
                 .timeout(transfer_timeout(bytes.len() as u64))
                 .send()
                 .await?;
             let status = resp.status();
-            let body = resp.text().await?;
+            let body = response_text(resp, UPLOAD_LIMIT).await?;
             if crate::diag::traffic_logging() {
                 let logged = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| Value::String(body.clone()));
                 crate::diag::traffic_log(serde_json::json!({
-                    "dir": "in", "via": "http", "upload": url, "status": status.as_u16(), "body": logged
+                    "dir": "in", "via": "http", "upload": url.as_str(), "status": status.as_u16(), "body": logged
                 }));
             }
             // A 403 usually means a stale CSRF token: retry once with a fresh one.
@@ -572,6 +595,7 @@ impl WebClient {
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(WebError::Unauthorized);
         }
+        check_server("upload", status)?;
         let v: Value =
             serde_json::from_str(&body).map_err(|_| WebError::BadResponse(format!("upload: HTTP {status}")))?;
         if !status.is_success() {
@@ -605,17 +629,16 @@ impl WebClient {
         if video {
             file["preview_timecode"] = 0.into();
         }
-        let v = self
-            .rpc("upload_to_disk", serde_json::json!({ "files": [file] }))
-            .await?;
+        let v = self.rpc(UPLOAD_TO_DISK, serde_json::json!({ "files": [file] })).await?;
         if let Some(refused) = disk_refusal(&v) {
             return Err(refused);
         }
-        v.pointer("/data/files/0/upload_url")
+        let url = v
+            .pointer("/data/files/0/upload_url")
             .and_then(Value::as_str)
-            .filter(|url| url.starts_with("https://"))
-            .map(str::to_owned)
-            .ok_or_else(|| WebError::BadResponse(format!("upload_to_disk: no upload address {}", error_code(&v))))
+            .ok_or_else(|| WebError::BadResponse(format!("upload_to_disk: no upload address {}", error_code(&v))))?;
+        check_disk_address(url)?;
+        Ok(url.to_owned())
     }
 
     /// Puts a file of `size` bytes to `url` from [`WebClient::disk_upload_url`], telling
@@ -631,6 +654,7 @@ impl WebClient {
         resume: bool,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Result<String, WebError> {
+        check_disk_address(url)?;
         self.disk_put_timed(url, file, size, resume, progress, DISK_TIMING)
             .await
     }
@@ -666,8 +690,9 @@ impl WebClient {
             })
         };
         loop {
+            file.check(size).await?;
             let step = match from {
-                None => self.disk_offset(url).await.map(|got| {
+                None => self.disk_offset_checked(url).await.map(|got| {
                     let got = got.min(size);
                     progress(got);
                     known = got;
@@ -701,8 +726,13 @@ impl WebClient {
             };
             match step {
                 Ok(None) => {}
-                Ok(Some(DiskAnswer::Done(location))) => return Ok(location),
-                Ok(Some(DiskAnswer::Processing)) => return self.disk_wait(url, size, &progress, timing).await,
+                Ok(Some(answer)) => {
+                    file.check(size).await?;
+                    return match answer {
+                        DiskAnswer::Done(location) => Ok(location),
+                        DiskAnswer::Processing => self.disk_wait(url, size, &progress, timing).await,
+                    };
+                }
                 Err(e) if disk_retry(&e) && failures < timing.resume_pauses.len() => {
                     // A sign of life for the caller, whose watch for a silent upload would end it
                     // while the tries wait: a pause and one try take less than its minute.
@@ -726,20 +756,15 @@ impl WebClient {
         progress: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Result<DiskAnswer, WebError> {
         let body = match file {
-            DiskFile::Memory(bytes) => {
-                if bytes.len() as u64 != size {
-                    return Err(WebError::BadResponse("disk upload: the file changed".into()));
-                }
-                let progress = progress.clone();
-                reqwest::Body::wrap(UploadBody {
-                    bytes: bytes.slice(from as usize..),
-                    sent: 0,
-                    progress: Arc::new(move |sent| progress(from + sent)),
-                })
-            }
-            DiskFile::Path(path) => {
+            DiskFile::Memory(bytes) => reqwest::Body::wrap(UploadBody {
+                bytes: bytes.slice(from as usize..),
+                sent: 0,
+                progress: Arc::new(move |sent| progress(from + sent)),
+            }),
+            DiskFile::Open { file, .. } => {
                 use tokio::io::AsyncSeekExt;
-                let mut f = tokio::fs::File::open(path).await.map_err(WebError::Read)?;
+                // A cancelled request can still own its body. Never race it for the file cursor.
+                let mut f = file.clone().lock_owned().await;
                 f.seek(std::io::SeekFrom::Start(from)).await.map_err(WebError::Read)?;
                 reqwest::Body::wrap(FileBody {
                     file: f,
@@ -750,7 +775,7 @@ impl WebClient {
                 })
             }
         };
-        let mut headers = self.disk_headers();
+        let mut headers = self.anonymous_headers();
         if let Ok(range) = HeaderValue::from_str(&format!("bytes {from}-{}/{size}", size - 1)) {
             headers.insert(CONTENT_RANGE, range);
         }
@@ -761,7 +786,8 @@ impl WebClient {
             .body(body)
             .timeout(transfer_timeout(size - from))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         disk_logged(resp.status(), "put");
         disk_answer(resp.status(), resp.headers())
     }
@@ -769,7 +795,19 @@ impl WebClient {
     /// How many bytes of the file Yandex Disk has got at `url`: `Content-Length` of a `HEAD`.
     /// Asked once, with no tries again: also tells whether an old address still answers.
     pub async fn disk_offset(&self, url: &str) -> Result<u64, WebError> {
-        let resp = self.http.head(url).headers(self.disk_headers()).send().await?;
+        check_disk_address(url)?;
+        self.disk_offset_checked(url).await
+    }
+
+    async fn disk_offset_checked(&self, url: &str) -> Result<u64, WebError> {
+        let resp = self
+            .http
+            .head(url)
+            .headers(self.anonymous_headers())
+            .timeout(RPC_TIMEOUT)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         disk_logged(status, "head");
         if !status.is_success() {
@@ -804,12 +842,12 @@ impl WebClient {
             let asked = self
                 .http
                 .put(url)
-                .headers(self.disk_headers())
+                .headers(self.anonymous_headers())
                 .body(Vec::new())
                 .timeout(left.min(RPC_TIMEOUT))
                 .send()
                 .await
-                .map_err(WebError::from)
+                .map_err(|e| WebError::from(e.without_url()))
                 .and_then(|resp| {
                     disk_logged(resp.status(), "wait");
                     disk_answer(resp.status(), resp.headers())
@@ -825,8 +863,8 @@ impl WebClient {
         }
     }
 
-    /// Headers for Yandex Disk: no cookies, the upload address itself lets the file in.
-    fn disk_headers(&self) -> HeaderMap {
+    /// Headers for storage requests where the address alone grants access.
+    fn anonymous_headers(&self) -> HeaderMap {
         let mut h = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(&self.user_agent) {
             h.insert(USER_AGENT, v);
@@ -905,7 +943,7 @@ impl WebClient {
                 })?,
             };
             let form = reqwest::multipart::Form::new().text(FORM_FIELD, request.to_owned());
-            let mut headers = self.headers("messenger.360.yandex.ru");
+            let mut headers = self.headers("messenger.360.yandex.ru", "/api/");
             if let Ok(v) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-TOKEN", v);
             }
@@ -925,20 +963,13 @@ impl WebClient {
                 .await?;
             let status = resp.status();
             let wait = retry_after(resp.headers());
-            let body = resp.text().await?;
-            if crate::diag::traffic_logging() {
-                let logged = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| Value::String(body.clone()));
-                crate::diag::traffic_log(serde_json::json!({
-                    "dir": "in", "via": "http", "method": method, "status": status.as_u16(), "body": logged
-                }));
-            }
             if status == StatusCode::UNAUTHORIZED {
                 return Err(WebError::Unauthorized);
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(Self::too_many(method, wait));
             }
-            let parsed = serde_json::from_str::<Value>(&body);
+            let parsed = rpc_body(method, resp).await;
             // The server rejects a stale CSRF token with a 403 or a `csrf…` error code: retry once with a fresh one.
             if !retried && csrf_rejected(status, parsed.as_ref().ok()) {
                 self.invalidate_csrf(&csrf);
@@ -950,19 +981,7 @@ impl WebClient {
                 retried = true;
                 continue;
             }
-            if status == StatusCode::NOT_FOUND && parsed.is_err() {
-                return Err(WebError::NotFound {
-                    method: method.to_owned(),
-                });
-            }
-            // A call that is counted takes no answer of a server in trouble for one, whatever it says.
-            if status.is_server_error() && (parsed.is_err() || !renew) {
-                return Err(WebError::Unavailable {
-                    method: method.to_owned(),
-                    status: status.as_u16(),
-                });
-            }
-            return parsed.map_err(|_| WebError::BadResponse(format!("{method}: HTTP {status}, not JSON")));
+            return parsed;
         }
     }
 }
@@ -993,7 +1012,8 @@ pub fn percent_decode(s: &str) -> String {
 /// Whether `id` may be the `Id2` of a file of the Messenger storage in an address of the files
 /// host: path segments (`disk/…`), none of them empty, `.` or `..`, without whitespace, control
 /// characters, `\`, `?`, `#` or `%`. Every address of a file takes its id through here, so an id
-/// from a message (or from a script in the window) cannot reach another path of the host.
+/// from a message (or from a script in the window) cannot reach another path of the host. The chat
+/// in the address of an upload, `0/0/<uuid>`, has the same rules.
 pub fn valid_file_id(id: &str) -> bool {
     let bad = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#' | '%');
     !id.is_empty()
@@ -1021,6 +1041,79 @@ fn file_url(file_id: &str, size: Option<&str>) -> Result<reqwest::Url, WebError>
     Ok(url)
 }
 
+/// Address a file goes to for message `message_id` of chat `chat_id`:
+/// `media_upload/<chat>/<message>/<name>`. As with `encodeURI` in the web client, the chat goes in
+/// with its slashes, only the file name is encoded, so a `/` in it cannot break the path.
+fn media_upload_url(chat_id: &str, message_id: &str, filename: &str) -> Result<reqwest::Url, WebError> {
+    if !valid_file_id(chat_id) || !valid_file_id(message_id) || message_id.contains('/') {
+        return Err(WebError::BadChatId);
+    }
+    // These would be steps in the path, not a name in it.
+    let name = match filename {
+        "" | "." | ".." => "file",
+        name => name,
+    };
+    reqwest::Url::parse(&format!(
+        "https://{FILES_HOST}/media_upload/{chat_id}/{message_id}/{}",
+        encode_uri_component(name)
+    ))
+    .map_err(|e| WebError::BadResponse(e.to_string()))
+}
+
+/// The same destination policy for a page hop, file redirect and Disk upload.
+fn yandex_https(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(is_yandex_host)
+}
+
+fn redirect_target(url: &reqwest::Url, headers: &HeaderMap) -> Result<reqwest::Url, WebError> {
+    headers
+        .get(LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .and_then(|l| url.join(l).ok())
+        .filter(|next| {
+            let allowed = yandex_https(next);
+            if !allowed && let Some(host) = next.host_str() {
+                // Storage URLs can grant access to the file. Only the host helps diagnose this.
+                eprintln!("refused redirect to host {host}");
+            }
+            allowed
+        })
+        .ok_or_else(|| WebError::BadResponse("redirect without a usable Location".into()))
+}
+
+fn is_disk_address(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| yandex_https(&u))
+}
+
+fn check_disk_address(url: &str) -> Result<(), WebError> {
+    if is_disk_address(url) {
+        Ok(())
+    } else {
+        Err(WebError::BadResponse(
+            "upload_to_disk: the upload address is not one of Yandex".into(),
+        ))
+    }
+}
+
+/// The RPC that gives an address to upload a file to Yandex Disk.
+const UPLOAD_TO_DISK: &str = "upload_to_disk";
+
+/// Answer `body` of RPC `method` for the traffic log. Of [`UPLOAD_TO_DISK`] only how it went and how
+/// long it is, whatever came: the upload address lets anyone in, wherever in the answer it is (#108).
+fn logged_answer(method: &str, body: &str) -> Value {
+    let answer = serde_json::from_str::<Value>(body).ok();
+    if method != UPLOAD_TO_DISK {
+        return answer.unwrap_or_else(|| body.into());
+    }
+    // A code, not some text with an address in it.
+    let word = |at: &str| answer.as_ref()?.pointer(at)?.as_str().filter(|s| is_code(s));
+    serde_json::json!({ "status": word("/status"), "code": word("/data/code"), "hidden_bytes": body.len() })
+}
+
 /// A file download in progress, read piece by piece so that a file over its limit is dropped
 /// as soon as it gets there and a stalled one fails instead of waiting forever.
 struct Download {
@@ -1034,7 +1127,96 @@ struct Download {
     stall: Duration,
 }
 
+async fn page_answer(resp: reqwest::Response) -> Result<PageParams, WebError> {
+    let status = resp.status();
+    check_server("page", status)?;
+    if !status.is_success() {
+        return Err(WebError::BadResponse(format!("page: HTTP {status}")));
+    }
+    let params = parse_page_params(&response_text(resp, PAGE_LIMIT).await?)?;
+    if !params.logged_in {
+        return Err(WebError::Unauthorized);
+    }
+    Ok(params)
+}
+
+async fn rpc_body(method: &str, resp: reqwest::Response) -> Result<Value, WebError> {
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(WebError::BadResponse(format!("{method}: HTTP {status}")));
+    }
+    let logging = crate::diag::traffic_logging();
+    if !logging && reads_only(method) {
+        check_server(method, status)?;
+    }
+    let body = response_text(resp, RPC_LIMIT).await;
+    if logging {
+        crate::diag::traffic_log(serde_json::json!({
+            "dir": "in", "via": "http", "method": method, "status": status.as_u16(),
+            "body": body.as_ref().ok().map(|b| logged_answer(method, b))
+        }));
+    }
+    let parsed = body.and_then(|body| {
+        serde_json::from_str::<Value>(&body).map_err(|_| {
+            if status == StatusCode::NOT_FOUND {
+                WebError::NotFound {
+                    method: method.to_owned(),
+                }
+            } else {
+                WebError::BadResponse(format!("{method}: HTTP {status}, not JSON"))
+            }
+        })
+    });
+    if status.is_server_error() {
+        // A write can explicitly fail with a version conflict. Keep that refusal for
+        // the caller, but never accept success or blindly replay a write on a 5xx.
+        let refusal = parsed.as_ref().is_ok_and(|v| {
+            v.get("status").and_then(Value::as_str) != Some("ok")
+                && v.pointer("/data/code")
+                    .is_some_and(|code| code.is_u64() || code.as_str().is_some_and(|s| !s.is_empty() && is_code(s)))
+                && !csrf_rejected(status, Some(v))
+        });
+        if reads_only(method) || !refusal {
+            check_server(method, status)?;
+        }
+    }
+    parsed.map_err(|e| match e {
+        WebError::TooLarge(_) => WebError::BadResponse(format!("{method}: answer too large")),
+        other => other,
+    })
+}
+
+async fn response_text(resp: reqwest::Response, limit: u64) -> Result<String, WebError> {
+    let mut download = Download::new(resp, limit, STALL_TIMEOUT)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = download.next().await? {
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 impl Download {
+    fn new(resp: reqwest::Response, limit: u64, stall: Duration) -> Result<Self, WebError> {
+        let expected = resp.content_length().unwrap_or(0);
+        if expected > limit {
+            return Err(WebError::TooLarge(limit));
+        }
+        let kind = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        Ok(Self {
+            resp,
+            kind,
+            expected,
+            limit,
+            got: 0,
+            stall,
+        })
+    }
+
     /// The next piece of the file, `None` after the last one.
     async fn next(&mut self) -> Result<Option<bytes::Bytes>, WebError> {
         let chunk = tokio::time::timeout(self.stall, self.resp.chunk())
@@ -1093,7 +1275,45 @@ impl http_body::Body for UploadBody {
 /// disk, read as it goes.
 pub enum DiskFile {
     Memory(bytes::Bytes),
-    Path(std::path::PathBuf),
+    Open {
+        file: Arc<tokio::sync::Mutex<tokio::fs::File>>,
+        // Shares the open file but never moves its cursor. A previous body can still hold the lock.
+        metadata_handle: tokio::fs::File,
+        modified: std::time::SystemTime,
+    },
+}
+
+impl DiskFile {
+    /// Keep this handle through retries, even if another file takes the original name.
+    pub async fn open(
+        path: &std::path::Path,
+        size: u64,
+        stamp: Option<std::time::SystemTime>,
+    ) -> Result<Self, WebError> {
+        let file = tokio::fs::File::open(path).await.map_err(WebError::Read)?;
+        let source = Self::Open {
+            metadata_handle: file.try_clone().await.map_err(WebError::Read)?,
+            file: Arc::new(tokio::sync::Mutex::new(file)),
+            modified: stamp.ok_or(WebError::FileChanged)?,
+        };
+        source.check(size).await?;
+        Ok(source)
+    }
+
+    async fn check(&self, size: u64) -> Result<(), WebError> {
+        let unchanged = match self {
+            Self::Memory(bytes) => bytes.len() as u64 == size,
+            Self::Open {
+                metadata_handle,
+                modified,
+                ..
+            } => {
+                let meta = metadata_handle.metadata().await.map_err(WebError::Read)?;
+                meta.is_file() && meta.len() == size && meta.modified().map_err(WebError::Read)? == *modified
+            }
+        };
+        if unchanged { Ok(()) } else { Err(WebError::FileChanged) }
+    }
 }
 
 /// How Yandex Disk answered a `PUT`.
@@ -1161,9 +1381,16 @@ fn disk_retry(e: &WebError) -> bool {
     matches!(e, WebError::Http(_) | WebError::Unavailable { .. } | WebError::Stalled)
 }
 
-/// `data.code` of an RPC answer, for an error message.
+fn is_code(s: &str) -> bool {
+    s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Disk errors can reach the UI. Keep only a short code, never a capability URL.
 fn error_code(v: &Value) -> String {
-    v.pointer("/data/code").map(|c| format!("({c})")).unwrap_or_default()
+    v.pointer("/data/code")
+        .filter(|c| c.is_number() || c.as_str().is_some_and(is_code))
+        .map(|c| format!("({c})"))
+        .unwrap_or_default()
 }
 
 /// Writes the status of an answer of Yandex Disk to the traffic log, without the address: it lets
@@ -1180,7 +1407,7 @@ fn disk_logged(status: StatusCode, step: &str) {
 /// each piece tells `progress` how many bytes of the file have gone. A file shorter than that
 /// fails the upload.
 struct FileBody {
-    file: tokio::fs::File,
+    file: tokio::sync::OwnedMutexGuard<tokio::fs::File>,
     left: u64,
     sent: u64,
     buf: Vec<u8>,
@@ -1203,7 +1430,7 @@ impl http_body::Body for FileBody {
         }
         let want = this.buf.len().min(usize::try_from(this.left).unwrap_or(usize::MAX));
         let mut read = tokio::io::ReadBuf::new(&mut this.buf[..want]);
-        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read) {
+        match std::pin::Pin::new(&mut *this.file).poll_read(cx, &mut read) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
             Poll::Ready(Ok(())) => {
@@ -1268,6 +1495,20 @@ mod tests {
         assert!(!web.has_token());
         let asked = web.rpc_unrepeated("search", serde_json::json!({})).await;
         assert!(matches!(asked, Err(WebError::StaleToken { .. })));
+    }
+
+    #[test]
+    fn upload_errors_hide_addresses_and_recognize_server_failures() {
+        let url = reqwest::Url::parse("https://example.invalid/private-chat").unwrap();
+        let err = reqwest::Client::new().get("://").build().unwrap_err().with_url(url);
+        let err = WebError::from(err);
+        assert!(!err.to_string().contains("private-chat"));
+        assert!(matches!(err, WebError::Http(e) if e.url().is_none()));
+        assert!(matches!(
+            check_server("upload", StatusCode::BAD_GATEWAY),
+            Err(WebError::Unavailable { status: 502, .. })
+        ));
+        assert!(check_server("upload", StatusCode::BAD_REQUEST).is_ok());
     }
 
     #[test]
@@ -1342,6 +1583,206 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn only_explicit_login_state_and_safe_identifiers_are_accepted() {
+        for html in [
+            r#"{"puid":"42"}"#,
+            r#"{"puid":"42","loggedIn":null}"#,
+            r#"{"puid":"42","loggedIn":"false"}"#,
+            r#"{"puid":"42","loggedIn":false.bad}"#,
+            r#"{"puid":"42&user=x","loggedIn":true}"#,
+            r#"{"puid":42#fragment,"loggedIn":true}"#,
+            r#"{"puid":"٤٢","loggedIn":true}"#,
+            r#"{"puid":"123456789012345678901","loggedIn":true}"#,
+            r#"{"puid":42,"loggedIn":true,"serviceId":"a b"}"#,
+            r#"{"puid":42,"loggedIn":true,"serviceId":"a#b"}"#,
+        ] {
+            assert!(
+                matches!(parse_page_params(html), Err(WebError::MissingParam(_))),
+                "{html}"
+            );
+        }
+        let long = serde_json::json!({"puid":42,"loggedIn":true,"serviceId":"a".repeat(65)});
+        assert!(parse_page_params(&long.to_string()).is_err());
+    }
+
+    async fn answer(status: &str, body: &str) -> reqwest::Response {
+        let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let url = serve_once(vec![response.into_bytes()], Duration::ZERO).await;
+        client().http.get(url).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_page_can_sign_out() {
+        let page = r#"{"puid":42,"loggedIn":false}"#;
+        for status in ["403 Forbidden", "503 Unavailable"] {
+            let got = page_answer(answer(status, page).await).await;
+            assert!(matches!(
+                got,
+                Err(WebError::BadResponse(_) | WebError::Unavailable { .. })
+            ));
+        }
+        assert!(matches!(
+            page_answer(answer("200 OK", page).await).await,
+            Err(WebError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_json_server_error_is_transient_even_on_a_read() {
+        for method in ["get_buckets", "set_bucket"] {
+            let resp = answer("503 Unavailable", r#"{"data":{"code":"csrf_token_invalid"}}"#).await;
+            let err = rpc_body(method, resp).await.unwrap_err();
+            assert!(matches!(err, WebError::Unavailable { status: 503, .. }));
+            assert!(err.is_transient());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_structured_write_refusal_survives_a_server_error() {
+        let conflict = r#"{"status":"error","data":{"code":"object_version_is_mismatch"}}"#;
+        let got = rpc_body("set_bucket", answer("500 Error", conflict).await)
+            .await
+            .unwrap();
+        assert_eq!(got["data"]["code"], "object_version_is_mismatch");
+        assert!(matches!(
+            rpc_body("get_buckets", answer("500 Error", conflict).await).await,
+            Err(WebError::Unavailable { .. })
+        ));
+        for body in [
+            "not JSON",
+            "{}",
+            r#"{"data":{"code":""}}"#,
+            r#"{"status":"ok","data":{"code":"ok"}}"#,
+        ] {
+            assert!(matches!(
+                rpc_body("set_bucket", answer("500 Error", body).await).await,
+                Err(WebError::Unavailable { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_rpc_reply_names_the_method_not_a_file() {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", RPC_LIMIT + 1);
+        let url = serve_once(vec![head.into_bytes()], Duration::ZERO).await;
+        let resp = client().http.get(url).send().await.unwrap();
+        assert!(matches!(rpc_body("get_buckets", resp).await,
+            Err(WebError::BadResponse(s)) if s == "get_buckets: answer too large"));
+    }
+
+    #[tokio::test]
+    async fn bad_utf8_is_replaced_inside_a_bounded_answer() {
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na\xffb".to_vec();
+        let url = serve_once(vec![reply], Duration::ZERO).await;
+        let resp = client().http.get(url).send().await.unwrap();
+        assert_eq!(response_text(resp, 3).await.unwrap(), "a�b");
+    }
+
+    #[tokio::test]
+    async fn text_limits_apply_before_reading_and_during_chunked_errors() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
+        let url = serve_once(vec![head], Duration::ZERO).await;
+        let resp = client().http.get(url).send().await.unwrap();
+        assert!(matches!(response_text(resp, 50).await, Err(WebError::TooLarge(50))));
+        let mut pieces = chunked(2);
+        pieces[0] = b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let url = serve_once(pieces, Duration::ZERO).await;
+        let resp = client().http.get(url).send().await.unwrap();
+        assert!(matches!(response_text(resp, 50).await, Err(WebError::TooLarge(50))));
+        assert_eq!(response_text(answer("200 OK", "test").await, 4).await.unwrap(), "test");
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_post_never_follows_a_redirect_chain() {
+        let (second, seen) = fake_disk(vec![
+            DiskStep::Reply("HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            DiskStep::Reply(CREATED),
+        ])
+        .await;
+        let first = format!("HTTP/1.1 302 Found\r\nLocation: {second}\r\nContent-Length: 2\r\n\r\n{{}}");
+        let url = serve_once(vec![first.into_bytes()], Duration::ZERO).await;
+        let resp = client()
+            .http
+            .post(&url)
+            .header(COOKIE, "Session_id=s")
+            .header("X-CSRF-TOKEN", "secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert!(matches!(
+            rpc_body("set_bucket", resp).await,
+            Err(WebError::BadResponse(_))
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+        let prod = WebClient::new(Default::default(), "test".into()).unwrap();
+        assert!(prod.http.get(url).send().await.unwrap_err().is_builder());
+    }
+
+    #[test]
+    fn redirects_check_each_hop_and_never_restore_file_cookies_on_storage() {
+        let mut web = client();
+        web.jar
+            .set_cookie(FILES_HOST, "/", "Session_id=s; Domain=yandex.ru; Secure");
+        let file = file_url("f", None).unwrap();
+        assert_eq!(web.file_headers(&file)[COOKIE], "Session_id=s");
+        let hop = |url: &reqwest::Url, location: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, HeaderValue::from_str(location).unwrap());
+            redirect_target(url, &headers)
+        };
+        let storage = hop(&file, "https://storage.yandex.ru/start").unwrap();
+        let again = hop(&storage, "/again").unwrap();
+        for url in [&storage, &again] {
+            let headers = web.file_headers(url);
+            assert!(!headers.contains_key(COOKIE));
+            assert!(!headers.contains_key("X-CSRF-TOKEN"));
+        }
+        for bad in [
+            "http://yandex.ru",
+            "//evil.example",
+            "https://storage.yandexcloud.net/private?token=secret",
+            "https://me:password@yandex.ru",
+            "https://yandex.ru:444/",
+        ] {
+            assert!(hop(&storage, bad).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_probe_uses_head_and_rejects_an_expired_address() {
+        let (url, log) = fake_disk(vec![
+            DiskStep::Reply("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"),
+            DiskStep::Reply("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        ])
+        .await;
+        let web = client();
+        assert_eq!(web.disk_offset_checked(&url).await.unwrap(), 5);
+        assert!(matches!(
+            web.disk_offset_checked(&url).await,
+            Err(WebError::BadResponse(_))
+        ));
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|request| request.0 == "HEAD"));
+    }
+
+    #[tokio::test]
+    async fn disk_revalidates_saved_addresses_before_head_and_put() {
+        let (url, log) = fake_disk(vec![DiskStep::Reply(CREATED)]).await;
+        let web = client();
+        let file = DiskFile::Memory(vec![1; 10].into());
+        assert!(matches!(web.disk_offset(&url).await, Err(WebError::BadResponse(_))));
+        for resume in [true, false] {
+            assert!(matches!(
+                web.disk_put(&url, &file, 10, resume, Arc::new(|_| {})).await,
+                Err(WebError::BadResponse(_))
+            ));
+        }
+        assert!(log.lock().unwrap().is_empty());
+    }
+
     /// Answers one request on a local port with `parts`, a moment apart, then keeps the
     /// connection open for `hang`. Returns the address to ask.
     async fn serve_once(parts: Vec<Vec<u8>>, hang: Duration) -> String {
@@ -1362,7 +1803,12 @@ mod tests {
     }
 
     fn client() -> WebClient {
-        WebClient::new(CookieJar::default(), "Mostik/test".into()).unwrap()
+        WebClient::with_http(
+            CookieJar::default(),
+            "Mostik/test".into(),
+            reqwest::Client::builder().no_proxy(),
+        )
+        .unwrap()
     }
 
     /// A chunked answer of `pieces` pieces of 40 bytes.
@@ -1406,6 +1852,101 @@ mod tests {
             url("x", Some("a&b=c")).unwrap(),
             "https://files.messenger.yandex.ru/file_shortterm/x?size=a%26b%3Dc"
         );
+    }
+
+    /// An upload stays in `media_upload/<chat>/<message>/<name>`, whatever the chat and the file
+    /// are called (#108).
+    #[test]
+    fn an_upload_stays_in_its_path() {
+        let path = |chat, message, name| media_upload_url(chat, message, name).map(|u| u.path().to_owned());
+        for chat in ["0/0/abc-1", "1/0/abc", "aa_bb", "100/0/abc_17", "110/0/aa_bb_17"] {
+            assert_eq!(
+                path(chat, "m1", "a b.txt").unwrap(),
+                format!("/media_upload/{chat}/m1/a%20b.txt")
+            );
+        }
+        for bad in [
+            "", "../../x", "0/../x", "0//x", "/x", "x/", "a?b", "a#b", "a%2e", "a\\b", "a\nb",
+        ] {
+            assert!(matches!(path(bad, "m1", "a"), Err(WebError::BadChatId)), "{bad:?}");
+            assert!(matches!(path("c", bad, "a"), Err(WebError::BadChatId)), "{bad:?}");
+        }
+        assert!(matches!(path("c", "m/1", "a"), Err(WebError::BadChatId)));
+        // A hostile name is still one segment of the path.
+        for (name, sent) in [
+            ("../../x", "..%2F..%2Fx"),
+            ("..", "file"),
+            (".", "file"),
+            ("", "file"),
+            ("%2e%2e", "%252e%252e"),
+            ("..\\x", "..%5Cx"),
+            ("a?b#c", "a%3Fb%23c"),
+        ] {
+            assert_eq!(
+                path("c", "m1", name).unwrap(),
+                format!("/media_upload/c/m1/{sent}"),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// Only an address of Yandex gets the user's file, and the traffic log gets none (#108).
+    #[test]
+    fn an_upload_address_is_of_yandex_and_stays_out_of_the_log() {
+        assert!(is_disk_address("https://uploader1.disk.yandex.net:443/upload-target/x"));
+        for bad in [
+            "http://uploader1.disk.yandex.net/x",
+            "https://uploader1.disk.yandex.net:8443/x",
+            "https://user:pass@uploader1.disk.yandex.net/x",
+            "https://disk.example/x",
+            "https://yandex.net.evil.example/x",
+            "https://yandex.net@evil.example/x",
+            "https://notyandex.net/x",
+            "https://127.0.0.1/x",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(!is_disk_address(bad), "{bad}");
+        }
+        use serde_json::json;
+        // As it should be, in another place, in an error, cut short or not JSON at all.
+        let url = "https://uploader1.disk.yandex.net/upload-target/secret";
+        for (body, status, code) in [
+            (
+                json!({"status": "ok", "data": {"files": [{"upload_url": url}]}}).to_string(),
+                Some("ok"),
+                None,
+            ),
+            (
+                json!({"status": "ok", "data": {"url": url}, "upload_url": url}).to_string(),
+                Some("ok"),
+                None,
+            ),
+            (
+                json!({"status": "error", "data": {"code": "no_space", "text": url}}).to_string(),
+                Some("error"),
+                Some("no_space"),
+            ),
+            (json!({"status": url, "data": {"code": url}}).to_string(), None, None),
+            (
+                format!(r#"{{"status": "ok", "data": {{"files": [{{"upload_url": "{url}""#),
+                None,
+                None,
+            ),
+            (format!("<html>{url}</html>"), None, None),
+        ] {
+            let logged = logged_answer(UPLOAD_TO_DISK, &body);
+            assert_eq!(
+                logged,
+                json!({"status": status, "code": code, "hidden_bytes": body.len()})
+            );
+            assert!(!logged.to_string().contains("secret"), "{body}");
+        }
+        assert_eq!(error_code(&json!({"data":{"code":url}})), "");
+        assert_eq!(error_code(&json!({"data":{"code":507}})), "(507)");
+        // The answers of other requests are logged as they are.
+        assert_eq!(logged_answer("get_chat", r#"{"a": 1}"#), json!({"a": 1}));
+        assert_eq!(logged_answer("get_chat", "oops"), json!("oops"));
     }
 
     #[tokio::test]
@@ -1609,7 +2150,8 @@ mod tests {
             DiskStep::Reply(CREATED),
         ])
         .await;
-        let file = DiskFile::Path(path.clone());
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = DiskFile::open(&path, size as u64, Some(stamp)).await.unwrap();
         let location = client()
             .disk_put_timed(&url, &file, size as u64, false, Arc::new(|_| {}), FAST_DISK)
             .await
@@ -1621,6 +2163,87 @@ mod tests {
         assert_eq!((log[2].0.as_str(), log[2].1.as_deref()), ("PUT", Some(range.as_str())));
         assert_eq!(log[2].2, bytes[100_000..]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_resume_uses_the_open_file_even_if_the_path_is_replaced() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, b"original").unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = DiskFile::open(&path, 8, Some(stamp)).await.unwrap();
+        let (url, log) = fake_disk(vec![
+            DiskStep::Cut(1),
+            DiskStep::Reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"),
+            DiskStep::Reply(CREATED),
+        ])
+        .await;
+        let swapped = path.clone();
+        let progress = Arc::new(move |at| {
+            if at == 3 {
+                std::fs::rename(&swapped, swapped.with_extension("old")).unwrap();
+                std::fs::write(&swapped, b"replaced").unwrap();
+            }
+        });
+        client()
+            .disk_put_timed(&url, &file, 8, false, progress, FAST_DISK)
+            .await
+            .unwrap();
+        assert_eq!(log.lock().unwrap()[2].2, b"ginal");
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("old")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_upload_cursor_does_not_block_metadata_checks() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, b"original").unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let source = DiskFile::open(&path, 8, Some(stamp)).await.unwrap();
+        let DiskFile::Open { file, .. } = &source else {
+            unreachable!()
+        };
+        let _busy = file.lock().await;
+        tokio::time::timeout(Duration::from_secs(2), source.check(8))
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(&path, b"short").unwrap();
+        assert!(matches!(source.check(8).await, Err(WebError::FileChanged)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_stops_before_sending_a_suffix() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, b"original").unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(matches!(
+            DiskFile::open(&path, 7, Some(stamp)).await,
+            Err(WebError::FileChanged)
+        ));
+        let file = DiskFile::open(&path, 8, Some(stamp)).await.unwrap();
+        let (url, log) = fake_disk(vec![
+            DiskStep::Reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"),
+            DiskStep::Reply(CREATED),
+        ])
+        .await;
+        let changed = path.clone();
+        let progress = Arc::new(move |at| {
+            if at == 3 {
+                std::fs::write(&changed, b"modified").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&changed)
+                    .unwrap()
+                    .set_modified(stamp - Duration::from_secs(60))
+                    .unwrap();
+            }
+        });
+        let result = client().disk_put_timed(&url, &file, 8, true, progress, FAST_DISK).await;
+        assert!(matches!(result, Err(WebError::FileChanged)));
+        assert_eq!(log.lock().unwrap().len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A retry of the sending goes on at the address of the try before: it asks the Disk first
@@ -1737,6 +2360,34 @@ mod tests {
             .await;
         assert!(matches!(result, Err(WebError::DiskFull)));
         assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    /// A redirect from the Disk is refused, not followed: neither the file nor the question how much
+    /// of it is there goes to another address (#108). The error does not name the address either.
+    #[tokio::test]
+    async fn an_upload_to_yandex_disk_follows_no_redirect() {
+        let (elsewhere, followed) = fake_disk(vec![DiskStep::Reply(CREATED), DiskStep::Reply(CREATED)]).await;
+        let redirect: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (url, _) = fake_disk(vec![DiskStep::Reply(redirect), DiskStep::Reply(redirect)]).await;
+        let file = DiskFile::Memory(vec![1; 10].into());
+        let put = client()
+            .disk_put_timed(&url, &file, 10, false, Arc::new(|_| {}), FAST_DISK)
+            .await;
+        assert!(matches!(put, Err(WebError::BadResponse(_))), "{put:?}");
+        let asked = client().disk_offset_checked(&url).await;
+        assert!(matches!(asked, Err(WebError::BadResponse(_))), "{asked:?}");
+        assert!(followed.lock().unwrap().is_empty());
+        // Nothing listens there any more: the error is of the connection.
+        let gone = client()
+            .disk_offset_checked("http://127.0.0.1:1/upload-target/x")
+            .await
+            .unwrap_err();
+        assert!(!gone.to_string().contains("upload-target"), "{gone}");
     }
 
     #[test]

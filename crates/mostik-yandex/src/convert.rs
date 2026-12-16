@@ -88,40 +88,55 @@ pub fn chat_kind(chat_id: &str, me: Option<&UserId>, is_public: bool) -> ChatKin
     ChatKind::Group { public: is_public }
 }
 
+// More than the reaction palette and the recent names a tooltip can show.
+const MAX_REACTION_TYPES: usize = 128;
+const MAX_RECENT_REACTIONS: usize = 512;
+
+fn recent_reactions(sm: &Value) -> impl Iterator<Item = &Value> {
+    sm.get("RecentUserReactions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
 fn reactions(sm: &Value, me: Option<&UserId>) -> Vec<Reaction> {
-    // `(type, who)` of the latest reactions.
-    let recent: Vec<(u64, &str)> = sm
-        .get("RecentUserReactions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|r| Some((n(r, &["Type"])?, s(r, &["UserInfo", "Guid"])?)))
-        .collect();
-    let mine: Vec<u64> = recent
-        .iter()
-        .filter(|(_, who)| me.is_some_and(|me| me.0 == *who))
-        .map(|(kind, _)| *kind)
-        .collect();
-    sm.get("Reactions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            let kind = n(r, &["Type"])?;
-            let count = count32(n(r, &["Count"]).unwrap_or(0));
-            (count > 0).then(|| Reaction {
-                kind,
-                emoji: crate::reactions::emoji(kind).to_owned(),
-                count,
-                mine: mine.contains(&kind),
-                users: recent
-                    .iter()
-                    .filter(|(k, _)| *k == kind)
-                    .map(|(_, who)| UserId((*who).to_owned()))
-                    .collect(),
-            })
-        })
-        .collect()
+    // Index the aggregates in their display order. Each recent user goes into at most one list.
+    let mut index = BTreeMap::new();
+    let mut out = Vec::new();
+    for r in sm.get("Reactions").and_then(Value::as_array).into_iter().flatten() {
+        let Some(kind) = n(r, &["Type"]) else { continue };
+        let count = count32(n(r, &["Count"]).unwrap_or(0));
+        if count == 0 || index.contains_key(&kind) {
+            continue;
+        }
+        index.insert(kind, out.len());
+        out.push(Reaction {
+            kind,
+            emoji: crate::reactions::emoji(kind).to_owned(),
+            count,
+            mine: false,
+            users: Vec::new(),
+        });
+        if out.len() == MAX_REACTION_TYPES {
+            break;
+        }
+    }
+    // A reaction outside the tooltip sample still decides whether clicking removes it.
+    for (position, r) in recent_reactions(sm).enumerate() {
+        if position >= MAX_RECENT_REACTIONS && me.is_none() {
+            break;
+        }
+        if let Some(i) = n(r, &["Type"]).and_then(|kind| index.get(&kind))
+            && let Some(who) = s(r, &["UserInfo", "Guid"])
+        {
+            let reaction = &mut out[*i];
+            reaction.mine |= me.is_some_and(|me| me.0 == who);
+            if position < MAX_RECENT_REACTIONS {
+                reaction.users.push(UserId(who.to_owned()));
+            }
+        }
+    }
+    out
 }
 
 /// Read counters of one of the user's own messages: `ShowReadsCount`, `ReadsCount`,
@@ -197,10 +212,8 @@ pub fn audience(v: &Value) -> AudiencePage {
 
 /// People from `RecentUserReactions`, with the names the UI shows in the reaction tooltip.
 fn reaction_authors(sm: &Value) -> Vec<User> {
-    sm.get("RecentUserReactions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    recent_reactions(sm)
+        .take(MAX_RECENT_REACTIONS)
         .filter_map(|r| r.get("UserInfo").and_then(user_from))
         .collect()
 }
@@ -398,8 +411,11 @@ fn parse_server_message(sm: &Value, chat_hint: Option<&str>, me: Option<&UserId>
     // A kind not known is kept from editing; a forward without a comment is not one, unless it
     // has nothing at all (then it is not a forward either).
     let media = media(plain).or_else(|| {
-        (unknown_kind(plain) || (forwarded.is_empty() && plain_text(plain) == mostik_core::UNSUPPORTED_TEXT))
-            .then_some(Media::Unsupported)
+        let has_content = s(plain, &["Text", "MessageText"]).is_some()
+            || ["Gallery", "Image", "MiscFile"]
+                .iter()
+                .any(|key| plain.get(key).is_some());
+        (unknown_kind(plain) || (forwarded.is_empty() && !has_content)).then_some(Media::Unsupported)
     });
     let unsupported = media == Some(Media::Unsupported);
     if (is_deletion(plain) && forwarded.is_empty()) || info.get("Deleted").and_then(Value::as_bool) == Some(true) {
@@ -618,6 +634,14 @@ pub fn meeting_url(id: &str) -> String {
     } else {
         format!("https://telemost.360.yandex.ru/j/{id}")
     }
+}
+
+/// The bare meeting number of a `MeetingId` or a meeting link: the inverse of [`meeting_url`].
+pub fn meeting_id(meeting: &str) -> String {
+    reqwest::Url::parse(meeting)
+        .ok()
+        .and_then(|u| u.path_segments()?.rfind(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_else(|| meeting.to_owned())
 }
 
 /// Forwarded messages: `ForwardedMessages[]{Payload (like Plain), ServerMessageInfo{From, Timestamp}}`.
@@ -918,13 +942,19 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
                 reads: reads(sm),
             });
         }
+        // How far: messages after it stay unread, and a late marker reads no newer one.
+        let (ts, seq_no) = (n(seen, &["Timestamp"]).unwrap_or(0), n(seen, &["SeqNo"]).unwrap_or(0));
         return Some(match thread_parent(chat) {
             Some((chat_id, parent)) => LiveEvent::ThreadSeen {
                 chat_id: ChatId(chat_id),
                 parent,
+                ts,
+                seq_no,
             },
             None => LiveEvent::Seen {
                 chat_id: ChatId(chat.to_owned()),
+                ts,
+                seq_no,
             },
         });
     }
@@ -940,6 +970,11 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
     }
     match parse_server_message(sm, None, me) {
         Parsed::Message(message) => Some(LiveEvent::Upsert {
+            payload_id: if me == Some(&message.author) && !message.edited {
+                s(cm, &["Plain", "PayloadId"]).map(str::to_owned)
+            } else {
+                None
+            },
             author: sm.pointer("/ServerMessageInfo/From").and_then(user_from),
             mentioned: mentioned_users(sm),
             message,
@@ -1580,7 +1615,9 @@ mod tests {
             from_push(&seen, Some(&me)),
             Some(LiveEvent::ThreadSeen {
                 chat_id: ChatId("0/0/abc".into()),
-                parent: 42
+                parent: 42,
+                ts: 0,
+                seq_no: 5
             })
         );
     }
@@ -1649,7 +1686,9 @@ mod tests {
             from_push(&seen("aa-1"), Some(&me)),
             Some(LiveEvent::ThreadSeen {
                 chat_id: ChatId(dm.into()),
-                parent: 42
+                parent: 42,
+                ts: 50,
+                seq_no: 1
             })
         );
         // The peer's read of a thread is not a read of the chat.
@@ -1698,7 +1737,9 @@ mod tests {
             from_push(&seen, Some(&me)),
             Some(LiveEvent::ThreadSeen {
                 chat_id: ChatId(notes.into()),
-                parent: 42
+                parent: 42,
+                ts: 50,
+                seq_no: 1
             })
         );
     }
@@ -1738,6 +1779,20 @@ mod tests {
             chat_from_info(&group_call, Some(&me)).unwrap().home_section(),
             "meetings"
         );
+    }
+
+    #[test]
+    fn a_meeting_has_one_bare_id_whichever_way_it_is_named() {
+        for meeting in [
+            "123",
+            "https://telemost.360.yandex.ru/j/123",
+            "https://telemost.yandex.ru/j/123/",
+            "https://telemost.360.yandex.ru/private-join/123?theme=dark#x",
+        ] {
+            assert_eq!(meeting_id(meeting), "123", "{meeting}");
+        }
+        assert_eq!(meeting_id(&meeting_url("123")), "123");
+        assert_eq!(meeting_id(""), "");
     }
 
     #[test]
@@ -1828,12 +1883,15 @@ mod tests {
                 }),
             })
         );
-        // A thread has no receipts; one's own marker is a read on another device, as before.
+        // A thread has no receipts; one's own marker is a read on another device, as before, up
+        // to the message it points at.
         assert_eq!(from_push(&marker("100/0/abc_42", "peer"), Some(&me)), None);
         assert_eq!(
             from_push(&marker("me_peer", "me"), Some(&me)),
             Some(LiveEvent::Seen {
-                chat_id: ChatId("me_peer".into())
+                chat_id: ChatId("me_peer".into()),
+                ts: 460,
+                seq_no: 55
             })
         );
         assert_eq!(from_push(&marker("me_peer", "peer"), None), None);
@@ -2467,6 +2525,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeated_reaction_types_do_not_multiply_recent_users() {
+        let mut types = vec![json!({"Type": 1, "Count": 900}); 1000];
+        types.extend((2..200).map(|kind| json!({"Type": kind, "Count": 1})));
+        let recent: Vec<_> = (0..900)
+            .map(|i| json!({"Type": 1, "UserInfo": {"Guid": i.to_string()}}))
+            .collect();
+        let sm = json!({"Reactions": types, "RecentUserReactions": recent});
+        let got = reactions(&sm, Some(&UserId("1".into())));
+        assert_eq!(got.len(), MAX_REACTION_TYPES);
+        assert!(got[0].mine);
+        assert_eq!(got[0].count, 900);
+        assert_eq!(got[0].users.len(), MAX_RECENT_REACTIONS);
+        assert!(got[1..].iter().all(|r| r.users.is_empty() && !r.mine));
+        assert_eq!(reaction_authors(&sm).len(), MAX_RECENT_REACTIONS);
+        let last = UserId("899".into());
+        let got = reactions(&sm, Some(&last));
+        assert!(got[0].mine);
+        assert!(!got[0].users.contains(&last));
+        assert_eq!(got[0].users.len(), MAX_RECENT_REACTIONS);
+    }
+
+    #[test]
+    fn literal_placeholder_text_is_editable() {
+        for content in [
+            json!({"Text": {"MessageText": UNSUPPORTED_TEXT}}),
+            json!({"Gallery": {"Text": UNSUPPORTED_TEXT}}),
+        ] {
+            let mut v = json!({"ClientMessage": {"Plain": content}, "ServerMessageInfo": {"Timestamp": 5}});
+            v["ClientMessage"]["Plain"]["ChatId"] = json!("c");
+            let Some(LiveEvent::Upsert { message, .. }) = from_push(&v, None) else {
+                panic!("not a message")
+            };
+            assert_eq!(message.text, UNSUPPORTED_TEXT);
+            assert!(message.editable());
+        }
+    }
+
     /// A voice message that cannot be read, or a kind not known (a poll), shows as not supported,
     /// which also keeps it from being edited into text.
     #[test]
@@ -2658,6 +2754,20 @@ mod tests {
     }
 
     #[test]
+    fn only_own_pushes_confirm_an_outgoing_payload() {
+        let push = json!({"ServerMessage": {
+            "ClientMessage":{"Plain":{"ChatId":"c","PayloadId":"p","Text":{"MessageText":"hi"}}},
+            "ServerMessageInfo":{"From":{"Guid":"me"},"Timestamp":7}
+        }});
+        for (user, expected) in [("me", Some("p")), ("other", None)] {
+            let Some(LiveEvent::Upsert { payload_id, .. }) = from_push(&push, Some(&UserId(user.into()))) else {
+                panic!("expected a message")
+            };
+            assert_eq!(payload_id.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn push_events() {
         let me = UserId("me".into());
         let typing = json!({"ClientMessage": {"Typing": {"ChatId": "c"}}, "ServerMessageInfo": {"From": {"Guid": "u1"}, "Timestamp": 1}});
@@ -2759,7 +2869,9 @@ mod tests {
         assert_eq!(
             from_push(&seen, Some(&me)),
             Some(LiveEvent::Seen {
-                chat_id: ChatId("c".into())
+                chat_id: ChatId("c".into()),
+                ts: 0,
+                seq_no: 3
             })
         );
         let edited = json!({"ClientMessage": {"Plain": {"ChatId": "c", "Text": {"MessageText": "x"}}}, "ServerMessageInfo": {"Timestamp": 7, "LastEditTimestamp": 9, "From": {"Guid": "u1"}}});

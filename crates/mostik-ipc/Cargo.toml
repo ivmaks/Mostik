@@ -11,6 +11,9 @@ description = "Mostik process contract: the Tauri commands and the types the bac
 mostik-core.workspace = true
 mostik-plugin-api.workspace = true
 serde.workspace = true
+sha2 = "0.10"
+# Format deterministic payload ids without pulling a random generator into the webview.
+uuid = { version = "1", default-features = false }
 
 [dev-dependencies]
 # Demo data for the round trip of a whole snapshot.

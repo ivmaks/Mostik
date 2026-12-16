@@ -49,8 +49,10 @@ pub(super) fn MeMenu() -> impl IntoView {
                     <div class="me-head">
                         <Avatar user=u.clone() size=36/>
                         <div>
-                            <div class="me-name">{u.display_name.clone()}</div>
-                            <div class="me-status"><span class=presence_class(&u)></span>{line}</div>
+                            <div class="me-name truncate" title=u.display_name.clone()>{u.display_name.clone()}</div>
+                            <div class="me-status"><span class=presence_class(&u)></span>
+                                <span class="truncate" title=line>{line.clone()}</span>
+                            </div>
                         </div>
                     </div>
                 }
@@ -327,7 +329,7 @@ pub(super) fn ProfilePane() -> impl IntoView {
         <aside class="thread-pane">
             <header class="tp-header">
                 <div class="tp-title">{tr().profile}</div>
-                <button class="icon-btn" title=tr().close on:click=move |_| c.profile.set(None)><Icon icon=I::X/></button>
+                <button class="icon-btn" title=tr().close on:click=move |_| ops::close_profile(c)><Icon icon=I::X/></button>
             </header>
             <div class="tp-scroll">
                 {move || data.get().map(|(id, user, profile, me)| {
@@ -350,7 +352,7 @@ pub(super) fn ProfilePane() -> impl IntoView {
                         <div class="profile">
                             <div class="profile-photo"><Avatar user=face size=300/></div>
                             <div class="profile-name-row">
-                                <h2 class="profile-name">{name}</h2>
+                                <h2 class="profile-name truncate" title=name>{name.clone()}</h2>
                                 {(me && c.live).then(|| view! {
                                     <button class="link" on:click=move |_| spawn_local(async move {
                                         if let Err(e) = bridge::open_yandex_id().await { c.error.set(Some(e)); }

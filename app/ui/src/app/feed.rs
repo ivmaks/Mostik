@@ -9,6 +9,7 @@ use mostik_core::*;
 
 use crate::i18n::{NotePart, tr};
 use crate::icons::{I, Icon};
+use crate::ops::call_activity::in_call;
 use crate::{ops, time};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, status_badge};
@@ -46,24 +47,28 @@ pub(super) fn ChannelHeader() -> impl IntoView {
                             view! {
                                 <button class="ch-person" on:click=move |_| ops::open_profile(c, id.clone())>
                                     <span class="ch-face"><Avatar user=u size=24 presence=true/></span>
-                                    <span>{title}</span>
+                                    <span class="truncate" title=title>{title.clone()}</span>
                                     {status}
                                 </button>
                             }
                             .into_any()
                         }
                         None if matches!(ch.kind, ChatKind::Group { .. }) => view! {
-                            <button class="ch-person" title=tr().about_channel on:click=move |_| c.details.set(Some(DetailsTab::About))>
-                                <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span><span>{title}</span><Icon icon=I::ChevronDown size=14/>
+                            <button class="ch-person" title=title on:click=move |_| ops::open_details(c, DetailsTab::About)>
+                                <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
+                                <span class="truncate">{title.clone()}</span><Icon icon=I::ChevronDown size=14/>
                             </button>
                         }
                         .into_any(),
-                        None => view! { <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span><span>{title}</span> }.into_any(),
+                        None => view! {
+                            <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
+                            <span class="truncate" title=title>{title.clone()}</span>
+                        }.into_any(),
                     })}
                 </div>
                 <div class="ch-actions">
                     {move || info.get().filter(|(ch, _, _)| !matches!(ch.kind, ChatKind::Direct { .. } | ChatKind::Notes)).map(|(ch, _, _)| view! {
-                        <button class="ch-members" title=tr().members on:click=move |_| c.details.set(Some(DetailsTab::Members))>
+                        <button class="ch-members" title=tr().members on:click=move |_| ops::open_details(c, DetailsTab::Members)>
                             <Icon icon=I::Users size=15/>
                             <span>{ch.member_count}</span>
                         </button>
@@ -157,16 +162,6 @@ pub(super) fn typers(c: Ctx, chat: &ChatId) -> Vec<String> {
     })
 }
 
-/// Where the user left a chat: the message at the top of the view, how far below the list's top
-/// it was, and the newest message then.
-type Place = (Timestamp, f64, Option<Timestamp>);
-
-thread_local! {
-    /// Where the user left each chat in this session ([`Place`]); a chat left at its bottom has
-    /// none.
-    static PLACES: std::cell::RefCell<std::collections::HashMap<ChatId, Place>> = Default::default();
-}
-
 #[component]
 pub(super) fn MessageList() -> impl IntoView {
     let c = ctx();
@@ -204,52 +199,86 @@ pub(super) fn MessageList() -> impl IntoView {
     let last_top = StoredValue::new(None::<i32>);
     // Whether the list followed its bottom when a jump to a message began; forgotten once it moves.
     let before_jump = StoredValue::new(None::<bool>);
-    // Another chat opens where the user left it in this session, as in Slack: at the message that
-    // was at the top of the view, if the list still has it; else, or if they were at the bottom,
-    // at the bottom.
+    // The place the user left the chat at, to go back to till they scroll ([`resume_at`]), and
+    // whether the list waits for its message (the bottom shows meanwhile) and has asked for a page
+    // from it on.
+    let resuming = StoredValue::new(None::<(Timestamp, f64)>);
+    let waiting = StoredValue::new(false);
+    let asked = StoredValue::new(false);
+    // The stretch of history open is the one opened for the place left, not a date the user picked:
+    // where they scroll in it is kept, for coming back to it the same way.
+    let resumed = StoredValue::new(false);
+    // The list goes to the place left as it has it: its message, or the next one if it was deleted.
+    // One older than the history loaded again is opened with a page from it on, as for a date.
+    let resume = move |id: &ChatId| {
+        let Some(spot) = resuming.get_value() else { return };
+        let whole = !c.live || c.exhausted.with_untracked(|e| e.contains(id));
+        let start = ops::history_start(id);
+        match messages.with_untracked(|list| resume_at(spot, list, start, whole)) {
+            Resume::At(ts, offset) => {
+                waiting.set_value(false);
+                if keep.get_value().is_none_or(|(kept, _)| kept != ts) {
+                    keep.set_value(Some((ts, offset)));
+                }
+                if stick.get_untracked() {
+                    stick.set(false);
+                }
+            }
+            Resume::Wait => {
+                waiting.set_value(true);
+                // Not over a jump on its way: it takes the place of the place left.
+                if !asked.get_value() && ops::history_loaded(id) && !ops::jump_pending(id) {
+                    asked.set_value(true);
+                    ops::resume_feed(c, id.clone(), spot.0, spot.1);
+                }
+            }
+            Resume::Bottom => {
+                resuming.set_value(None);
+                waiting.set_value(false);
+                ops::keep_feed_spot(id, None);
+                stick.set(true);
+            }
+        }
+    };
+    // Another chat opens where the user left it in this session, as in Slack ("resume where you
+    // left off"), with what came since below; if they were at the bottom, at the bottom.
     Effect::new(move |prev: Option<ChatId>| {
         let id = c.current.get();
         if prev.as_ref() != Some(&id) {
-            // Not over a jump to a message or a date in it, nor with its history to load again
-            // (the place would go with the old pages), nor with messages that came since (they
-            // would be read below the view): then at the bottom.
+            // Not over a jump to a message or a date in it: that place goes.
             let jumping = c
                 .highlight
                 .with_untracked(|h| h.as_ref().is_some_and(|(ch, _)| *ch == id))
-                || c.place.with_untracked(|p| p.as_ref().is_some_and(|(ch, _)| *ch == id));
-            let newest = messages.with_untracked(|list| list.last().map(|m| m.ts));
-            let saved = PLACES.with_borrow(|p| p.get(&id).copied());
-            let place = saved
-                .filter(|_| !jumping && (!c.live || ops::history_loaded(&id)))
-                .filter(|&(ts, _, last)| {
-                    newest == last && messages.with_untracked(|list| list.iter().any(|m| m.ts == ts))
-                })
-                .map(|(ts, offset, _)| (ts, offset));
-            // A place given up is not taken up again later.
+                || c.place.with_untracked(|p| p.as_ref().is_some_and(|(ch, _)| *ch == id))
+                || ops::jump_pending(&id);
+            let saved = ops::feed_spot(&id);
             // Not over a date: its list ends elsewhere, and the place comes back once it closes.
-            if saved.is_some() && place.is_none() && !stretch.get_untracked() {
-                PLACES.with_borrow_mut(|p| p.remove(&id));
+            if jumping && saved.is_some() && !stretch.get_untracked() {
+                ops::keep_feed_spot(&id, None);
             }
-            stick.set(place.is_none());
-            keep.set_value(place);
+            resuming.set_value(saved.filter(|_| !jumping));
+            waiting.set_value(false);
+            asked.set_value(false);
+            resumed.set_value(false);
+            stick.set(true);
+            keep.set_value(None);
+            resume(&id);
             last_top.set_value(None);
         }
         id
     });
-    // Messages that come while the chat is open have not come since the user left it: its place
-    // keeps the newest one seen here.
-    Effect::new(move |prev: Option<ChatId>| {
-        let id = c.current.get();
-        let newest = messages.with(|list| list.last().map(|m| m.ts));
-        if prev.as_ref() == Some(&id) && !stretch.get_untracked() {
-            PLACES.with_borrow_mut(|p| {
-                if let Some(place) = p.get_mut(&id) {
-                    place.2 = newest;
-                }
-            });
+    // Where the user is in this chat, for coming back to it: after their scroll and after the list
+    // has moved by itself. Not in a stretch of history, which closes when they leave, nor while the
+    // place left waits for its message.
+    let remember = move || {
+        let kept_here = stretch.try_get_untracked() == Some(false) || resumed.try_get_value() == Some(true);
+        if kept_here && waiting.try_get_value() == Some(false) {
+            let spot = (stick.try_get_untracked() == Some(false))
+                .then(|| keep.try_get_value().flatten())
+                .flatten();
+            ops::keep_feed_spot(&c.current.get_untracked(), spot);
         }
-        id
-    });
+    };
     // The list may be gone by the time it runs (another view opened).
     let restore = move || {
         restoring.try_set_value(false);
@@ -287,7 +316,28 @@ pub(super) fn MessageList() -> impl IntoView {
         if stick.try_get_untracked() == Some(false) && keep.try_get_value() == Some(None) {
             keep.try_set_value(top_row(&el));
         }
+        remember();
     };
+    // Where the list is as the user leaves it (see `ops::on_leaving`): its last scroll event may not
+    // have come. At the bottom; else the message at the top of the view, or, mid-way through a change
+    // of the list, the message kept in place.
+    let measure = ops::on_leaving(move || {
+        let Some(el) = list_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let kept_here = stretch.try_get_untracked() == Some(false) || resumed.try_get_value() == Some(true);
+        let away = !kept_here || waiting.try_get_value() != Some(false);
+        if away || el.client_height() == 0 {
+            return;
+        }
+        let spot = match stick.try_get_untracked() {
+            Some(false) if restoring.try_get_value() == Some(true) => keep.try_get_value().flatten(),
+            Some(false) => top_row(&el),
+            _ => None,
+        };
+        ops::keep_feed_spot(&c.current.get_untracked(), spot);
+    });
+    on_cleanup(move || ops::unmeasured(measure));
     // A message the user has just sent takes the list to the bottom, wherever it was scrolled,
     // as in Slack: otherwise it would land below the view. Not a newer page of a stretch of
     // history, nor the latest messages it joins, that end with one of the user's own: the list
@@ -329,6 +379,7 @@ pub(super) fn MessageList() -> impl IntoView {
         outgoing.track();
         // When the loading stops, an older page has come or the start of the chat shows above.
         c.loading_older.track();
+        resume(&c.current.get_untracked());
         restoring.set_value(true);
         request_animation_frame(restore);
     });
@@ -379,7 +430,22 @@ pub(super) fn MessageList() -> impl IntoView {
             return;
         }
         c.place.set(None);
+        // A place asked for takes that of the place left.
+        resuming.set_value(None);
+        waiting.set_value(false);
+        resumed.set_value(matches!(place, ListPlace::At(..)));
         match place {
+            ListPlace::At(ts, offset) => {
+                stick.set(false);
+                keep.set_value(Some((ts, offset)));
+                restoring.set_value(true);
+                request_animation_frame(move || {
+                    if let Some(el) = list_ref.try_get_untracked().flatten() {
+                        last_top.try_set_value(Some(el.scroll_top()));
+                    }
+                    restore();
+                });
+            }
             ListPlace::Bottom => {
                 stick.set(true);
                 restoring.set_value(true);
@@ -414,13 +480,12 @@ pub(super) fn MessageList() -> impl IntoView {
     // message already in view, as the latest one from a notification), and with no scroll event
     // nothing set it back, so new messages came in below the view. A list moved meanwhile goes by
     // where it is; a hidden one (the thread pane over the whole window) is left as it was.
-    // Only a message the list shows holds it: not a reply in a thread, nor the parent of the thread
-    // open (a draft of its reply), which the thread pane shows.
+    // Only a message the list shows holds it: not one the jump shows in the thread pane (a reply,
+    // or the parent of the thread opened for it).
     let holds_here = Memo::new(move |_| {
         let id = c.current.get();
-        let open = c.thread.get();
         c.highlight.with(|h| match h {
-            Some((chat, ts)) if *chat == id && open != Some(*ts) => {
+            Some((chat, ts)) if *chat == id && !ops::last_jump().1 => {
                 messages.with(|list| list.iter().any(|m| m.ts == *ts))
             }
             _ => false,
@@ -432,6 +497,8 @@ pub(super) fn MessageList() -> impl IntoView {
         let holds = holds_here.get();
         let was = held.as_ref().is_some_and(|(chat, held)| *chat == id && *held);
         if holds && !was {
+            // A message jumped to: not the place left that the stretch was opened for.
+            resumed.set_value(false);
             // A list not placed yet (built anew for the jump), or hidden, has not followed anything:
             // it goes by where it is once the highlight goes.
             let placed =
@@ -645,6 +712,7 @@ pub(super) fn MessageList() -> impl IntoView {
                 }
             } else {
                 keep.try_set_value(top_row(&list));
+                remember();
             }
             // Taken up to the top, or no longer filled, the list loads older messages, as when the
             // user scrolls there: its scroll event does not count as the user's.
@@ -674,6 +742,11 @@ pub(super) fn MessageList() -> impl IntoView {
         last_top.set_value(Some(top));
         let up = last.is_some_and(|last| top < last);
         let down = last.is_some_and(|last| top > last);
+        // The user scrolls: the place left is not gone back to any more.
+        if up || down {
+            resuming.set_value(None);
+            waiting.set_value(false);
+        }
         // Near the bottom the list follows new messages. A step up lets go of it at once: in a
         // short chat the top is near the bottom too, and the list must not snap back down as an
         // older page comes. Right at the bottom it holds on, as when the last message goes away.
@@ -692,20 +765,7 @@ pub(super) fn MessageList() -> impl IntoView {
             return;
         }
         keep.set_value(top_row(&el));
-        // Where the user is in this chat, for coming back to it; not in a stretch of history,
-        // which closes when they leave.
-        if !stretch.get_untracked() {
-            let id = c.current.get_untracked();
-            let newest = messages.with_untracked(|list| list.last().map(|m| m.ts));
-            let place = (!stick.get_untracked())
-                .then(|| keep.get_value())
-                .flatten()
-                .map(|(ts, offset)| (ts, offset, newest));
-            PLACES.with_borrow_mut(|p| match place {
-                Some(place) => p.insert(id, place),
-                None => p.remove(&id),
-            });
-        }
+        remember();
         // Older messages load as the user scrolls up near the top. Not when the list moves by itself:
         // another chat is shorter or it goes to the bottom. Newer ones of a stretch of history, as
         // the user scrolls down near its bottom.
@@ -748,12 +808,42 @@ pub(super) fn MessageList() -> impl IntoView {
     }
 }
 
+/// Where a feed goes back to for the place it was left at.
+#[derive(Debug, PartialEq)]
+enum Resume {
+    /// This message this far below the top of the view.
+    At(Timestamp, f64),
+    /// Its message is older than the history loaded: it is to be asked for.
+    Wait,
+    /// The bottom: the message is gone, and nothing came after it.
+    Bottom,
+}
+
+/// Where a feed showing `shown` (by time; its loaded history starts at `start`, and is `whole` back
+/// to the start of the chat) goes back to for `spot`, the message the user left at the top of the
+/// view and how far below the top it was: that message, whatever came since below it; one deleted
+/// meanwhile, the next one; one older than the history loaded, to be asked for.
+fn resume_at(spot: (Timestamp, f64), shown: &[Message], start: Option<Timestamp>, whole: bool) -> Resume {
+    let (ts, offset) = spot;
+    if shown.iter().any(|m| m.ts == ts) {
+        return Resume::At(ts, offset);
+    }
+    let first = shown.first().map(|m| m.ts);
+    if !whole && start.or(first).is_none_or(|start| ts < start) {
+        return Resume::Wait;
+    }
+    match shown.iter().find(|m| m.ts > ts) {
+        Some(m) => Resume::At(m.ts, offset),
+        None => Resume::Bottom,
+    }
+}
+
 /// How close to the top of the list, in pixels, older messages start loading.
 const NEAR_TOP: i32 = 200;
 
 /// The message at the top edge of the list's view and how far below the edge it starts (less than
 /// zero: partly hidden above it).
-fn top_row(list: &web_sys::Element) -> Option<(Timestamp, f64)> {
+pub(super) fn top_row(list: &web_sys::Element) -> Option<(Timestamp, f64)> {
     let rows = list.query_selector_all(".msg[data-ts]").ok()?;
     let edge = list.get_bounding_client_rect().top();
     let row = |i| {
@@ -776,7 +866,7 @@ fn top_row(list: &web_sys::Element) -> Option<(Timestamp, f64)> {
 }
 
 /// The time of the first message of the list from time `ts` on.
-fn first_row_from(list: &web_sys::Element, ts: Timestamp) -> Option<Timestamp> {
+pub(super) fn first_row_from(list: &web_sys::Element, ts: Timestamp) -> Option<Timestamp> {
     let rows = list.query_selector_all(".msg[data-ts]").ok()?;
     let row_ts = |i| -> Option<Timestamp> {
         rows.item(i)
@@ -799,7 +889,7 @@ fn first_row_from(list: &web_sys::Element, ts: Timestamp) -> Option<Timestamp> {
 }
 
 /// How far below the top edge of the list's view the message `ts` starts.
-fn row_offset(list: &web_sys::Element, ts: Timestamp) -> Option<f64> {
+pub(super) fn row_offset(list: &web_sys::Element, ts: Timestamp) -> Option<f64> {
     let row = list.query_selector(&format!(".msg[data-ts=\"{ts}\"]")).ok()??;
     Some(row.get_bounding_client_rect().top() - list.get_bounding_client_rect().top())
 }
@@ -978,7 +1068,7 @@ fn ChannelIntro() -> impl IntoView {
                 // The name of a group opens its details, as it does in the header.
                 let title = if matches!(ch.kind, ChatKind::Group { .. }) {
                     view! {
-                        <button class="intro-title person-link" title=tr().about_channel on:click=move |_| c.details.set(Some(DetailsTab::About))>{head}</button>
+                        <button class="intro-title person-link" title=tr().about_channel on:click=move |_| ops::open_details(c, DetailsTab::About)>{head}</button>
                     }
                     .into_any()
                 } else {
@@ -1110,15 +1200,6 @@ fn FeedRow(days: Memo<Vec<feed::FeedDay<(u32, u32, u32)>>>, ts: Timestamp, in_th
     view! { <MessageRow msg=msg grouped=grouped in_thread=in_thread/> }.into_any()
 }
 
-/// How many people are in the call going on in the chat, as Telemost last reported.
-fn in_call(c: Ctx, chat: &ChatId) -> Option<u32> {
-    c.meetings.with(|m| {
-        m.get(chat)
-            .filter(|m| !m.ended && m.participants > 0)
-            .map(|m| m.participants)
-    })
-}
-
 /// What a call line says, and whether it is a missed call. `anchor` is the note the line stands
 /// for (the start, or a lone end), `end` the note of its end, if it ended.
 pub(super) fn call_title(anchor: &CallNote, end: Option<&Message>, me: &UserId) -> (&'static str, bool) {
@@ -1175,11 +1256,20 @@ fn CallRow(msg: Message, end: Option<Message>, live: bool) -> impl IntoView {
         .and_then(|e| call_seconds(e, start))
         .map(|s| tr().call_lasted(s / 60));
     let chat = msg.chat_id.clone();
+    let active = {
+        let chat = chat.clone();
+        let url = anchor.url().to_owned();
+        move || {
+            c.active_calls
+                .with(|a| a.get(&chat).is_some_and(|active| url.is_empty() || active == &url))
+        }
+    };
     // How many are in the call while it goes on, as Telemost last reported.
     let people = live.then(|| {
         let chat = chat.clone();
+        let active = active.clone();
         view! {
-            {move || in_call(c, &chat).map(|n| view! {
+            {move || active().then(|| in_call(c, &chat)).flatten().map(|n| view! {
                 <span class="call-note-sep">"·"</span><span class="call-note-meta">{tr().in_call(n)}</span>
             })}
         }
@@ -1187,7 +1277,7 @@ fn CallRow(msg: Message, end: Option<Message>, live: bool) -> impl IntoView {
     // The button stays while the call goes on: a later end note removes it.
     let join = live.then(|| {
         view! {
-            {move || c.active_calls.with(|a| a.contains_key(&chat)).then(|| {
+            {move || active().then(|| {
                 let chat = chat.clone();
                 view! {
                     <button class="btn small call-join" on:click=move |_| ops::start_call(c, chat.clone())>
@@ -1303,5 +1393,51 @@ fn DayDivider(ts: Timestamp) -> impl IntoView {
                 <Icon icon=I::ChevronDown size=14/>
             </button>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(ts: Timestamp) -> Message {
+        Message {
+            chat_id: ChatId("c".into()),
+            ts,
+            author: UserId("u".into()),
+            text: String::new(),
+            thread_parent: None,
+            edited: false,
+            important: false,
+            reactions: vec![],
+            thread: None,
+            seq_no: 0,
+            attachments: vec![],
+            forwarded: vec![],
+            call: None,
+            system: None,
+            media: None,
+            reads: None,
+        }
+    }
+
+    /// Back in a chat, its feed is where it was left, with what came meanwhile below, as Slack's
+    /// "resume where you left off"; the message deleted, at the next one; older than the history
+    /// loaded again, waiting for it to be asked for.
+    #[test]
+    fn a_feed_opens_again_where_it_was_left() {
+        let spot = (20, -8.0);
+        // Messages 40 and 50 came while the user was away.
+        let shown = [m(10), m(20), m(30), m(40), m(50)];
+        assert_eq!(resume_at(spot, &shown, Some(10), false), Resume::At(20, -8.0));
+        // Deleted: the next one, else the bottom.
+        assert_eq!(resume_at(spot, &[m(10), m(30)], Some(10), false), Resume::At(30, -8.0));
+        assert_eq!(resume_at(spot, &[m(10)], Some(10), false), Resume::Bottom);
+        // The latest page came again without it: it is asked for; not when the history is whole.
+        assert_eq!(resume_at(spot, &[m(30), m(40)], Some(25), false), Resume::Wait);
+        assert_eq!(resume_at(spot, &[], None, false), Resume::Wait);
+        assert_eq!(resume_at(spot, &[m(30), m(40)], Some(25), true), Resume::At(30, -8.0));
+        // A thread's parent kept alone, older than the history loaded, does not make it reach back.
+        assert_eq!(resume_at(spot, &[m(5), m(30)], Some(25), false), Resume::Wait);
     }
 }

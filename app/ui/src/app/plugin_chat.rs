@@ -396,7 +396,7 @@ pub(super) fn PluginChatView() -> impl IntoView {
             <div class="ch-title-row">
                 <div class="ch-title">
                     <span class="ch-kind">{move || plugin_icon(icon().as_ref(), 18)}</span>
-                    <span>{name}</span>
+                    <span class="truncate" title=name>{name}</span>
                 </div>
                 {move || conversation.get().filter(|c| !c.models.is_empty() || c.model.is_some()).map(|c| {
                     let now = c.model.clone().unwrap_or_default();
@@ -912,6 +912,7 @@ fn Thread(
         });
     });
     let placeholder = Signal::derive(move || tr().conv_placeholder(&agent.get()));
+    let title = move || parent.with(|p| p.as_ref().map(|p| p.title.clone()).unwrap_or_default());
     let post = move |l: Line| {
         view! {
             <Post line=l name=name icon=icon today=today pressing=pressing on=on
@@ -921,9 +922,9 @@ fn Thread(
     view! {
         <aside class="thread-pane plugin-thread" class:closed=move || open.with(Option::is_none)>
             <header class="tp-header">
-                <div>
+                <div class="tp-heading">
                     <div class="tp-title">{tr().thread}</div>
-                    <div class="tp-sub">{move || parent.with(|p| p.as_ref().map(|p| p.title.clone()).unwrap_or_default())}</div>
+                    <div class="tp-sub truncate" title=title>{title}</div>
                 </div>
                 <button class="icon-btn" title=tr().close on:click=move |_| open.set(None)>
                     <Icon icon=I::X/>

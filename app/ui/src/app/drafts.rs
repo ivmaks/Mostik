@@ -2,17 +2,18 @@
 //! chat, the reply field of a thread and the editor of a message. Each field shows only its own
 //! draft, by its key: it fills itself from the store when its key changes and writes back while
 //! the user types, so closing a thread or an editor, opening another one or going to another
-//! chat loses nothing, as in Slack. The text and the reply bar of a chat or thread are kept
-//! between runs; an edit lives while the app runs. The files attached to a field are kept by
+//! chat loses nothing, as in Slack. Text, the reply bar and send options are kept
+//! between runs, along with failed text sends. Edits and attached files are kept in memory by
 //! place as well (`Ctx::pending_files`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use leptos::prelude::*;
-use mostik_core::{ChatId, Timestamp};
+use mostik_core::{ChatId, Snapshot, Timestamp};
+use mostik_ipc::cmd::{SendOptions, TextSend};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::ReplyTarget;
+use crate::ops::{Outgoing, ReplyTarget};
 use crate::storage;
 
 use super::state::Ctx;
@@ -50,19 +51,43 @@ impl DraftKey {
 }
 
 /// What a field has not sent yet.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub text: String,
     /// Where the caret was: an editor built again puts it back there.
+    #[serde(skip)]
     pub caret: Option<u32>,
     /// The message the field replies to: the bar above it. Never for an edit.
     pub reply: Option<ReplyTarget>,
+    #[serde(default, skip_serializing_if = "default_options")]
+    pub options: SendOptions,
+    /// Reuse a failed text's payload ids until the user edits the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<TextRetry>,
+}
+
+/// The original wire text of each unconfirmed part, including mention ids and code fences.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextRetry {
+    #[serde(flatten)]
+    pub send: TextSend,
+    #[serde(default)]
+    pub parts: VecDeque<String>,
+}
+
+fn default_options(options: &SendOptions) -> bool {
+    *options == SendOptions::default()
 }
 
 impl Draft {
+    fn edited(&mut self) {
+        self.retry = None;
+        self.options.follows = false;
+    }
+
     /// Nothing in it at all. Spaces are kept: the field shows what its draft has.
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.reply.is_none()
+        self.text.is_empty() && self.reply.is_none() && default_options(&self.options)
     }
 
     /// Text to show in "Drafts".
@@ -72,6 +97,23 @@ impl Draft {
 }
 
 pub type Drafts = HashMap<DraftKey, Draft>;
+
+/// Files without text leave the reply bar for the next text.
+pub fn take_for_send(drafts: &mut Drafts, key: &DraftKey) -> Draft {
+    let mut sent = drafts.remove(key).unwrap_or_default();
+    if !sent.has_text()
+        && let Some(reply) = sent.reply.take()
+    {
+        drafts.insert(
+            key.clone(),
+            Draft {
+                reply: Some(reply),
+                ..Draft::default()
+            },
+        );
+    }
+    sent
+}
 
 /// The draft of field `key`, empty if there is none.
 pub fn get(c: Ctx, key: &DraftKey) -> Draft {
@@ -89,6 +131,9 @@ pub fn set_text(c: Ctx, key: &DraftKey, text: &str, caret: Option<u32>) {
     });
     if !same {
         update(c, key, |d| {
+            if d.text != text {
+                d.edited();
+            }
             d.text = text.to_owned();
             d.caret = caret;
         });
@@ -100,15 +145,26 @@ pub fn set_reply(c: Ctx, key: &DraftKey, reply: Option<ReplyTarget>) {
     if c.drafts
         .with_untracked(|d| d.get(key).and_then(|d| d.reply.as_ref()) != reply.as_ref())
     {
-        update(c, key, |d| d.reply = reply);
+        update(c, key, |d| {
+            d.edited();
+            d.reply = reply;
+        });
     }
 }
 
+/// The switches belong to this field, including while its composer is unmounted.
+pub fn change_options(c: Ctx, key: &DraftKey, change: impl FnOnce(&mut SendOptions)) {
+    update(c, key, |d| {
+        d.edited();
+        change(&mut d.options);
+    });
+}
+
 /// Esc: ends the reply of the field in focus; with the focus outside both fields, of the open
-/// chat's composer, or else of the open thread's field. Returns whether there was one.
+/// chat's composer, or else of the field of the thread shown. Returns whether there was one.
 pub fn cancel_reply(c: Ctx) -> bool {
     let chat = c.current.get_untracked();
-    let thread = c.thread.get_untracked().map(|t| DraftKey::Thread(chat.clone(), t));
+    let thread = crate::ops::visible_thread(c).map(|t| DraftKey::Thread(chat.clone(), t));
     let field = document()
         .active_element()
         .and_then(|a| a.closest(".composer-wrap").ok().flatten())
@@ -151,14 +207,20 @@ pub fn drop_draft(c: Ctx, key: &DraftKey) {
 
 /// The user left chat `chat`: its drafts go.
 pub fn forget_chat(c: Ctx, chat: &ChatId) {
-    if c.drafts.with_untracked(|d| d.keys().any(|k| k.chat() == chat)) {
-        c.drafts.update(|d| d.retain(|k, _| k.chat() != chat));
+    forget_chats(c, |id| id == chat);
+}
+
+pub fn forget_chats(c: Ctx, gone: impl Fn(&ChatId) -> bool) {
+    if c.drafts.with_untracked(|d| d.keys().any(|k| gone(k.chat()))) {
+        c.drafts.update(|d| d.retain(|k, _| !gone(k.chat())));
     }
+    crate::ops::forget_outgoing(c, |id, _| gone(id));
 }
 
 /// Message `ts` of chat `chat` was deleted: the reply field of its thread and its editor go, and
 /// so does a reply to it.
 pub fn forget_message(c: Ctx, chat: &ChatId, ts: Timestamp) {
+    crate::ops::forget_outgoing(c, |id, thread| id == chat && thread == Some(ts));
     let gone = |k: &DraftKey, d: &Draft| {
         matches!(k, DraftKey::Thread(ch, t) | DraftKey::Edit(ch, t) if ch == chat && *t == ts)
             || d.reply
@@ -173,6 +235,7 @@ pub fn forget_message(c: Ctx, chat: &ChatId, ts: Timestamp) {
                     .as_ref()
                     .is_some_and(|r| &r.msg.chat_id == chat && r.msg.ts == ts)
                 {
+                    v.edited();
                     v.reply = None;
                 }
             }
@@ -181,11 +244,17 @@ pub fn forget_message(c: Ctx, chat: &ChatId, ts: Timestamp) {
     }
 }
 
-/// How many drafts "Drafts" lists: the chats' and threads' with text.
-pub fn listed(d: &Drafts) -> usize {
-    d.iter()
-        .filter(|(k, v)| !matches!(k, DraftKey::Edit(..)) && v.has_text())
-        .count()
+/// The sidebar counts only entries for which Drafts can show a destination.
+pub fn listed(s: &Snapshot, drafts: &Drafts, outbox: &[Outgoing]) -> usize {
+    let written = drafts
+        .iter()
+        .filter(|(k, v)| !matches!(k, DraftKey::Edit(..)) && v.has_text() && s.chat(k.chat()).is_some())
+        .count();
+    written
+        + outbox
+            .iter()
+            .filter(|m| m.failed.is_some() && s.chat(&m.chat).is_some())
+            .count()
 }
 
 /// Whether chat `chat` has unsent text, in its composer or in one of its threads: the pencil in
@@ -197,30 +266,29 @@ pub fn chat_has_text(d: &Drafts, chat: &ChatId) -> bool {
 
 const DRAFTS_KEY: &str = "mostik.drafts";
 
-/// A draft as it is kept between runs: text and reply, without the caret.
-#[derive(Serialize, Deserialize)]
-struct Stored {
-    text: String,
-    reply: Option<ReplyTarget>,
+// Separate from the editable field: any number of failed texts can belong to one chat.
+// File sends need the backend's attachment permissions and are never saved here.
+const OUTBOX_KEY: &str = "mostik.unsent_texts";
+
+pub fn load_outbox() -> Vec<Outgoing> {
+    let mut list = storage::load::<Vec<Outgoing>>(OUTBOX_KEY).unwrap_or_default();
+    for message in &mut list {
+        message.recover();
+    }
+    list
+}
+
+pub fn save_outbox(list: &[Outgoing]) {
+    storage::save(OUTBOX_KEY, list);
 }
 
 /// The drafts kept on this device. Earlier versions kept only the text of chats, as
 /// `[[chat, text]]`: those are read too.
 pub fn load() -> Drafts {
-    if let Some(list) = storage::load::<Vec<(DraftKey, Stored)>>(DRAFTS_KEY) {
+    if let Some(list) = storage::load::<Vec<(DraftKey, Draft)>>(DRAFTS_KEY) {
         return list
             .into_iter()
             .filter(|(k, _)| k.kept())
-            .map(|(k, s)| {
-                (
-                    k,
-                    Draft {
-                        text: s.text,
-                        caret: None,
-                        reply: s.reply,
-                    },
-                )
-            })
             .filter(|(_, d)| !d.is_empty())
             .collect();
     }
@@ -240,27 +308,59 @@ pub fn load() -> Drafts {
         .collect()
 }
 
-/// Keeps the drafts of chats and threads: their text and reply.
+/// Keep the draft and its send options, without the transient caret position.
 pub fn save(d: &Drafts) {
-    let list: Vec<(&DraftKey, Stored)> = d
-        .iter()
-        .filter(|(k, v)| k.kept() && !v.is_empty())
-        .map(|(k, v)| {
-            (
-                k,
-                Stored {
-                    text: v.text.clone(),
-                    reply: v.reply.clone(),
-                },
-            )
-        })
-        .collect();
+    let list: Vec<_> = d.iter().filter(|(k, v)| k.kept() && !v.is_empty()).collect();
     storage::save(DRAFTS_KEY, &list);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taking_a_draft_clears_only_its_place_and_accepts_the_next_text() {
+        let chat = ChatId("c".into());
+        let here = DraftKey::field(chat.clone(), None);
+        let thread = DraftKey::field(chat, Some(7));
+        let other = DraftKey::field(ChatId("other".into()), None);
+        let draft = Draft {
+            text: "same".into(),
+            ..Draft::default()
+        };
+        let mut drafts = Drafts::from([
+            (here.clone(), draft.clone()),
+            (thread.clone(), draft.clone()),
+            (other.clone(), draft.clone()),
+        ]);
+        assert_eq!(take_for_send(&mut drafts, &here), draft);
+        assert!(!drafts.contains_key(&here));
+        assert!(take_for_send(&mut drafts, &here).is_empty());
+        drafts.insert(here.clone(), draft.clone());
+        assert_eq!(take_for_send(&mut drafts, &here), draft);
+        assert_eq!(drafts[&thread], draft);
+        assert_eq!(drafts[&other], draft);
+    }
+
+    #[test]
+    fn only_a_text_uses_the_reply_bar() {
+        let msg = mostik_core::mock::demo(1_794_300_000_000_000).messages.remove(0);
+        let key = DraftKey::field(msg.chat_id.clone(), msg.thread_parent);
+        let reply = Some(ReplyTarget { msg, quote: None });
+        let mut drafts = Drafts::from([(
+            key.clone(),
+            Draft {
+                text: " ".into(),
+                reply: reply.clone(),
+                ..Draft::default()
+            },
+        )]);
+        assert!(take_for_send(&mut drafts, &key).reply.is_none());
+        assert_eq!(drafts[&key].reply, reply);
+        drafts.get_mut(&key).unwrap().text = "answer".into();
+        assert_eq!(take_for_send(&mut drafts, &key).reply, reply);
+        assert!(!drafts.contains_key(&key));
+    }
 
     #[test]
     fn keys_and_text() {
@@ -291,15 +391,41 @@ mod tests {
         assert!(Draft::default().is_empty());
     }
 
+    #[test]
+    fn options_and_retry_survive_reload_but_edits_get_a_new_payload() {
+        let old: Draft = serde_json::from_str(r#"{"text":"x","reply":null}"#).unwrap();
+        assert_eq!(old.options, SendOptions::default());
+        let draft = Draft {
+            options: SendOptions {
+                important: true,
+                silent: true,
+                follows: true,
+            },
+            retry: Some(TextRetry {
+                send: TextSend {
+                    id: "s1".into(),
+                    part: 2,
+                },
+                parts: ["x".to_owned()].into(),
+            }),
+            ..old
+        };
+        let mut loaded: Draft = serde_json::from_str(&serde_json::to_string(&draft).unwrap()).unwrap();
+        assert_eq!(loaded, draft);
+        loaded.edited();
+        assert!(loaded.retry.is_none() && !loaded.options.follows);
+        assert!(loaded.options.silent && loaded.options.important);
+    }
+
     /// The format kept between runs: keys tagged by kind, as a list of pairs.
     #[test]
     fn stored_format() {
         let chat = ChatId("0/0/a".into());
         let list = vec![(
             DraftKey::Thread(chat, 7),
-            Stored {
+            Draft {
                 text: "x".into(),
-                reply: None,
+                ..Draft::default()
             },
         )];
         assert_eq!(

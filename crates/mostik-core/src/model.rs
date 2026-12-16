@@ -647,6 +647,23 @@ impl FollowedThread {
         self.unread = 0;
         self.seen_seq = Some(self.seen_seq.unwrap_or(0).max(self.last_seq));
     }
+
+    /// The thread is read up to reply number `seq` (a read marker of the user's, maybe from another
+    /// device): the position only moves forward, and replies after it stay unread. A marker that did
+    /// not say how far (`seq` 0) or that reaches the last reply reads it all.
+    pub fn read_to(&mut self, seq: u64) {
+        if seq == 0 || seq >= self.last_seq {
+            self.read();
+            // Ahead of the replies known: the reply it points at may come after it.
+            self.seen_seq = self.seen_seq.max(Some(seq));
+            return;
+        }
+        if self.seen_seq.is_some_and(|s| seq <= s) {
+            return;
+        }
+        self.unread = self.unread.min(u32::try_from(self.last_seq - seq).unwrap_or(u32::MAX));
+        self.seen_seq = Some(seq);
+    }
 }
 
 /// Forwarded message: author, time, text and attachments of the original.
@@ -867,13 +884,99 @@ impl Snapshot {
         seen_seq: Option<u64>,
         uncounted: &[u64],
     ) -> bool {
-        let Some(seen_seq) = seen_seq else {
-            return false;
-        };
         self.messages
             .iter()
             .find(|m| &m.chat_id == chat && m.thread_parent == parent && m.ts == ts)
-            .is_some_and(|m| unread > 0 && m.seq_no > seen_seq && m.author != self.me && !uncounted.contains(&m.seq_no))
+            .is_some_and(|m| self.counted_unread(m, unread, seen_seq, uncounted))
+    }
+
+    /// Whether message `m`, loaded or not any more, is one the `unread` count takes in, by the read
+    /// position `seen_seq` and the numbers the count did not take in (see [`Snapshot::among_unread`]).
+    pub fn counted_unread(&self, m: &Message, unread: u32, seen_seq: Option<u64>, uncounted: &[u64]) -> bool {
+        seen_seq
+            .is_some_and(|seen| unread > 0 && m.seq_no > seen && m.author != self.me && !uncounted.contains(&m.seq_no))
+    }
+
+    /// The unread messages and mentions of `chat` above the user's read position, from its loaded
+    /// feed, as [`Snapshot::among_unread`] tells them: not the user's own, not ones the count did
+    /// not take in ([`Chat::uncounted`]), and not one of `deleted`, the numbers of its messages
+    /// deleted this session (a copy may come back with a snapshot taken before the deletion).
+    /// `None` while the position is unknown. See [`UnreadCount`] for when it is exact.
+    pub fn count_unread(&self, chat: &ChatId, deleted: &[u64]) -> Option<UnreadCount> {
+        let ch = self.chat(chat)?;
+        let seen = ch.seen_seq?;
+        let gone: std::collections::HashSet<u64> = deleted.iter().copied().filter(|n| *n > seen).collect();
+        let mut numbers = std::collections::HashSet::new();
+        let (mut unread, mut mentions) = (0u32, 0u32);
+        for m in self
+            .messages
+            .iter()
+            .filter(|m| &m.chat_id == chat && m.thread_parent.is_none() && m.seq_no > seen)
+        {
+            numbers.insert(m.seq_no);
+            if gone.contains(&m.seq_no) || m.author == self.me || m.is_ringing() || ch.uncounted.contains(&m.seq_no) {
+                continue;
+            }
+            unread = unread.saturating_add(1);
+            if self.mentions_me(&m.text) {
+                mentions = mentions.saturating_add(1);
+            }
+        }
+        let last = numbers.iter().copied().fold(ch.last_seq, u64::max);
+        let gone_here = gone.iter().filter(|n| **n <= last).count() as u64;
+        numbers.extend(gone.iter().filter(|n| **n <= last));
+        let span = last.saturating_sub(seen);
+        let exact = numbers.len() as u64 == span;
+        let unread = if exact {
+            unread
+        } else {
+            u32::try_from(span - gone_here).unwrap_or(u32::MAX).max(unread)
+        };
+        Some(UnreadCount {
+            unread,
+            mentions,
+            exact,
+        })
+    }
+
+    /// The user read `chat` up to message number `seq` (a read marker of their own, maybe from
+    /// another device): the position only moves forward, and messages after it stay unread,
+    /// counted as [`Snapshot::count_unread`] tells, never more than before. A marker that did not
+    /// say how far (`seq` 0) or that reaches the latest message reads the whole chat. `deleted`
+    /// are the numbers of its messages deleted this session. Returns whether anything changed.
+    pub fn read_chat_to(&mut self, chat: &ChatId, seq: u64, deleted: &[u64]) -> bool {
+        let Some(before) = self.chat(chat).cloned() else {
+            return false;
+        };
+        let latest = self
+            .messages
+            .iter()
+            .filter(|m| &m.chat_id == chat && m.thread_parent.is_none())
+            .map(|m| m.seq_no)
+            .fold(before.last_seq, u64::max);
+        if seq == 0 || seq >= latest {
+            self.read_chat(chat);
+            // A marker ahead of what is known keeps its number: the message it points at may come
+            // after it, and is read then.
+            if let Some(ch) = self.chats.iter_mut().find(|ch| &ch.id == chat) {
+                ch.seen_seq = ch.seen_seq.max(Some(seq));
+            }
+        } else if before.seen_seq.is_none_or(|s| seq > s) {
+            if let Some(ch) = self.chats.iter_mut().find(|ch| &ch.id == chat) {
+                ch.seen_seq = Some(seq);
+                ch.uncounted.retain(|n| *n > seq);
+            }
+            if let Some(n) = self.count_unread(chat, deleted)
+                && let Some(ch) = self.chats.iter_mut().find(|ch| &ch.id == chat)
+            {
+                if n.exact {
+                    (ch.unread, ch.mentions) = (n.unread, n.mentions);
+                } else {
+                    (ch.unread, ch.mentions) = (ch.unread.min(n.unread), ch.mentions.min(n.mentions));
+                }
+            }
+        }
+        self.chat(chat) != Some(&before)
     }
 
     /// The user has read `chat` to its end: no unread messages or mentions, and the read position
@@ -1057,6 +1160,24 @@ pub enum UnreadBadge {
     Mention,
 }
 
+/// Whether a message (or a thread reply) numbered `seq` is past the read position `seen`, so it
+/// may be unread: one at or before the position never is, even if it comes after the read marker
+/// that put the position there. One without a number, or with the position unknown, may be.
+pub fn past_seen(seen: Option<u64>, seq: u64) -> bool {
+    seq == 0 || seen.is_none_or(|s| seq > s)
+}
+
+/// The unread messages and mentions of a chat counted by [`Snapshot::count_unread`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadCount {
+    pub unread: u32,
+    pub mentions: u32,
+    /// Every number above the read position is a loaded message or a deleted one: the count is
+    /// exact. Otherwise `unread` is Telemost's count (the numbers above the position) less the
+    /// deletions known, and `mentions` are those of the loaded messages only.
+    pub exact: bool,
+}
+
 impl Chat {
     /// A chat with no name, members, messages or settings yet. What is known goes in with struct
     /// update syntax.
@@ -1130,17 +1251,19 @@ impl Chat {
     }
 
     /// What is for the user: mentions, and every unread message of a direct chat that notifies
-    /// about everything.
+    /// about everything. Nothing in a chat that notifies about nothing, mentions included.
     pub fn urgent_unread(&self) -> u32 {
-        match self.kind {
-            ChatKind::Direct { .. } if self.notify_level() == NotifyLevel::All => self.unread.max(self.mentions),
+        match (self.notify_level(), &self.kind) {
+            (NotifyLevel::Nothing, _) => 0,
+            (NotifyLevel::All, ChatKind::Direct { .. }) => self.unread.max(self.mentions),
             _ => self.mentions,
         }
     }
 
     /// The number at the right of a sidebar chat and whether it is a quiet (grey) one. What is
     /// for the user counts in red, as the app icon counts it (see [`Chat::urgent_unread`]). The
-    /// other unread messages count in grey; a muted chat counts only its mentions.
+    /// other unread messages count in grey; a muted chat counts only its mentions, and one that
+    /// notifies about nothing counts nothing.
     pub fn unread_count(&self) -> Option<(u32, bool)> {
         let urgent = self.urgent_unread();
         if urgent > 0 {
@@ -1150,9 +1273,9 @@ impl Chat {
     }
 
     /// Unread messages but no number: the grey dot of a muted chat, in place of the count it does
-    /// not get, as Slack marks such a channel.
+    /// not get, as Slack marks such a channel. A mention is an unread message too.
     pub fn unread_muted(&self) -> bool {
-        self.unread > 0 && self.unread_count().is_none()
+        self.unread.max(self.mentions) > 0 && self.unread_count().is_none()
     }
 
     pub fn notify_level(&self) -> NotifyLevel {
@@ -1471,16 +1594,16 @@ mod tests {
             (group(), All, 3, 0, 0, Some((3, true)), false),
             (group(), All, 3, 1, 1, Some((1, false)), false),
             (group(), Mentions, 3, 1, 1, Some((1, false)), false),
-            // Today a chat that notifies about nothing still shows a red mention count.
-            (group(), Nothing, 3, 1, 1, Some((1, false)), false),
+            // A chat that notifies about nothing shows no count, only the grey dot, mentions or not.
+            (group(), Nothing, 3, 1, 0, None, true),
+            (group(), Nothing, 0, 1, 0, None, true),
             (group(), Mentions, 3, 0, 0, None, true),
             (ChatKind::Notes, All, 2, 0, 0, Some((2, true)), false),
             (ChatKind::Notes, All, 2, 1, 1, Some((1, false)), false),
             // More mentions than unread messages: the mentions count.
             (direct(), All, 1, 2, 2, Some((2, false)), false),
-            // A direct chat that notifies about nothing still shows its mention count: #111
-            // changes this.
-            (direct(), Nothing, 3, 1, 1, Some((1, false)), false),
+            // Nor does a direct chat that notifies about nothing.
+            (direct(), Nothing, 3, 1, 0, None, true),
         ];
         for (i, (kind, level, unread, mentions, urgent, count, muted)) in table.into_iter().enumerate() {
             let ch = counted(kind, unread, mentions, level);
@@ -1718,6 +1841,144 @@ mod tests {
         s.read_chat(&chat);
         assert_eq!((s.chats[0].unread, s.chats[0].mentions, seen(&s)), (0, 0, Some(5)));
         assert!(!s.among_unread(&chat, None, 400, 1, seen(&s), &[]));
+    }
+
+    fn counted_chat(last_seq: u64, seen_seq: u64, unread: u32) -> Snapshot {
+        snapshot(vec![Chat {
+            last_seq,
+            seen_seq: Some(seen_seq),
+            unread,
+            ..Chat::new(ChatId("c".into()), ChatKind::Group { public: false })
+        }])
+    }
+
+    fn numbered(ts: Timestamp, seq: u64, author: &str, text: &str) -> Message {
+        Message {
+            seq_no: seq,
+            ..crate::mock::msg("c", ts, author, text)
+        }
+    }
+
+    /// The unread messages above the read position, from the loaded feed: exact when it has them
+    /// all, else Telemost's count less the deletions known. A deleted one never counts.
+    #[test]
+    fn unread_counted_from_the_loaded_feed() {
+        let chat = ChatId("c".into());
+        let count = |unread, mentions, exact| {
+            Some(UnreadCount {
+                unread,
+                mentions,
+                exact,
+            })
+        };
+        // Telemost counts 3 above the read position (3), one of them deleted (5).
+        let mut s = counted_chat(6, 3, 3);
+        s.messages = vec![
+            numbered(300, 3, "anna", "read"),
+            numbered(400, 4, "anna", "@all news"),
+            numbered(600, 6, "boris", "more"),
+            // A thread reply has numbers of its own.
+            Message {
+                thread_parent: Some(300),
+                ..numbered(700, 5, "anna", "reply")
+            },
+        ];
+        assert_eq!(s.count_unread(&chat, &[5]), count(2, 1, true));
+        // Not knowing what 5 was: Telemost's count, which takes it in.
+        assert_eq!(s.count_unread(&chat, &[]), count(3, 1, false));
+        // Deletions below the position change nothing.
+        assert_eq!(s.count_unread(&chat, &[2, 5]), count(2, 1, true));
+        // A copy of a deleted message (from a snapshot taken before the deletion) does not count.
+        assert_eq!(s.count_unread(&chat, &[4, 5]), count(1, 0, true));
+        // Two messages came while offline and are not loaded: Telemost's count less the deletion
+        // known, the mentions of what is loaded.
+        s.chats[0].last_seq = 8;
+        assert_eq!(s.count_unread(&chat, &[5]), count(4, 1, false));
+        // The user's own message is no unread one; one seen as it came neither.
+        s.messages.push(numbered(700, 7, "me", "mine"));
+        s.messages.push(numbered(800, 8, "anna", "last"));
+        assert_eq!(s.count_unread(&chat, &[5]), count(3, 1, true));
+        s.chats[0].uncounted = vec![8];
+        assert_eq!(s.count_unread(&chat, &[5]), count(2, 1, true));
+        s.chats[0].uncounted.clear();
+        // All of them deleted: read.
+        s.messages.retain(|m| m.seq_no <= 3 || m.thread_parent.is_some());
+        assert_eq!(s.count_unread(&chat, &[4, 5, 6, 7, 8]), count(0, 0, true));
+        // No overflow at the end of the numbers.
+        s.chats[0].seen_seq = Some(u64::MAX);
+        assert_eq!(s.count_unread(&chat, &[u64::MAX]), count(0, 0, true));
+        // An unknown read position says nothing.
+        s.chats[0].seen_seq = None;
+        assert_eq!(s.count_unread(&chat, &[]), None);
+        assert_eq!(s.count_unread(&ChatId("other".into()), &[]), None);
+    }
+
+    /// A read marker of the user's own moves the position forward only, and what came after the
+    /// message it points at stays unread: a late marker of an earlier message reads no newer one.
+    #[test]
+    fn a_read_marker_reads_up_to_its_message() {
+        let chat = ChatId("c".into());
+        let state = |s: &Snapshot| (s.chats[0].unread, s.chats[0].mentions, s.chats[0].seen_seq);
+        let mut s = counted_chat(12, 9, 3);
+        s.chats[0].mentions = 1;
+        s.messages = vec![
+            numbered(900, 9, "anna", "read"),
+            numbered(1000, 10, "anna", "@all one"),
+            numbered(1100, 11, "anna", "two"),
+            numbered(1200, 12, "boris", "three"),
+        ];
+        // Read up to 10: 11 and 12 stay unread, the mention was in 10.
+        assert!(s.read_chat_to(&chat, 10, &[]));
+        assert_eq!(state(&s), (2, 0, Some(10)));
+        // A late marker of an earlier message changes nothing.
+        assert!(!s.read_chat_to(&chat, 9, &[]));
+        assert!(!s.read_chat_to(&chat, 10, &[]));
+        assert_eq!(state(&s), (2, 0, Some(10)));
+        // Up to the latest: read.
+        assert!(s.read_chat_to(&chat, 12, &[]));
+        assert_eq!(state(&s), (0, 0, Some(12)));
+        // "Mark unread" from 11 moved it back; a marker that does not say how far reads it all.
+        s.chats[0].seen_seq = Some(10);
+        s.chats[0].unread = 2;
+        assert!(s.read_chat_to(&chat, 0, &[]));
+        assert_eq!(state(&s), (0, 0, Some(12)));
+        // With messages not loaded the count only goes down: 13 to 20 came while offline.
+        s.chats[0].last_seq = 20;
+        s.chats[0].seen_seq = Some(12);
+        s.chats[0].unread = 8;
+        assert!(s.read_chat_to(&chat, 15, &[]));
+        assert_eq!(state(&s), (5, 0, Some(15)));
+        assert!(!s.read_chat_to(&ChatId("other".into()), 15, &[]));
+        // A marker ahead of the messages known keeps its number, so the message it points at is
+        // not unread when it comes.
+        s.chats[0].unread = 5;
+        assert!(s.read_chat_to(&chat, 21, &[]));
+        assert_eq!(state(&s), (0, 0, Some(21)));
+        assert!(!past_seen(Some(21), 21) && past_seen(Some(21), 22) && past_seen(None, 3) && past_seen(Some(21), 0));
+    }
+
+    #[test]
+    fn a_thread_read_marker_reads_up_to_its_reply() {
+        let mut t = FollowedThread {
+            parent: crate::mock::msg("c", 100, "anna", "q"),
+            unread: 3,
+            last_ts: 900,
+            last_seq: 5,
+            seen_seq: Some(2),
+        };
+        t.read_to(4);
+        assert_eq!((t.unread, t.seen_seq), (1, Some(4)));
+        // A late marker of an earlier reply.
+        t.read_to(3);
+        assert_eq!((t.unread, t.seen_seq), (1, Some(4)));
+        t.read_to(5);
+        assert_eq!((t.unread, t.seen_seq), (0, Some(5)));
+        t.unread = 2;
+        t.read_to(0);
+        assert_eq!((t.unread, t.seen_seq), (0, Some(5)));
+        // Ahead of the replies known.
+        t.read_to(7);
+        assert_eq!((t.unread, t.seen_seq), (0, Some(7)));
     }
 
     #[test]

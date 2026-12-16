@@ -136,6 +136,9 @@
   border: 1px solid rgba(var(--chrome-ink), 0.06);
 }
 
+.workspace-content, .workspace-panes { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.workspace-content { flex-direction: column; }
+
 /* Search filters: important ones, one's own, a person's. */
 .sr-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 4px; }
 .sr-chip {

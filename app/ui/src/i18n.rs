@@ -172,6 +172,7 @@ pub struct Tr {
     pub ring_decline: &'static str,
     pub ring_accept: &'static str,
     pub call_join: &'static str,
+    pub call_join_confirm: &'static str,
     pub call_live_hint: &'static str,
     pub in_meeting: &'static str,
     pub no_history: &'static str,
@@ -336,6 +337,8 @@ pub struct Tr {
     pub err_download: &'static str,
     pub err_downloads_busy: &'static str,
     pub err_call_busy: &'static str,
+    pub err_call_unknown: &'static str,
+    pub err_call_not_member: &'static str,
     pub err_not_sent: &'static str,
     pub not_sent: &'static str,
     pub sending: &'static str,
@@ -343,9 +346,13 @@ pub struct Tr {
     pub remove: &'static str,
     pub cancel_upload: &'static str,
     pub upload_cancelled: &'static str,
+    pub upload_offline: &'static str,
     pub upload_stalled: &'static str,
     pub disk_full: &'static str,
     pub disk_file_too_large: &'static str,
+    pub answer_too_large: &'static str,
+    pub invalid_original: &'static str,
+    pub file_changed: &'static str,
     pub message_too_long: &'static str,
     pub only_in_app_calls: &'static str,
     pub only_in_app_notifications: &'static str,
@@ -514,7 +521,7 @@ pub struct Tr {
     pub only_in_app_files: &'static str,
     pub no_files_here: &'static str,
     pub remove_file: &'static str,
-    pub uploading: &'static str,
+    pub delivery_unknown: &'static str,
     pub send_silent: &'static str,
     pub voice_message: &'static str,
     pub who_read: &'static str,
@@ -861,6 +868,7 @@ pub static RU: Tr = Tr {
     ring_decline: "Отклонить",
     ring_accept: "Принять",
     call_join: "Присоединиться",
+    call_join_confirm: "Присоединиться к встрече?",
     call_live_hint: "Сейчас идёт созвон",
     in_meeting: "На встрече",
     no_history: "Здесь появятся недавно открытые чаты",
@@ -1032,6 +1040,8 @@ pub static RU: Tr = Tr {
     err_download: "Не удалось скачать файл",
     err_downloads_busy: "Уже скачивается несколько файлов, дождитесь их",
     err_call_busy: "Уже идёт другой созвон: сначала выйдите из него",
+    err_call_unknown: "Этот созвон уже закончился",
+    err_call_not_member: "Вы не состоите в этом чате",
     err_not_sent: "Не отправлено",
     not_sent: "не отправлено",
     sending: "отправляется…",
@@ -1039,9 +1049,13 @@ pub static RU: Tr = Tr {
     remove: "Убрать",
     cancel_upload: "Отменить загрузку",
     upload_cancelled: "отменено",
+    upload_offline: "нет соединения, повторите попытку",
     upload_stalled: "загрузка остановилась, проверьте соединение",
     disk_full: "на Яндекс Диске не хватает места, файлы больше 50 МБ отправляются через него",
     disk_file_too_large: "Яндекс Диск не принимает такие большие файлы, а файлы больше 50 МБ отправляются через него",
+    answer_too_large: "Телемост вернул слишком большой ответ",
+    invalid_original: "не удалось прочитать исходное сообщение",
+    file_changed: "файл изменился во время загрузки",
     message_too_long: "сообщение слишком длинное",
     only_in_app_calls: "Созвоны работают только в приложении",
     only_in_app_notifications: "Уведомления работают только в приложении",
@@ -1205,7 +1219,7 @@ pub static RU: Tr = Tr {
     only_in_app_files: "Отправка файлов работает только в приложении",
     no_files_here: "В этот чат нельзя отправлять файлы",
     remove_file: "Убрать файл",
-    uploading: "Загружаем…",
+    delivery_unknown: "Не удалось подтвердить отправку. Проверьте чат перед повторной попыткой.",
     send_silent: "Отправить без звука",
     voice_message: "Голосовое сообщение",
     who_read: "Кто прочитал",
@@ -1550,6 +1564,7 @@ pub static EN: Tr = Tr {
     ring_decline: "Decline",
     ring_accept: "Accept",
     call_join: "Join",
+    call_join_confirm: "Join this meeting?",
     call_live_hint: "A call is going on",
     in_meeting: "In a meeting",
     no_history: "Recently viewed conversations will show up here",
@@ -1721,6 +1736,8 @@ pub static EN: Tr = Tr {
     err_download: "Couldn't download the file",
     err_downloads_busy: "Several files are downloading already, wait for them to finish",
     err_call_busy: "Another call is going on: leave it first",
+    err_call_unknown: "This call has already ended",
+    err_call_not_member: "You are not in this chat",
     err_not_sent: "Not sent",
     not_sent: "not sent",
     sending: "sending…",
@@ -1728,9 +1745,13 @@ pub static EN: Tr = Tr {
     remove: "Remove",
     cancel_upload: "Cancel upload",
     upload_cancelled: "cancelled",
+    upload_offline: "no connection, try again",
     upload_stalled: "the upload stopped, check the connection",
     disk_full: "there is no room left on Yandex Disk, files over 50 MB are sent through it",
     disk_file_too_large: "Yandex Disk does not take files this large, and files over 50 MB are sent through it",
+    answer_too_large: "Telemost returned too much data",
+    invalid_original: "could not read the original message",
+    file_changed: "the file changed during upload",
     message_too_long: "the message is too long",
     only_in_app_calls: "Calls work only in the desktop app",
     only_in_app_notifications: "Notifications work only in the desktop app",
@@ -1894,7 +1915,7 @@ pub static EN: Tr = Tr {
     only_in_app_files: "Sending files works only in the desktop app",
     no_files_here: "You can't send files to this chat",
     remove_file: "Remove file",
-    uploading: "Uploading…",
+    delivery_unknown: "Delivery wasn’t confirmed. Check the conversation before retrying.",
     send_silent: "Send without sound",
     voice_message: "Voice message",
     who_read: "Who read it",
@@ -2400,6 +2421,13 @@ impl Tr {
         match self.lang {
             Lang::Ru => format!("Реакции: {n}"),
             Lang::En => format!("Reactions: {n}"),
+        }
+    }
+
+    pub fn not_sent_to(&self, chat: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Не удалось отправить сообщение в «{chat}»"),
+            Lang::En => format!("Couldn’t send a message to {chat}"),
         }
     }
 
@@ -3429,6 +3457,12 @@ fn ru_plural(n: u32, one: &'static str, few: &'static str, many: &'static str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_failure_names_the_destination_in_both_languages() {
+        assert_eq!(RU.not_sent_to("Проект"), "Не удалось отправить сообщение в «Проект»");
+        assert_eq!(EN.not_sent_to("Project"), "Couldn’t send a message to Project");
+    }
 
     #[test]
     fn plurals() {

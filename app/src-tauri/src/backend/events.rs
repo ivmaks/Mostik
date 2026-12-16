@@ -14,6 +14,7 @@ use mostik_yandex::xiva_client::Incoming;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
+use super::calls::{note_calls, note_calls_missed, note_meeting};
 use super::chats::chat_info_raw;
 use super::connection::{probing, reconnect_loop};
 use super::notify::{Gap, may_ring, notify};
@@ -77,8 +78,16 @@ pub(super) fn handle_incoming(
             if service::swallows(app, shared, &ev) {
                 return;
             }
-            if let (LiveEvent::Upsert { message, .. }, Some(me)) = (&ev, &me) {
-                note_files(&app.state::<AppState>(), me, [message.as_ref()]);
+            match (&ev, &me) {
+                (LiveEvent::Upsert { message, .. }, Some(me)) => {
+                    let state = app.state::<AppState>();
+                    note_files(&state, me, [message.as_ref()]);
+                    note_calls(&state, generation, me, [message.as_ref()], true);
+                }
+                (LiveEvent::Meeting(meeting), Some(me)) => {
+                    note_meeting(&app.state::<AppState>(), generation, me, meeting);
+                }
+                _ => {}
             }
             if !sync_shared(app, shared, &ev) {
                 return;
@@ -157,6 +166,7 @@ pub(super) fn handle_incoming(
         Incoming::Closed => {
             // What changes from now on is not heard of.
             super::plugins::note_closed(app);
+            note_calls_missed(&app.state::<AppState>(), generation);
             // What this connection saw, for the next one to notify of what came meanwhile. The
             // first drop counts: the connections of a storm that never got ready saw nothing.
             if let Ok(sh) = shared.lock()
@@ -367,6 +377,7 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
             author,
             mentioned,
             alert,
+            ..
         } = &ev
         {
             learn_mentions(&app, &shared, message, mentioned);

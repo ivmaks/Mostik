@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use mostik_core::*;
 
-use crate::app::{ChatTab, Ctx};
+use crate::app::{ChatTab, Ctx, ListPlace};
 use crate::bridge::{self, Page};
 use crate::i18n::tr;
 
@@ -95,7 +95,13 @@ fn recount(c: Ctx) {
 pub(super) fn forget_fresh() {
     FRESH.with_borrow_mut(|f| f.clear());
     super::thread_check::forget_all();
+    super::threads::forget_loaded();
     CONNECTION.set(CONNECTION.get() + 1);
+}
+
+/// The number of the current connection: a reconnection changes it.
+pub(super) fn connection_mark() -> u64 {
+    CONNECTION.get()
 }
 
 thread_local! {
@@ -114,6 +120,12 @@ pub fn history_loaded(id: &ChatId) -> bool {
 /// Where the loaded history of chat `id` starts, if a page of it has been loaded.
 pub(super) fn cursor(id: &ChatId) -> Option<Timestamp> {
     CURSOR.with_borrow(|c| c.get(id).copied())
+}
+
+/// Where the loaded history of chat `id` starts, if a page of it has been loaded: a message older
+/// than that is not loaded, rather than gone.
+pub fn history_start(id: &ChatId) -> Option<Timestamp> {
+    cursor(id)
 }
 
 pub(super) fn set_cursor(id: &ChatId, ts: Option<Timestamp>) {
@@ -176,12 +188,41 @@ pub(super) fn add_page(c: Ctx, users: Vec<User>, messages: Vec<Message>) {
     });
 }
 
-/// Makes the chat current (recording it in the navigation history if `record`). Returns `true`
-/// if the chat history needs to be loaded from the server.
+/// Makes the chat current (recording it in the navigation history if `record`), in place of a page
+/// of the Home view. Returns `true` if the chat history needs to be loaded from the server.
 fn select_chat(c: Ctx, id: ChatId, record: bool) -> bool {
-    // The chat opens at its latest messages, as in Slack, whatever date it was jumped to.
+    if c.view.get_untracked().is_home_page() {
+        c.view.set(crate::app::ViewMode::Home);
+    }
+    switch_to(c, id.clone(), record);
+    // Read once its messages are on screen ([`front_changed`]), not here: a profile over the whole
+    // column may hide them still. Telemost hears of it then, even with nothing counted unread.
+    READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
+    if c.live && FRESH.with_borrow(|f| f.contains(&id)) {
+        // What `load_latest` would do after loading.
+        recount_soon(c);
+        return false;
+    }
+    c.live
+}
+
+/// Makes chat `id` current, recording it in the navigation history if `record`. What the chat
+/// left shows (its thread, a profile, the search) is kept for coming back to it, and chat `id`
+/// shows what it was left with, as in Slack.
+pub(super) fn switch_to(c: Ctx, id: ChatId, record: bool) {
+    // Where the lists of the chat left are, taken while they are on screen.
+    if c.current.with_untracked(|cur| *cur != id) {
+        super::nav::measure();
+    }
+    // A jump on its way to another chat is dropped by going here (`end_jump` below).
+    if JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|j| *j != id)) {
+        JUMP_TO.with_borrow_mut(|j| *j = None);
+    }
+    // The chat opens at its latest messages, as in Slack, whatever date it was jumped to: the date
+    // closes, and a thread opened from it.
     super::dates::end_jump(c);
-    c.hold_unread.set(None);
+    // Coming back to a chat the user marked unread.
+    release_unread(c, &id);
     // A highlight left in the chat the user goes from would keep the next chat's list off its
     // bottom.
     if c.highlight.with_untracked(Option::is_some) {
@@ -191,7 +232,7 @@ fn select_chat(c: Ctx, id: ChatId, record: bool) -> bool {
     let prev = c.current.get_untracked();
     if record && !prev.0.is_empty() && prev != id {
         c.nav_back.update(|b| {
-            b.push(prev);
+            b.push(prev.clone());
             if b.len() > 50 {
                 b.remove(0);
             }
@@ -209,25 +250,16 @@ fn select_chat(c: Ctx, id: ChatId, record: bool) -> bool {
             h.remove(&id);
         });
     }
-    if c.view.get_untracked().is_home_page() {
-        c.view.set(crate::app::ViewMode::Home);
-    }
+    let back = (prev != id).then(|| super::nav::switch(c, &prev, &id));
     c.current.set(id.clone());
-    c.thread.set(None);
     c.editing.set(None);
-    let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
-    if read_on_open {
-        c.snap.update(|s| s.read_chat(&id));
-    }
-    if c.live && FRESH.with_borrow(|f| f.contains(&id)) {
-        // What `load_latest` would do after loading.
-        recount_soon(c);
-        if read_on_open {
-            mark_read(c, id);
+    if let Some(panes) = back {
+        let thread = crate::app::Pane::thread(&panes);
+        c.panes.set(panes);
+        if let Some(parent) = thread {
+            super::threads::restore_thread(c, id, parent);
         }
-        return false;
     }
-    c.live
 }
 
 /// A load of a chat's latest page on its way: its number, the connection it was asked over, and
@@ -472,6 +504,19 @@ pub(super) fn merge_page(
     out
 }
 
+/// The numbered feed messages loaded `before` a page that the feed after it, `feed`, no longer has
+/// though they are within the page, from its oldest record (`from`) on: they were deleted. Older
+/// ones are only out of the page.
+fn vanished<'a>(before: &'a [Message], feed: &[Message], from: Option<Timestamp>) -> Vec<&'a Message> {
+    let Some(from) = from else {
+        return vec![];
+    };
+    before
+        .iter()
+        .filter(|m| m.seq_no > 0 && m.ts >= from && !feed.iter().any(|f| f.ts == m.ts))
+        .collect()
+}
+
 /// Puts the latest page of chat `id` in place of its loaded history; `had` is what the feed had
 /// when the page was asked for.
 fn apply_latest(
@@ -484,11 +529,17 @@ fn apply_latest(
 ) {
     match page {
         Ok(page) => {
+            super::call_activity::observe_latest(c, id, &page.messages);
             let full = !page.more;
             FRESH.with_borrow_mut(|f| f.insert(id.clone()));
             RECOUNT.with_borrow_mut(|r| r.remove(id));
-            set_cursor(id, page_start(None, &page));
+            let from = page_start(None, &page);
+            set_cursor(id, from);
             let deleted = c.deleted.get_untracked();
+            // The parent of a thread open or left open in the chat stays, even older than the
+            // page: the thread would show nothing.
+            let kept = super::dates::kept_parent(c, id);
+            let read = read_on_open && reading(c, id);
             c.snap.update(|s| {
                 s.learn_users(page.users);
                 if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
@@ -499,14 +550,22 @@ fn apply_latest(
                     .messages
                     .extract_if(.., |m| &m.chat_id == id && m.thread_parent.is_none() && !m.is_ringing())
                     .collect();
-                s.messages.extend(merge_page(
-                    page.messages,
-                    page.newest,
-                    old,
-                    had,
-                    &deleted,
-                    &reacted_since(mark),
-                ));
+                let parent = kept.and_then(|ts| old.iter().find(|m| m.ts == ts).cloned());
+                let before = old.clone();
+                let feed = merge_page(page.messages, page.newest, old, had, &deleted, &reacted_since(mark));
+                // Deleted while no push could tell (offline): the page has them no more. Each
+                // leaves the counts once, even where they cannot be counted afresh below.
+                for m in vanished(&before, &feed, from) {
+                    super::snapshot::deleted_unseen(s, m);
+                }
+                s.messages.extend(with_parent(feed, parent));
+                // The latest messages are in, without those deleted meanwhile: the chat in front
+                // is read up to them, another counts them if they are all its unread ones.
+                if read {
+                    s.read_chat(id);
+                } else {
+                    super::snapshot::count_exactly(s, id, &super::snapshot::deleted_of(id));
+                }
             });
             c.exhausted.update(|e| {
                 if full {
@@ -517,13 +576,13 @@ fn apply_latest(
             });
             // A date jumped to is gone with the rest of the history: the list shows the latest.
             if super::dates::forget_stretch(c, id) && c.current.with_untracked(|cur| cur == id) {
-                c.place.set(Some((id.clone(), crate::app::ListPlace::Bottom)));
+                c.place.set(Some((id.clone(), ListPlace::Bottom)));
             }
             // Only what is in front of the user is read: not a chat in a hidden or unfocused
             // window after a reconnection, nor one the user marked unread. The window gets it read
             // when it comes back in front ([`read_in_sight`]).
             if read_on_open {
-                if reading(c, id) {
+                if read {
                     mark_read(c, id.clone());
                 } else if c.current.with_untracked(|cur| cur == id) {
                     READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
@@ -532,6 +591,15 @@ fn apply_latest(
         }
         Err(e) => failed(c, tr().err_history, e),
     }
+}
+
+/// A feed of a chat with `parent`, the parent of the thread open in it, which the feed had before:
+/// a latest page may not reach back to it.
+fn with_parent(mut feed: Vec<Message>, parent: Option<Message>) -> Vec<Message> {
+    if let Some(parent) = parent.filter(|p| !feed.iter().any(|m| m.ts == p.ts)) {
+        feed.push(parent);
+    }
+    feed
 }
 
 /// "Back" / "Forward" through opened chats, like the arrows in Slack's top bar.
@@ -559,6 +627,8 @@ pub fn navigate(c: Ctx, back: bool) {
 pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Option<Timestamp>) {
     // A reply is reached through its thread's parent, in the feed.
     let target = thread_parent.unwrap_or(ts);
+    // On its way, it takes the place of where the user left the chat: that is not gone back to.
+    JUMP_TO.with_borrow_mut(|j| *j = Some(chat.clone()));
     let same = c.current.get_untracked() == chat;
     // A date left open in another chat closes (a safeguard: a thread from "Threads" closes it
     // too): the jump here would take its place, and its stretch would stay glued to the latest
@@ -586,11 +656,22 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
     };
     let shown = chat.clone();
     let show = move || {
+        // The reply jumped to, not where the thread was left.
         if let Some(parent) = thread_parent {
+            super::nav::forget_thread_spot(&shown);
             open_thread(c, parent);
+        } else if c.pane_full.get_untracked() {
+            // A pane over the whole chat (a narrow window) would hide the message.
+            super::nav::close_all(c);
         }
+        JUMP_TO.with_borrow_mut(|j| *j = None);
+        JUMP.with_borrow_mut(|(n, thread)| {
+            *n += 1;
+            *thread = thread_parent.map(|parent| (shown.clone(), parent));
+        });
         c.highlight.set(Some((shown.clone(), ts)));
     };
+    let given_up = move || JUMP_TO.with_borrow_mut(|j| *j = None);
     // A message already there needs no request: offline it would only fail.
     if !load && (!c.live || in_feed(c, &chat, target)) {
         super::dates::drop_jump(c);
@@ -603,7 +684,7 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
         if load {
             load_latest(c, &chat).await;
             if !super::dates::going(token) || c.current.get_untracked() != chat {
-                return;
+                return given_up();
             }
             if in_feed(c, &chat, target) {
                 return show();
@@ -611,6 +692,56 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
         }
         if super::dates::open_message(c, &chat, target, token).await {
             show();
+        } else {
+            given_up();
+        }
+    });
+}
+
+thread_local! {
+    /// The jumps to a message made, by number, and whether the last one shows its message in the
+    /// thread pane (a reply, or the parent of the thread opened for it) rather than in the feed.
+    static JUMP: std::cell::RefCell<(u64, Option<(ChatId, Timestamp)>)> = const { std::cell::RefCell::new((0, None)) };
+    /// The chat a jump to a message is on its way to: where the user left it waits.
+    static JUMP_TO: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The number of the last jump to a message ([`jump_to_message`]) and whether its message shows in
+/// the thread pane: the highlight scrolls there, and goes with that jump only.
+pub fn last_jump() -> (u64, bool) {
+    JUMP.with_borrow(|(n, thread)| (*n, thread.is_some()))
+}
+
+/// The thread the last jump to a message opened for it (its chat and parent), if any: it is placed
+/// at that message, not where it was left.
+pub fn jump_thread() -> Option<(ChatId, Timestamp)> {
+    JUMP.with_borrow(|(_, thread)| thread.clone())
+}
+
+/// Whether a jump to a message of chat `id` is on its way: it takes the place of where the user left
+/// the chat.
+pub fn jump_pending(id: &ChatId) -> bool {
+    JUMP_TO.with_borrow(|j| j.as_ref() == Some(id))
+}
+
+/// Back in chat `id` at its message `ts`, `offset` below the top of the feed, which the history
+/// loaded again no longer reaches (the latest page came again, without the older pages): the
+/// history opens there with a page from it on, as for a date. Gone meanwhile, the feed stays at
+/// its bottom.
+pub fn resume_feed(c: Ctx, id: ChatId, ts: Timestamp, offset: f64) {
+    // A jump on its way goes first: this would drop it.
+    if jump_pending(&id) {
+        return;
+    }
+    let token = super::dates::begin(c);
+    spawn_local(async move {
+        // Deleted meanwhile, the next message the page has.
+        match super::dates::open_near(c, &id, ts, token).await {
+            Some(at) => c.place.set(Some((id, ListPlace::At(at, offset)))),
+            None if super::dates::going(token) && c.current.with_untracked(|cur| *cur == id) => {
+                super::nav::keep_feed_spot(&id, None);
+            }
+            None => {}
         }
     });
 }
@@ -625,22 +756,24 @@ fn in_feed(c: Ctx, chat: &ChatId, ts: Timestamp) -> bool {
 }
 
 thread_local! {
-    /// The open chat whose latest page came while the window was out of sight: it is read when the
-    /// window comes back, even with no unread messages counted.
+    /// The open chat that Telemost is to hear is read once it is in front ([`read_in_sight`]), even
+    /// with no unread messages counted: one just selected, or whose latest page came while it was
+    /// out of sight.
     static READ_LATER: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The window is back in front of the user: the open chat and thread, which counted what came
-/// meanwhile as unread, are read now, as in Slack.
+/// The window is back in front of the user, or the open chat's messages came on screen
+/// ([`front_changed`]): the open chat and thread, which counted what came meanwhile as unread, are
+/// read now, as in Slack.
 pub fn read_in_sight(c: Ctx) {
-    let later = READ_LATER.with_borrow_mut(Option::take);
     if !c.settings.with_untracked(|s| s.mark_read_on_open) || !in_sight() {
         return;
     }
     let id = c.current.get_untracked();
     // The thread pane stays in sight beside a page of the Home view ("Threads") that covers the
-    // chat, so it is read on its own, as a reply coming into it is ([`track_thread`]).
-    if let Some(parent) = c.thread.get_untracked()
+    // chat, so it is read on its own, as a reply coming into it is ([`track_thread`]); not under
+    // a profile.
+    if let Some(parent) = super::nav::visible_thread(c)
         && c.threads.with_untracked(|l| {
             l.iter()
                 .any(|t| t.parent.chat_id == id && t.parent.ts == parent && t.unread > 0)
@@ -651,6 +784,8 @@ pub fn read_in_sight(c: Ctx) {
     if !reading(c, &id) {
         return;
     }
+    // Taken only now: a chat under a page keeps it for when it is back in front.
+    let later = READ_LATER.with_borrow_mut(Option::take);
     let had_unread = c
         .snap
         .try_maybe_update(|s| {
@@ -663,6 +798,86 @@ pub fn read_in_sight(c: Ctx) {
         .unwrap_or(false);
     if had_unread || later.as_ref() == Some(&id) {
         mark_read(c, id);
+    }
+}
+
+/// What of the open chat is in front of the user, as far as the layout goes: which chat it is,
+/// whether a page of the Home view ("Threads", "Drafts & sent", a plugin's chat) covers it, whether
+/// its messages show (not "Files" or "Pinned", not under a pane taking the whole column or the
+/// details dialog), and the thread that shows, if any (nothing over it, see [`super::nav`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Front {
+    pub chat: ChatId,
+    pub covered: bool,
+    pub feed: bool,
+    pub thread: Option<Timestamp>,
+}
+
+impl Front {
+    /// Whether the chat's messages are on screen.
+    pub fn shown(&self) -> bool {
+        !self.covered && self.feed
+    }
+
+    /// Whether going from `was` to `self` comes back to the chat from a page: a visit anew, as
+    /// selecting it again.
+    fn back_from_page(&self, was: Option<&Front>) -> bool {
+        was.is_some_and(|w| w.covered) && !self.covered
+    }
+
+    /// Whether going from `was` to `self` brings messages on screen that were not: the chat's
+    /// again, or another chat's.
+    fn shown_anew(&self, was: Option<&Front>) -> bool {
+        self.shown() && was.is_some_and(|w| !w.shown() || w.chat != self.chat)
+    }
+
+    /// Whether going from `was` to `self` brings a thread on screen that was not: back in its chat,
+    /// a profile or the details over it closed.
+    fn thread_anew(&self, was: Option<&Front>) -> bool {
+        self.thread.is_some() && was.is_some_and(|w| w.thread != self.thread || w.chat != self.chat)
+    }
+}
+
+/// What of the open chat is in front now (read without tracking).
+pub fn front(c: Ctx) -> Front {
+    Front {
+        chat: c.current.get_untracked(),
+        covered: c.view.get_untracked().is_home_page(),
+        feed: c.chat_tab.get_untracked() == ChatTab::Messages
+            && !c.pane_full.get_untracked()
+            && !super::nav::details_on_top(c),
+        thread: super::nav::visible_thread(c),
+    }
+}
+
+/// The layout changed from `was` to `now`. This is where the open chat is read, as in Slack: once
+/// its messages are on screen, whatever brought them there (a chat selected, a page or a pane
+/// closed, the "Messages" tab). Back from a page the chat is visited anew, so it is no longer kept
+/// unread. Clicking the open chat in the sidebar leaves the page before [`open_chat`], which then
+/// finds the chat in front and does nothing.
+pub fn front_changed(c: Ctx, was: Option<&Front>, now: &Front) {
+    if now.back_from_page(was) {
+        release_unread(c, &now.chat);
+    }
+    if now.shown_anew(was) {
+        read_in_sight(c);
+    }
+    if now.thread_anew(was) {
+        super::threads::read_shown(c);
+    }
+}
+
+/// Whether the user keeps chat `id` unread ([`Ctx::kept_unread`]).
+pub(super) fn kept_unread(c: Ctx, id: &ChatId) -> bool {
+    c.kept_unread.with_untracked(|k| k.contains_key(id))
+}
+
+/// The user is back in chat `id`, or read it: it is kept unread no more.
+pub(super) fn release_unread(c: Ctx, id: &ChatId) {
+    if kept_unread(c, id) {
+        c.kept_unread.update(|k| {
+            k.remove(id);
+        });
     }
 }
 
@@ -679,9 +894,7 @@ pub async fn pinned_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option
 
 /// "Mark as read" from the chat menu.
 pub fn mark_chat_read(c: Ctx, id: ChatId) {
-    if c.hold_unread.with_untracked(|h| h.as_ref() == Some(&id)) {
-        c.hold_unread.set(None);
-    }
+    release_unread(c, &id);
     c.snap.update(|s| s.read_chat(&id));
     mark_read(c, id);
 }
@@ -847,6 +1060,13 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
             open_chat(c, n);
         }
     }
+    // Nothing of it is kept to go back to.
+    super::nav::forget(id);
+    for list in [c.nav_back, c.nav_forward, c.recent] {
+        if list.with_untracked(|l| l.contains(id)) {
+            list.update(|l| l.retain(|x| x != id));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -958,10 +1178,103 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// The latest page in place of the feed keeps the parent of the thread open, older than the
+    /// page: the thread would show nothing. Once.
+    #[test]
+    fn the_latest_page_keeps_the_parent_of_the_thread_open() {
+        let page = merge_page(
+            vec![m(20, "new")],
+            None,
+            vec![m(5, "parent")],
+            &Default::default(),
+            &Default::default(),
+            &[],
+        );
+        let feed = with_parent(page, Some(m(5, "parent")));
+        assert_eq!(feed.iter().map(|m| m.ts).collect::<Vec<_>>(), [20, 5]);
+        let feed = with_parent(feed, Some(m(5, "parent")));
+        assert_eq!(feed.len(), 2);
+        assert_eq!(with_parent(vec![m(20, "new")], None).len(), 1);
+    }
+
     #[test]
     fn older_retry_pause_grows_to_half_a_minute() {
         let secs: Vec<u64> = (1..=8).map(|n| older_retry_pause(n).as_secs()).collect();
         assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(older_retry_pause(u32::MAX).as_secs(), 30);
+    }
+
+    /// A message the latest page no longer has, within the page, was deleted while offline; one
+    /// older than the page is only out of it.
+    #[test]
+    fn a_message_missing_from_the_latest_page_was_deleted() {
+        let feed = vec![m(100, "a"), m(300, "c")];
+        let numbered = |ts, seq_no| Message { seq_no, ..m(ts, "") };
+        let before = [
+            numbered(50, 4),
+            numbered(100, 5),
+            numbered(200, 6),
+            numbered(300, 7),
+            numbered(250, 0),
+        ];
+        let seqs = |from| {
+            vanished(&before, &feed, from)
+                .iter()
+                .map(|m| m.seq_no)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs(Some(100)), [6]);
+        assert_eq!(seqs(Some(40)), [4, 6]);
+        assert!(seqs(None).is_empty());
+    }
+
+    #[test]
+    fn the_open_chat_is_read_once_its_messages_are_on_screen() {
+        let front = |chat: &str, covered, feed| Front {
+            chat: ChatId(chat.into()),
+            covered,
+            feed,
+            thread: None,
+        };
+        let (page, chat, files) = (
+            front("a", true, true),
+            front("a", false, true),
+            front("a", false, false),
+        );
+        let (pane, other) = (front("b", false, false), front("b", false, true));
+        // Back from "Threads" or "Drafts": a visit anew, its messages on screen again.
+        assert!(chat.back_from_page(Some(&page)) && chat.shown_anew(Some(&page)));
+        // To "Files" from a page: a visit anew, but no message is on screen to read.
+        assert!(files.back_from_page(Some(&page)) && !files.shown_anew(Some(&page)));
+        // Back to the messages from "Files", or from a thread over the whole column: read, though
+        // not a visit anew (a chat marked unread stays so).
+        assert!(chat.shown_anew(Some(&files)) && !chat.back_from_page(Some(&files)));
+        // Another chat selected: read if its messages show, not under a profile over the column.
+        assert!(other.shown_anew(Some(&chat)));
+        assert!(!pane.shown_anew(Some(&chat)));
+        assert!(other.shown_anew(Some(&pane)));
+        // From one page to another, or staying in the chat: nothing.
+        assert!(!page.back_from_page(Some(&page)) && !page.shown_anew(Some(&page)));
+        assert!(!chat.back_from_page(Some(&chat)) && !chat.shown_anew(Some(&chat)));
+        // The view has only started.
+        assert!(!chat.back_from_page(None) && !chat.shown_anew(None));
+    }
+
+    /// A thread is read as its chat is once it shows: back in the chat, or with a profile or the
+    /// details over it closed; not while something covers it, nor again while it stays.
+    #[test]
+    fn a_thread_is_read_once_it_shows() {
+        let front = |chat: &str, thread| Front {
+            chat: ChatId(chat.into()),
+            covered: false,
+            feed: true,
+            thread,
+        };
+        let (covered, shown, other) = (front("a", None), front("a", Some(5)), front("b", Some(5)));
+        assert!(shown.thread_anew(Some(&covered)));
+        assert!(shown.thread_anew(Some(&other)));
+        assert!(!shown.thread_anew(Some(&shown)));
+        assert!(!covered.thread_anew(Some(&shown)));
+        assert!(!shown.thread_anew(None));
     }
 }

@@ -56,6 +56,9 @@ struct Inner {
     /// The last ringing whose repeats stopped coming for a while: a repeat rings it again, and
     /// its end, should it come now, puts it over all the same.
     lapsed: Option<Ring>,
+    /// The ringing whose call is opening now (see [`answer`]): silent, it goes on until the call is
+    /// open.
+    answering: Option<String>,
 }
 
 impl Inner {
@@ -63,6 +66,7 @@ impl Inner {
     /// must not ring again; else its repeats only stopped coming for a while.
     fn finish(&mut self, over: bool) -> Option<Ring> {
         let ring = self.current.take()?;
+        self.answering = None;
         if over {
             self.end(&ring.id);
         } else {
@@ -96,7 +100,29 @@ impl Inner {
     }
 
     fn rings(&self, id: &str) -> bool {
-        self.current.as_ref().is_some_and(|r| r.id == id) && self.last_push.is_some_and(|t| t.elapsed() < STALE)
+        self.current.as_ref().is_some_and(|r| r.id == id)
+            && (self.answers(id) || self.last_push.is_some_and(|t| t.elapsed() < STALE))
+    }
+
+    fn answers(&self, id: &str) -> bool {
+        self.answering.as_deref() == Some(id)
+    }
+
+    /// The user joins call `url` of chat `chat_id`: the ringing of that very call, if it rings.
+    fn answer(&mut self, chat_id: &str, url: &str) -> Option<String> {
+        let ring = self.current.as_ref()?;
+        if ring.chat_id != chat_id || ring.url != url {
+            return None;
+        }
+        self.answering = Some(ring.id.clone());
+        self.answering.clone()
+    }
+
+    /// The call of ringing `id` did not open: it rings again.
+    fn resume(&mut self, id: &str) {
+        if self.answers(id) {
+            self.answering = None;
+        }
     }
 
     /// Ends ringing `id` if its repeats have stopped coming. Returns whether it rings no more:
@@ -144,7 +170,12 @@ pub fn incoming(app: &AppHandle, ring: Ring) {
         loop {
             // Returns once the call stops ringing, with the ringtone or without it: an output
             // the ringtone could not open must not close the dialog.
-            crate::sound::ring_while(|| state.0.lock().is_ok_and(|i| i.rings(&rid)));
+            crate::sound::ring_while(|| state.0.lock().is_ok_and(|i| i.rings(&rid) && !i.answers(&rid)));
+            // Being answered: the dialog stays, silent, until the call is open or is not to be.
+            if state.0.lock().is_ok_and(|i| i.answers(&rid)) {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             // Pushes stopped coming without a `RingingEnded` (the connection dropped, say): the
             // dialog closes, and a repeat that still comes later rings again.
             let Ok(mut inner) = state.0.lock() else { break };
@@ -200,8 +231,31 @@ fn end_if(app: &AppHandle, matches: impl Fn(&Ring) -> bool) -> Option<Ring> {
     Some(ring)
 }
 
-/// The user joins the call with link `url` (from the dialog or "Join" in the chat): if that call
-/// is ringing, it stops ringing on all the user's devices.
+/// The user joins call `url` of chat `chat_id` (from the dialog or "Join" in the chat): if that very
+/// call rings, its ringtone stops here, and [`answered`] tells what came of it. Returns the ringing.
+pub fn answer(app: &AppHandle, chat_id: &str, url: &str) -> Option<String> {
+    app.state::<RingState>().0.lock().ok()?.answer(chat_id, url)
+}
+
+/// Whether ringing `id` goes on.
+pub fn rings(app: &AppHandle, id: &str) -> bool {
+    app.state::<RingState>().0.lock().is_ok_and(|inner| inner.rings(id))
+}
+
+/// The call of ringing `id` is `open`: it stops ringing on all the user's devices. One that did not
+/// open rings on.
+pub fn answered(app: &AppHandle, id: &str, open: bool) {
+    if !open {
+        if let Ok(mut inner) = app.state::<RingState>().0.lock() {
+            inner.resume(id);
+        }
+    } else if end_if(app, |r| r.id == id).is_some() {
+        send_end(app, id.to_owned(), EndRinging::Accepted);
+    }
+}
+
+/// The user has joined the call with link `url` by a link in a message: if it rings, it stops on all
+/// their devices.
 pub fn accept(app: &AppHandle, url: &str) {
     if let Some(ring) = end_if(app, |r| r.url == url) {
         send_end(app, ring.id, EndRinging::Accepted);
@@ -279,7 +333,7 @@ pub async fn answer_ring(app: AppHandle, args: Args<cmd::AnswerRing>) -> Result<
         send_end(&app, ring.id, EndRinging::Declined);
         return Ok(());
     }
-    // `open_call` stops the ringing as accepted.
+    // `open_call` stops the ringing as accepted once the call is open.
     crate::backend::open_call(&app, ring.chat_id, ring.caller.display_name, Some(ring.url)).await
 }
 
@@ -327,5 +381,35 @@ mod tests {
         );
         assert_eq!(inner.over, ["r1", "r2", "r3"]);
         assert!(inner.finish(true).is_none());
+    }
+
+    /// "Accept" answers the ringing of that very call and no other, and only a call that opened: one
+    /// that did not rings on, with its ringtone.
+    #[test]
+    fn only_the_call_that_opened_is_answered() {
+        let mut inner = Inner {
+            current: Some(ring("r1")),
+            last_push: Some(Instant::now()),
+            ..Inner::default()
+        };
+        let url = ring("r1").url;
+        assert_eq!(inner.answer("a_b", "https://telemost.360.yandex.ru/j/2"), None);
+        assert_eq!(inner.answer("a_c", &url), None);
+        assert!(!inner.answers("r1"));
+        assert_eq!(inner.answer("a_b", &url).as_deref(), Some("r1"));
+        // However long its window takes to open, the dialog stays.
+        inner.last_push = Instant::now().checked_sub(STALE);
+        assert!(inner.answers("r1") && inner.rings("r1") && !inner.expire("r1"));
+        inner.last_push = Some(Instant::now());
+        inner.resume("r1");
+        assert!(inner.rings("r1") && !inner.answers("r1"));
+        assert!(inner.over.is_empty());
+        // Another call rings in its place before the first has opened: that one is not answered.
+        inner.answer("a_b", &url);
+        inner.finish(true);
+        inner.current = Some(ring("r2"));
+        assert!(!inner.answers("r2"));
+        assert!(inner.end_matching(|r| r.id == "r1").is_none());
+        assert!(inner.rings("r2"));
     }
 }

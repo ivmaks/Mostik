@@ -15,7 +15,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 # Links a plugin asks to open are parsed as the browser will (WHATWG), and shown by their host in
 # ASCII and Unicode. Already in the tree through Tauri.
-url = "2.5"
+url.workspace = true
 idna = "1"
 # The publisher's signature of a module, by the minisign key its manifest names: the format the
 # app's own updates are signed in, so already in the tree through tauri-plugin-updater.

@@ -69,14 +69,12 @@
 .call-btn:hover { background: rgba(var(--chrome-ink), 0.16); }
 .call-btn.leave { flex: none; background: var(--badge); color: #fff; }
 .call-btn.leave:hover { background: var(--badge-hover); }
-.sb-pencil { margin-left: auto; opacity: 0.8; display: grid; place-items: center; }
+.sb-pencil { opacity: 0.8; display: grid; place-items: center; }
 /* A call is going on in the chat: green headphones, like Slack's huddle mark. */
-.sb-call { margin-left: auto; display: grid; place-items: center; color: var(--online); }
-.sb-call ~ .sb-pencil, .sb-call ~ .badge { margin-left: 6px; }
+.sb-call { display: grid; place-items: center; color: var(--online); }
 /* "×" that hides a chat: only on hover, after the other marks on the right. */
 .sb-close {
   display: none;
-  margin-left: auto;
   width: 18px;
   height: 18px;
   flex: none;
@@ -84,10 +82,8 @@
   border-radius: 4px;
   opacity: 0.75;
 }
-.sb-call ~ .sb-close, .sb-pencil ~ .sb-close, .badge ~ .sb-close, .sb-typing ~ .sb-close { margin-left: 4px; }
 /* Someone is typing in the chat: three dots bouncing in turn. */
-.sb-typing { margin-left: auto; display: flex; align-items: center; gap: 2px; height: 18px; flex: none; }
-.sb-typing ~ .sb-call, .sb-typing ~ .sb-pencil, .sb-typing ~ .badge { margin-left: 6px; }
+.sb-typing { display: flex; align-items: center; gap: 2px; height: 18px; }
 .sb-typing i {
   width: 4px;
   height: 4px;
@@ -106,9 +102,7 @@
   .sb-typing i { animation: none; opacity: 0.8; }
 }
 /* A muted chat with unread messages: a grey dot in place of the count it does not get. */
-.sb-dot { margin-left: auto; width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; opacity: 0.8; }
-.sb-call ~ .sb-dot, .sb-pencil ~ .sb-dot, .sb-typing ~ .sb-dot { margin-left: 6px; }
-.sb-dot ~ .sb-close { margin-left: 4px; }
+.sb-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: 0.8; }
 .sb-row:hover .sb-close { display: grid; }
 .window.chat-dragging .sb-close { display: none; }
 .sb-close:hover { opacity: 1; background: rgba(var(--chrome-ink), 0.16); }
@@ -133,7 +127,7 @@
 .dm-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dm-time { margin-left: auto; font-size: 12px; opacity: 0.7; flex: none; }
 .dm-preview { font-size: 13px; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.drafts-list { padding: 8px 0; }
+.drafts-list { padding: 8px 10px 8px 0; }
 .draft-row {
   display: flex;
   align-items: center;

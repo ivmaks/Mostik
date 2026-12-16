@@ -75,6 +75,8 @@ pub struct ThreadReadArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendArgs {
+    /// Stable across attempts, including a retry of just the remaining parts.
+    pub send: Option<TextSend>,
     pub chat_id: ChatId,
     pub text: String,
     pub thread: Option<Timestamp>,
@@ -82,6 +84,29 @@ pub struct SendArgs {
     /// How the message goes: without a sound, as important.
     #[serde(default)]
     pub options: SendOptions,
+}
+
+/// The first part in this request, numbered from zero in the original send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextSend {
+    pub id: String,
+    pub part: u32,
+}
+
+impl TextSend {
+    /// A lost push answer must not give the retry a new PayloadId. Derive a UUID from
+    /// the random send id and the absolute part number, even across a restart.
+    pub fn payload(&self, index: usize) -> String {
+        use sha2::{Digest, Sha256};
+        let part = u64::from(self.part) + index as u64;
+        let digest = Sha256::new()
+            .chain_update(&self.id)
+            .chain_update(part.to_be_bytes())
+            .finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
+    }
 }
 
 /// How a new message goes, as the buttons by the official client's field set it.
@@ -245,6 +270,12 @@ pub struct SendFilesArgs {
     pub options: SendOptions,
 }
 
+/// No active Telemost connection at the start of a command.
+pub const RECONNECTING: &str = "No connection to Telemost, reconnecting…";
+
+/// A network failure or server outage during upload, optionally after the file name.
+pub const UPLOAD_OFFLINE: &str = "no connection, retry";
+
 /// How [`SendFiles`] fails when an upload stops moving, after `<file name>: `. The UI shows it
 /// in its own words.
 pub const UPLOAD_STALLED: &str = "the upload stopped, check the connection";
@@ -265,6 +296,12 @@ pub const DISK_FILE_TOO_LARGE: &str = "the file is larger than Yandex Disk takes
 /// itself (`bad_file`: empty, or of a kind it does not take): a retry cannot help.
 pub const FILE_REFUSED: &str = "Telemost refused the file";
 
+/// The original message cannot be edited without losing content.
+pub const INVALID_ORIGINAL: &str = "invalid original message";
+
+/// A file being uploaded to Disk changed during the transfer.
+pub const FILE_CHANGED: &str = "the file changed during upload";
+
 /// How sending or editing a message fails when Telemost refuses its text as too big
 /// (`message too big`). The UI shows it in its own words.
 pub const MESSAGE_TOO_LONG: &str = "the message is too long";
@@ -272,16 +309,24 @@ pub const MESSAGE_TOO_LONG: &str = "the message is too long";
 /// A call refused to open while another call is open: the user is to leave that one first.
 pub const CALL_BUSY: &str = "another call is already open, leave it first";
 
+/// Joining a call refused: it has ended, or Telemost told of no such call in the chat. The UI says
+/// so in its own words, as with [`CALL_NOT_MEMBER`].
+pub const CALL_UNKNOWN: &str = "there is no such call in this chat now";
+
+/// A call refused in a chat the user is not in.
+pub const CALL_NOT_MEMBER: &str = "you are not in this chat";
+
 /// [`SaveFile`] refused: [`crate::SAVES_AT_ONCE`] downloads are going on. The UI says to wait,
 /// rather than show a failed download.
 pub const DOWNLOADS_BUSY: &str = "several files are downloading already";
 
-/// One file of a sending going on: [`CancelUpload`] stops its upload.
+/// [`CancelUpload`] stops one file in progress, or discards the retry state of a failed
+/// send when the user removes the whole message (`path` is absent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadFileArgs {
     pub upload: String,
-    pub path: String,
+    pub path: Option<String>,
 }
 
 // People and chats.
@@ -894,7 +939,7 @@ commands! {
     /// so its arguments are [`RawBody`], which no value has.
     KeepFile = "keep_file", RawBody => PendingFile;
     ForgetFile = "forget_file", PathArgs => ();
-    SendFiles = "send_files", SendFilesArgs => Vec<Message>;
+    SendFiles = "send_files", SendFilesArgs => crate::SentFiles;
     /// Stops the upload of one file of a sending: the rest goes without it.
     CancelUpload = "cancel_upload", UploadFileArgs => ();
     /// Plays a voice message, stopping the one playing; returns its length in milliseconds.
@@ -1023,6 +1068,10 @@ mod tests {
     #[test]
     fn args_keep_their_field_names() {
         let args = SendArgs {
+            send: Some(TextSend {
+                id: "s1".into(),
+                part: 2,
+            }),
             chat_id: ChatId("c1".into()),
             text: "hi".into(),
             thread: None,
@@ -1037,6 +1086,7 @@ mod tests {
             },
         };
         let expected = json!({
+            "send": { "id": "s1", "part": 2 },
             "chatId": "c1", "text": "hi", "thread": null, "reply": { "ts": 5, "quote": "q" },
             "options": { "silent": true, "important": false, "follows": false },
         });
@@ -1082,6 +1132,7 @@ mod tests {
         assert_eq!(
             send,
             SendArgs {
+                send: None,
                 chat_id: ChatId("c1".into()),
                 text: "hi".into(),
                 thread: None,
@@ -1292,9 +1343,16 @@ mod tests {
         pinned(
             UploadFileArgs {
                 upload: "up1".into(),
-                path: "/tmp/a.png".into(),
+                path: Some("/tmp/a.png".into()),
             },
             json!({ "upload": "up1", "path": "/tmp/a.png" }),
+        );
+        pinned(
+            UploadFileArgs {
+                upload: "up1".into(),
+                path: None,
+            },
+            json!({ "upload": "up1", "path": null }),
         );
         pinned(GuidArgs { guid: guid() }, json!({ "guid": "u1" }));
         pinned(

@@ -246,7 +246,6 @@ fn MessageField(thread: bool) -> impl IntoView {
         c.fields.try_update(|n| *n = n.wrapping_add(1));
     });
     let (draft, set_draft) = signal(String::new());
-    let sending = RwSignal::new(false);
     // The field a plugin command typed in it is running for: that field waits for it, not the
     // field of another chat or thread this one moves to meanwhile.
     let running: RwSignal<Vec<DraftKey>> = RwSignal::new(Vec::new());
@@ -258,11 +257,6 @@ fn MessageField(thread: bool) -> impl IntoView {
     let parent = move || if thread { c.thread.get_untracked() } else { None };
     let suggestions: RwSignal<Vec<Suggestion>> = RwSignal::new(vec![]);
     let suggest_sel = RwSignal::new(0usize);
-    // How the next message goes, as the buttons by the official client's field set it: without a
-    // sound, as important. Both are for one message: they are off again once it has gone and in
-    // another chat or thread.
-    let silent = RwSignal::new(false);
-    let important = RwSignal::new(false);
     // As in the official client: no "without sound" for notes or a bot, nothing important in a
     // channel (Telemost does not take it there).
     let can_silent = Memo::new(move |_| {
@@ -307,6 +301,17 @@ fn MessageField(thread: bool) -> impl IntoView {
             Some(DraftKey::Chat(chat))
         }
     });
+    let options = Memo::new(move |_| {
+        field_key
+            .get()
+            .and_then(|key| c.drafts.with(|d| d.get(&key).map(|d| d.options)))
+            .unwrap_or_default()
+    });
+    let toggle = move |change: fn(&mut bridge::SendOptions)| {
+        if let Some(key) = field_key.get_untracked() {
+            drafts::change_options(c, &key, change);
+        }
+    };
     let remember = move |text: &str| {
         if let Some(key) = field_key.get_untracked() {
             drafts::set_text(c, &key, text, None);
@@ -317,9 +322,8 @@ fn MessageField(thread: bool) -> impl IntoView {
         set_draft.set(text);
     });
     // Its draft: filled in when the field becomes another chat's or thread's, saved while typing.
-    // A change from elsewhere shows too: a message sent from this field before it was built
-    // again clears the draft when it has gone, and "Drafts" can delete it. Ctrl+Z does not go
-    // back from it into what the field showed before.
+    // A change from elsewhere shows too: a failed send can restore the draft and "Drafts"
+    // can delete it. Ctrl+Z does not go back into the previous draft.
     Effect::new(move |_| {
         let stored = field_key.with(|k| {
             k.as_ref()
@@ -351,8 +355,6 @@ fn MessageField(thread: bool) -> impl IntoView {
     });
     Effect::new(move |_| {
         field_key.track();
-        silent.set(false);
-        important.set(false);
         // Another chat's field: Ctrl+Z does not go back into the one before, even with both empty.
         field.reset_history();
     });
@@ -393,9 +395,7 @@ fn MessageField(thread: bool) -> impl IntoView {
     // An offered text goes after what the field has, never over it, and never as a command; the
     // offer is done then.
     let insert_offer = move |o: ops::Offer| {
-        // Not into the command that is still running here, nor the message on its way: it is cleared once
-        // it answers.
-        if running_here() || sending.get_untracked() || offers_still.get_untracked() {
+        if running_here() || offers_still.get_untracked() {
             return;
         }
         let edited = field.edit(|el| {
@@ -424,8 +424,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                 .unwrap_or_default()
         })
     };
-    // After what field `key` had (`sent`) went, as a message or a command: the field and its draft
-    // are cleared, unless the user has switched to another chat or thread, or kept typing.
+    // A successful plugin command clears only its original, unchanged field.
     let clear_sent = move |key: &DraftKey, chat: &ChatId, thread_parent: Option<Timestamp>, sent: &str| {
         let unchanged = |d: &str| d.trim() == sent;
         if unchanged(&drafts::get(c, key).text) {
@@ -462,8 +461,8 @@ fn MessageField(thread: bool) -> impl IntoView {
     };
     let submit = move || {
         let typed = draft.get_untracked().trim().to_owned();
-        let with_files = !ops::attached(c, &c.current.get_untracked(), parent()).is_empty();
-        if (typed.is_empty() && !with_files) || sending.get_untracked() || untrack(running_here) {
+        let with_files = ops::has_attachments(c, &c.current.get_untracked(), parent());
+        if (typed.is_empty() && !with_files) || untrack(running_here) {
             return;
         }
         // Telemost has no commands: any other `/text` goes as it is, and `//text` as `/text`. A
@@ -498,61 +497,16 @@ fn MessageField(thread: bool) -> impl IntoView {
             ops::Slash::Escaped(_) | ops::Slash::Text => typed.clone(),
         };
         let chat = c.current.get_untracked();
-        let chat_for_draft = chat.clone();
+        if with_files && !c.live {
+            return ops::report(c, tr().only_in_app_files.into());
+        }
         let thread_parent = parent();
-        let sent_text = typed;
-        let field = sent_text.clone();
-        let replying = reply.get_untracked();
-        let options = bridge::SendOptions {
-            silent: silent.get_untracked() && can_silent.get_untracked(),
-            important: important.get_untracked() && can_important.get_untracked(),
-            follows: false,
-        };
-        sending.set(true);
-        spawn_local(async move {
-            // A reply is a text message: attached files follow it without a caption. Files alone
-            // keep the reply bar for the text that comes next.
-            let replied = replying.is_some() && !text.is_empty();
-            // Files go on their own: the message shows in the feed with their upload at once, and
-            // the field is free.
-            let result = match (replying.clone(), with_files) {
-                (Some(r), true) if !text.is_empty() => {
-                    match ops::send(c, chat.clone(), text, &field, thread_parent, Some(r), options).await {
-                        // The files go on from the reply: quietly, unmarked.
-                        Ok(()) => ops::send_files(
-                            c,
-                            chat,
-                            String::new(),
-                            thread_parent,
-                            bridge::SendOptions {
-                                follows: true,
-                                ..options
-                            },
-                        ),
-                        Err(e) => Err(e),
-                    }
-                }
-                (_, true) => ops::send_files(c, chat, text, thread_parent, options),
-                (r, false) => ops::send(c, chat, text, &field, thread_parent, r, options).await,
-            };
-            // The composer may be gone by now (the user left the chat view while files uploaded).
-            sending.try_set(false);
-            let key = DraftKey::field(chat_for_draft.clone(), thread_parent);
-            if result.is_ok() && replied && drafts::get(c, &key).reply == replying {
-                drafts::set_reply(c, &key, None);
-            }
-            match result {
-                Ok(()) => {
-                    // The options were for this message, unless the field is another one's by now.
-                    if field_key.try_get_untracked().flatten() == Some(key.clone()) {
-                        silent.try_set(false);
-                        important.try_set(false);
-                    }
-                    clear_sent(&key, &chat_for_draft, thread_parent, &sent_text);
-                }
-                Err(e) => ops::failed(c, tr().err_not_sent, e),
-            }
-        });
+        let key = DraftKey::field(chat.clone(), thread_parent);
+        let mut sent = drafts::take_for_send(&mut c.drafts.write(), &key);
+        sent.options = allowed_options(sent.options, can_silent.get_untracked(), can_important.get_untracked());
+        field.reset_history();
+        set_draft.set(String::new());
+        ops::send(c, chat, text, thread_parent, sent);
     };
     // Picking a suggestion replaces the typed `:code`, `@name` or `/command`.
     let accept_suggestion = move |i: usize| {
@@ -686,23 +640,27 @@ fn MessageField(thread: bool) -> impl IntoView {
                 {move || reply.get().map(|r| view! { <ReplyBar target=r/> })}
                 <Show when=move || !files().is_empty()>
                     <div class="pending-files">
-                        {move || files().into_iter().map(|f| {
-                            let path = f.path.clone();
-                            view! {
-                                <span class="pending-file">
-                                    <FileThumb file=f.clone()/>
-                                    <span class="file-meta">
-                                        // As the sent message will show it: a bidi control would turn the name round (#42).
-                                        <span class="file-name">{mostik_core::plain_file_name(&f.name)}</span>
-                                        <span class="file-size">{human_size(f.size)}</span>
+                        // An overwritten file refreshes its own card (#74), not its neighbours.
+                        <For each=move || cards(files())
+                            key=|(f, thumb)| (f.path.clone(), f.modified, f.size, *thumb)
+                            children=move |(f, thumb)| {
+                                let path = f.path.clone();
+                                let name = mostik_core::plain_file_name(&f.name);
+                                let size = human_size(f.size);
+                                view! {
+                                    <span class="pending-file">
+                                        <FileThumb file=f thumb/>
+                                        <span class="file-meta">
+                                            <span class="file-name">{name}</span>
+                                            <span class="file-size">{size}</span>
+                                        </span>
+                                        <button class="pf-remove" title=tr().remove_file
+                                            on:click=move |_| ops::detach_file(c, &c.current.get_untracked(), parent(), &path)>
+                                            <Icon icon=I::X size=12/>
+                                        </button>
                                     </span>
-                                    <button class="pf-remove" title=tr().remove_file
-                                        on:click=move |_| ops::detach_file(c, &c.current.get_untracked(), parent(), &path)>
-                                        <Icon icon=I::X size=12/>
-                                    </button>
-                                </span>
-                            }
-                        }).collect_view()}
+                                }
+                            }/>
                     </div>
                 </Show>
                 <crate::compose::FormatBar field/>
@@ -807,22 +765,21 @@ fn MessageField(thread: bool) -> impl IntoView {
                     <crate::compose::EmojiButton field class="cb" size=18/>
                     // Pressing them keeps the caret in the field.
                     <Show when=move || can_silent.get()>
-                        <button class="cb" class:on=move || silent.get() aria-pressed=move || silent.get().to_string()
-                            title=move || if silent.get() { tr().send_with_sound } else { tr().send_silent }
+                        <button class="cb" class:on=move || options.get().silent aria-pressed=move || options.get().silent.to_string()
+                            title=move || if options.get().silent { tr().send_with_sound } else { tr().send_silent }
                             on:mousedown=|e: ev::MouseEvent| e.prevent_default()
-                            on:click=move |_| silent.update(|v| *v = !*v)>
+                            on:click=move |_| toggle(|o| o.silent = !o.silent)>
                             <Icon icon=I::BellOff size=16/>
                         </button>
                     </Show>
                     <Show when=move || can_important.get()>
-                        <button class="cb important-toggle" class:on=move || important.get() aria-pressed=move || important.get().to_string()
-                            title=move || if important.get() { tr().unmark_important } else { tr().send_important }
+                        <button class="cb important-toggle" class:on=move || options.get().important aria-pressed=move || options.get().important.to_string()
+                            title=move || if options.get().important { tr().unmark_important } else { tr().send_important }
                             on:mousedown=|e: ev::MouseEvent| e.prevent_default()
-                            on:click=move |_| important.update(|v| *v = !*v)>
+                            on:click=move |_| toggle(|o| o.important = !o.important)>
                             <Icon icon=I::Bookmark size=16/>
                         </button>
                     </Show>
-                    {move || sending.get().then(|| view! { <span class="composer-hint">{tr().uploading}</span> })}
                     {move || running_here().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
                     // Follows the Enter choice in Preferences at once, not only in a field made after it.
                     <span class="composer-hint">{move || {
@@ -831,7 +788,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         if enter_sends { tr().hint_newline(&newline) } else { tr().hint_send(&send) }
                     }}</span>
                     <div class="spacer"></div>
-                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || sending.get() || running_here() { "send-group empty" } else { "send-group" }>
+                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
                     </div>
                 </div>
@@ -839,6 +796,13 @@ fn MessageField(thread: bool) -> impl IntoView {
             <div class="typing">{typing_text}</div>
         </div>
     }
+}
+
+/// Permissions may have changed since the switches were set.
+fn allowed_options(mut options: bridge::SendOptions, silent: bool, important: bool) -> bridge::SendOptions {
+    options.silent &= silent;
+    options.important &= important;
+    options
 }
 
 /// Text a plugin offers for the field above it, as plain text with its line breaks: "Insert" puts
@@ -984,22 +948,71 @@ fn AnswerBar(
     .into_any()
 }
 
-/// The largest picture shown as itself in the card of an attached file: a photo of many
-/// megapixels takes far more memory decoded than the card is worth.
-const THUMB_MAX: u64 = 20 * 1024 * 1024;
+/// A large drop still attaches every file, with icons beyond the first dozen previews.
+fn cards(files: Vec<bridge::PendingFile>) -> impl Iterator<Item = (bridge::PendingFile, bool)> {
+    let mut left = 12;
+    files.into_iter().map(move |file| {
+        let thumb = left > 0 && file.image && file.size <= mostik_ipc::THUMB_MAX;
+        if thumb {
+            left -= 1;
+        }
+        (file, thumb)
+    })
+}
 
 /// What an attached file looks like in its card: a picture shows itself, anything else (or a
 /// picture that does not load) an icon.
 #[component]
-pub(super) fn FileThumb(file: bridge::PendingFile) -> impl IntoView {
+fn FileThumb(file: bridge::PendingFile, thumb: bool) -> impl IntoView {
     let broken = RwSignal::new(false);
-    let thumb = file.image && file.size <= THUMB_MAX;
-    let url = bridge::local_file_url(&file);
+    let url = format!("{}&size=thumb", bridge::local_file_url(&file));
     move || {
         if thumb && !broken.get() {
             view! { <img class="file-thumb small" src=url.clone() alt="" decoding="async" on:error=move |_| broken.set(true)/> }.into_any()
         } else {
             view! { <super::file_kind::FileIcon name=file.name.clone() small=true/> }.into_any()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_options_are_consumed_at_submit() {
+        let key = DraftKey::Chat(ChatId("chat".into()));
+        let mut drafts = drafts::Drafts::new();
+        let draft = drafts.entry(key.clone()).or_default();
+        draft.options.important = true;
+        draft.options.silent = true;
+        let first = drafts::take_for_send(&mut drafts, &key);
+        assert!(first.options.important && first.options.silent);
+        assert!(drafts.is_empty());
+        drafts.entry(key.clone()).or_default().options.important = true;
+        let second = drafts::take_for_send(&mut drafts, &key);
+        assert!(second.options.important && !second.options.silent);
+        assert_eq!(
+            allowed_options(first.options, false, false),
+            bridge::SendOptions::default()
+        );
+    }
+
+    #[test]
+    fn preview_budget_counts_only_small_images_and_keeps_all_cards() {
+        let file = bridge::PendingFile {
+            path: "a.png".into(),
+            name: "a.png".into(),
+            size: 12,
+            image: true,
+            modified: None,
+        };
+        let mut files = vec![file; 15];
+        files[0].image = false;
+        files[1].size = mostik_ipc::THUMB_MAX + 1;
+        let flags: Vec<_> = cards(files).map(|(_, thumb)| thumb).collect();
+        assert_eq!(flags.len(), 15);
+        assert!(!flags[0] && !flags[1] && !flags[14]);
+        assert!(flags[2..14].iter().all(|t| *t));
     }
 }

@@ -1,11 +1,13 @@
 //! UI operations. In live mode they go through the Tauri backend, in demo mode they stay local.
 
+pub(crate) mod call_activity;
 mod calls;
 mod chats;
 mod dates;
 mod events;
 mod links;
 mod messages;
+mod nav;
 mod people;
 mod plugins;
 mod session;
@@ -23,15 +25,21 @@ use crate::bridge;
 
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
-    history_loaded, jump_to_message, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message,
-    read_in_sight, recount_soon, stop_older,
+    Front, front, front_changed, history_loaded, history_start, jump_pending, jump_thread, jump_to_message, last_jump,
+    leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_in_sight, recount_soon,
+    resume_feed, stop_older,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
 pub use messages::{
-    Outgoing, ReplyTarget, attach_files, attached, cancel_file, delete, detach_file, drop_upload, edit, forward,
-    mark_unread, pin_message, remove_failed_file, retry_upload, send, send_files, start_reply, toggle_important,
-    toggle_reaction, typing, upload_progress,
+    KeptUnread, Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
+    forget_outgoing, forward, has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send,
+    start_reply, toggle_important, toggle_reaction, typing, upload_progress,
+};
+pub use nav::{
+    Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
+    keep_search, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot, unmeasured,
+    visible_thread,
 };
 pub use people::{expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
 pub use plugins::{
@@ -39,7 +47,9 @@ pub use plugins::{
     take_outgoing, with_offer,
 };
 pub use session::{apply_boot, install_update, sign_out, subscribe};
-pub use sidebar::{change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star};
+pub use sidebar::{
+    add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
+};
 pub use snapshot::add_channel;
 pub use thread_check::check_thread;
 // Only the demo (`app::show_demo`) loads the followed threads from outside.
@@ -58,9 +68,26 @@ pub fn failed(c: Ctx, what: &str, e: impl std::fmt::Display) {
     report(c, format!("{what}: {}", in_own_words(&e.to_string())));
 }
 
+/// Stored in place of a missing acknowledgement, translated when displayed.
+const DELIVERY_UNKNOWN: &str = "delivery unconfirmed";
+
 /// A failure the backend names with a known phrase (see `mostik_ipc::cmd`), in the words of the
 /// interface; any other as it came.
 pub fn in_own_words(why: &str) -> String {
+    if why == mostik_ipc::cmd::RECONNECTING {
+        return crate::i18n::tr().offline.to_owned();
+    }
+    if why == DELIVERY_UNKNOWN {
+        return crate::i18n::tr().delivery_unknown.to_owned();
+    }
+    if let Some((prefix, reply)) = why.rsplit_once("bad server response: ")
+        && let Some(method) = reply.strip_suffix(": answer too large")
+    {
+        return format!("{prefix}{} ({method})", crate::i18n::tr().answer_too_large);
+    }
+    if why == mostik_ipc::cmd::INVALID_ORIGINAL {
+        return crate::i18n::tr().invalid_original.to_owned();
+    }
     if why == mostik_ipc::cmd::MESSAGE_TOO_LONG {
         return crate::i18n::tr().message_too_long.to_owned();
     }
@@ -69,6 +96,12 @@ pub fn in_own_words(why: &str) -> String {
     }
     if why == mostik_ipc::cmd::CALL_BUSY {
         return crate::i18n::tr().err_call_busy.to_owned();
+    }
+    if why == mostik_ipc::cmd::CALL_UNKNOWN {
+        return crate::i18n::tr().err_call_unknown.to_owned();
+    }
+    if why == mostik_ipc::cmd::CALL_NOT_MEMBER {
+        return crate::i18n::tr().err_call_not_member.to_owned();
     }
     why.to_owned()
 }
@@ -99,6 +132,17 @@ mod tests {
     use super::links::split_message_link;
     use super::snapshot::add_new;
     use super::*;
+
+    #[test]
+    fn oversized_answers_keep_the_method_and_optional_file_name() {
+        let reason = crate::i18n::tr().answer_too_large;
+        for prefix in ["", "report.pdf: "] {
+            assert_eq!(
+                in_own_words(&format!("{prefix}bad server response: get_buckets: answer too large")),
+                format!("{prefix}{reason} (get_buckets)")
+            );
+        }
+    }
 
     fn page(messages: Vec<Message>, oldest: Option<Timestamp>) -> bridge::HistoryPage {
         bridge::HistoryPage {
@@ -224,6 +268,52 @@ mod tests {
         // Read to the end: nothing is held apart any more.
         s.read_chat(&general);
         assert_eq!((ch(&s).seen_seq, ch(&s).uncounted.len()), (Some(10), 0));
+    }
+
+    /// A read marker that came before its message: the message is not unread when it comes.
+    #[test]
+    fn a_message_read_before_it_came_is_not_unread() {
+        let general = ChatId("general".into());
+        let numbered = |ts, seq_no| Message {
+            seq_no,
+            ..message(ts, "news")
+        };
+        let mut s = snapshot(vec![numbered(1100, 11)]);
+        s.read_chat(&general);
+        // Read on another device up to 12, which is not here yet.
+        assert!(s.read_chat_to(&general, 12, &[]));
+        assert!(add_new(&mut s, &numbered(1200, 12), false, None));
+        assert_eq!(counters(&s), (0, 0));
+        assert!(add_new(&mut s, &numbered(1300, 13), false, None));
+        assert_eq!(counters(&s), (1, 0));
+    }
+
+    /// A message found deleted by a page (deleted while offline) leaves the count once, though the
+    /// older unread ones are not loaded and the count cannot be made afresh.
+    #[test]
+    fn a_message_found_deleted_leaves_the_count_once() {
+        let general = ChatId("general".into());
+        let numbered = |ts, seq_no, text| Message {
+            seq_no,
+            ..message(ts, text)
+        };
+        let gone = numbered(2500, 25, "@all gone");
+        let mut s = snapshot(vec![numbered(2400, 24, "a"), numbered(2600, 26, "b")]);
+        if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == general) {
+            (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq) = (16, 1, 26, Some(10));
+        }
+        snapshot::deleted_unseen(&mut s, &gone);
+        assert_eq!(counters(&s), (15, 0));
+        snapshot::deleted_unseen(&mut s, &gone);
+        assert_eq!(counters(&s), (15, 0));
+        // A read one, or the user's own, never counted.
+        snapshot::deleted_unseen(&mut s, &numbered(900, 9, "old"));
+        let mine = Message {
+            author: s.me.clone(),
+            ..numbered(2700, 27, "mine")
+        };
+        snapshot::deleted_unseen(&mut s, &mine);
+        assert_eq!(counters(&s), (15, 0));
     }
 
     #[test]

@@ -2,12 +2,15 @@
 //!
 //! Supports the same as the Messenger: `**bold**`, `__italic__`, `~~strike~~`,
 //! `++underline++`, `` `code` ``, `[text](url)` links and bare `http(s)://…` links,
-//! code blocks between ```` ``` ```` lines. Nesting is not supported.
+//! code blocks between ```` ``` ```` lines. Only mentions are shown inside other markup.
 //! Mentions: `@<guid>` for people, as Telemost writes them (shown by name), and by known names:
 //! `@First Last` for people (how older Mostik versions wrote them), `@<name>` for public group
 //! chats (a group mention, like user groups in Slack) and `@all` for everyone in the chat.
 
 use std::ops::Range;
+
+use unicode_normalization::UnicodeNormalization;
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
@@ -270,7 +273,71 @@ fn starts_ci(s: &str, prefix: &str) -> bool {
 
 /// What a safe address must not have.
 fn hides(c: char) -> bool {
-    c.is_whitespace() || c.is_control()
+    c.is_whitespace() || crate::is_hidden_control(c)
+}
+
+/// Hosts of the Telemost meeting pages.
+pub const MEETING_HOSTS: [&str; 2] = ["telemost.360.yandex.ru", "telemost.yandex.ru"];
+
+/// Whether the link is a Telemost meeting, including bare `/private-join/` pages.
+pub fn is_meeting_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| MEETING_HOSTS.contains(&h))
+            && ["/j/", "/private-join/"]
+                .iter()
+                .any(|p| u.path().strip_prefix(p).is_some_and(|id| !id.is_empty()))
+    })
+}
+
+/// The destination to show when a caption may misrepresent the link.
+pub fn mismatched_link_destination(caption: &str, target: &str) -> Option<String> {
+    let bidi = caption.chars().any(crate::is_bidi_control);
+    if !bidi && caption == target {
+        return None;
+    }
+
+    let text: String = caption.nfkc().flat_map(char::to_lowercase).collect();
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || ".,;!?<>(){}\"'`*_~«»“”‘’".contains(c));
+    let matches = |s: &str| text == s || trimmed == s;
+    let address = target.to_lowercase();
+    if let Some(recipient) = address.strip_prefix("mailto:") {
+        return (bidi || !(matches(&address) || matches(recipient))).then(|| target.to_owned());
+    }
+
+    // Test the original characters: NFKC can turn a symbol into a plain letter or digit.
+    if !bidi && caption.chars().all(plain_caption_char) {
+        return None;
+    }
+
+    let url = Url::parse(target).ok();
+    let host = url.as_ref().and_then(Url::host_str);
+    let root = url
+        .as_ref()
+        .is_some_and(|u| u.path() == "/" && u.query().is_none() && u.fragment().is_none());
+    let matches_url = |s: &str| {
+        matches(s)
+            || root
+                && [text.as_str(), trimmed]
+                    .into_iter()
+                    .any(|c| c.strip_suffix('/').unwrap_or(c) == s.strip_suffix('/').unwrap_or(s))
+    };
+    if !bidi
+        && (matches_url(&address)
+            || address.split_once("://").is_some_and(|(_, rest)| matches_url(rest))
+            || host.is_some_and(|h| matches_url(h) || matches_url(&format!("www.{h}"))))
+    {
+        return None;
+    }
+    Some(host.unwrap_or(target).to_owned())
+}
+
+fn plain_caption_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_alphanumeric()
+        || (c.is_ascii_punctuation() && !"./\\:@".contains(c))
+        || (matches!(c, '\u{0400}'..='\u{04ff}' | '\u{0080}'..='\u{00ff}') && c.is_alphabetic())
+        || "«»—–…„“”‘’№‑".contains(c)
 }
 
 /// A `[caption](address)` link in the text of the message field, in bytes of that text.
@@ -517,7 +584,7 @@ impl<'a> Scan<'a> {
             bracket: Next::new(Pattern::Str("[")),
             line: Next::new(Pattern::Str("\n")),
             hidden: Next::new(Pattern::Char(hides)),
-            url_end: Next::new(Pattern::Char(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"'))),
+            url_end: Next::new(Pattern::Char(|c| hides(c) || matches!(c, '<' | '>' | '"'))),
             fence_close: Next::new(Pattern::Str("```")),
             fence: Next::new(Pattern::Str("```")),
             fence_after: Next::new(Pattern::Str("```")),
@@ -590,7 +657,7 @@ impl<'a> Scan<'a> {
         })
     }
 
-    /// A bare `http(s)://…` address up to whitespace (or a code block, in the field); punctuation
+    /// A bare `http(s)://…` address up to a separator (or a code block, in the field); punctuation
     /// at its end and a `)` that closes nothing in it are not part of it.
     fn url_at(&mut self, i: usize) -> Option<Found> {
         let text = self.text;
@@ -650,20 +717,52 @@ impl<'a> Scan<'a> {
 
 /// Splits a text block into inline spans; `who` is what can be mentioned.
 pub fn parse_inline(text: &str, who: &Mentionable) -> Vec<Inline> {
-    let mut scan = Scan::new(text, false);
     let mut out = Vec::new();
+    read_inline(text, who, false, &mut out);
+    out
+}
+
+/// Splits out mentions in a formatted span or link caption, keeping the other markup as written.
+pub fn parse_nested_mentions(text: &str, who: &Mentionable) -> Vec<Inline> {
+    let mut out = Vec::new();
+    read_inline(text, who, true, &mut out);
+    out
+}
+
+fn read_inline(text: &str, who: &Mentionable, mentions_only: bool, out: &mut Vec<Inline>) {
+    let mut scan = Scan::new(text, false);
     let mut plain = String::new();
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
         let word_start = plain.chars().next_back().is_none_or(|c| !c.is_alphanumeric());
         if let Some(found) = scan.inline_at(i, word_start) {
-            flush(&mut out, &mut plain);
-            let inner = text[i + found.open..i + found.open + found.inner].to_owned();
+            flush(out, &mut plain);
+            let start = i + found.open;
+            let end = start + found.inner;
+            let inner = &text[start..end];
+            let close = &text[end..i + found.len()];
+            if mentions_only {
+                let nested = match found.kind {
+                    Mark::Bold | Mark::Italic | Mark::Strike | Mark::Underline => true,
+                    Mark::Link => closing_address(close) != Some(inner),
+                    _ => false,
+                };
+                if nested {
+                    out.push(Inline::Text(text[i..start].to_owned()));
+                    read_inline(inner, who, true, out);
+                    out.push(Inline::Text(close.to_owned()));
+                } else {
+                    out.push(Inline::Text(text[i..i + found.len()].to_owned()));
+                }
+                i += found.len();
+                continue;
+            }
+            let inner = inner.to_owned();
             out.push(match found.kind {
                 Mark::Link => Inline::Link {
                     text: inner,
-                    url: link_target(&text[i + found.open + found.inner + 2..i + found.len() - 1]).to_owned(),
+                    url: closing_address(close).expect("link closing markers").to_owned(),
                 },
                 Mark::Url => Inline::Link {
                     text: inner.clone(),
@@ -681,7 +780,7 @@ pub fn parse_inline(text: &str, who: &Mentionable) -> Vec<Inline> {
             && let Some(after) = rest.strip_prefix('@')
             && let Some((span, len)) = who.find(after)
         {
-            flush(&mut out, &mut plain);
+            flush(out, &mut plain);
             out.push(span);
             i += 1 + len;
             continue;
@@ -690,8 +789,7 @@ pub fn parse_inline(text: &str, who: &Mentionable) -> Vec<Inline> {
         plain.push(ch);
         i += ch.len_utf8();
     }
-    flush(&mut out, &mut plain);
-    out
+    flush(out, &mut plain);
 }
 
 /// A piece of the message field's text, for showing markup as it will look while keeping the
@@ -808,14 +906,11 @@ pub fn mentions_me(text: &str, who: &Mentionable, me: Me) -> bool {
 }
 
 fn inline_mentions(text: &str, who: &Mentionable, me: Me) -> bool {
-    parse_inline(text, who).iter().any(|p| match p {
+    parse_nested_mentions(text, who).iter().any(|p| match p {
         Inline::Mention(n) => !me.name.is_empty() && n == me.name,
         Inline::UserMention { id, .. } => !me.id.is_empty() && id == me.id,
         Inline::ChannelMention(_) | Inline::MentionAll => true,
-        Inline::Bold(t) | Inline::Italic(t) | Inline::Strike(t) | Inline::Underline(t) => inline_mentions(t, who, me),
-        // A bare link is its own caption: parsing that again gives the same link, forever.
-        Inline::Link { text, url } => text != url && inline_mentions(text, who, me),
-        Inline::Text(_) | Inline::Code(_) => false,
+        _ => false,
     })
 }
 
@@ -1064,6 +1159,276 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parsed_links_keep_hidden_characters_out_of_targets() {
+        for separator in [
+            ' ', '\u{7}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200b}', '\u{feff}',
+        ] {
+            let prefix = "https://example.org/a";
+            let unsafe_url = format!("{prefix}{separator}b");
+            assert!(!safe_url(&unsafe_url), "{unsafe_url:?}");
+            assert_eq!(
+                parse_inline(&unsafe_url, &NONE),
+                vec![
+                    Link {
+                        text: prefix.into(),
+                        url: prefix.into()
+                    },
+                    t(&format!("{separator}b"))
+                ]
+            );
+            let captioned = format!("[title]({unsafe_url})");
+            let links = parse_inline(&captioned, &NONE);
+            for span in links {
+                if let Link { text, url } = span {
+                    assert_eq!(text, url, "{captioned:?}");
+                    assert!(safe_url(&url), "{url:?}");
+                }
+            }
+            assert!(link_at(&captioned, 2, 2).is_none());
+        }
+        for message in [
+            "http://example.org and HTTPS://example.org/a(b).",
+            "[docs](https://example.org/a \"title\") [mail](mailto:a@example.org)",
+            "[not a link](javascript:alert(1))",
+        ] {
+            for span in parse_inline(message, &NONE) {
+                if let Link { url, .. } = span {
+                    assert!(safe_url(&url), "{url:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn url_like_captions_disclose_the_destination() {
+        let target = "https://evil.example/x";
+        for caption in [
+            "https://passport.yandex.ru/auth",
+            "passport.yandex.ru",
+            "//passport.yandex.ru/path",
+            "passport.yandex.ru:443/auth",
+            "https://passport.yandex.ru/\u{202e}a",
+            "<https://passport.yandex.ru/auth>",
+            "\"https://passport.yandex.ru/auth\"",
+            "→https://passport.yandex.ru/auth",
+            "✦https://passport.yandex.ru/auth",
+            "**https://passport.yandex.ru/auth**",
+            "https://passport.yandex.ru:99999/auth",
+            "https://passport.yandex.ru/auth войти",
+            "Login: https://passport.yandex.ru/auth",
+            "Login: (passport.yandex.ru/auth)",
+            "https://evil.example and https://passport.yandex.ru/auth",
+            "\u{202e}htua/ur.xednay.tropssap//:sptth",
+            "https://evil.example/\u{2069}a",
+            "passport.yandex.ru\u{200d}",
+            "passport.yan\u{200c}dex.ru",
+            "passport.yandex.ru…",
+            "passport.yandex.ru|",
+            "|passport.yandex.ru",
+            "passport.yandex.ru@",
+            "Login:passport.yandex.ru",
+            "Вход:passport.yandex.ru/auth",
+            "https：//passport.yandex.ru/auth",
+            "https：／／passport．yandex．ru/auth",
+            "passport.yandex.ru:https://evil.example",
+            "https:/passport.yandex.ru",
+            "https:\\passport.yandex.ru",
+            "/passport.yandex.ru",
+            "Вход/passport.yandex.ru",
+            "http//passport.yandex.ru",
+            "https∶//passport.yandex.ru/auth",
+            "passportꓸyandexꓸru",
+            "httpsꓽ╱╱passportꓸyandexꓸru╱auth",
+            "gosuslugi.xn--p1ai",
+            "passport.yandex.ru-",
+            "passport.yandex.ru1",
+            "maib.md/login",
+            "nbs.rs/auth",
+            "passport。yandex。ru",
+            "Вход∕passport",
+            "Вход∖passport",
+            "support＠bank",
+            "xn--.ru",
+            "192.0.2.1",
+            "[2001:db8::1]:8080",
+            "https://EVIL.example/another-path",
+            "Login: \"https://evil.example/auth\"",
+            "Login:\tevil.example/auth",
+            "evil.example/manual.example",
+            "evil.example@",
+            "evil.example\u{200d}",
+            "\u{202e}evil.example",
+        ] {
+            assert_eq!(
+                mismatched_link_destination(caption, target).as_deref(),
+                Some("evil.example"),
+                "{caption:?}"
+            );
+        }
+        for caption in [
+            "report",
+            "read the report",
+            "«Подробнее…» — это ответ № 1",
+            "Café „résumé“ ‘été’ – prêt‑à‑porter!",
+            "https://EVIL.example/X",
+            "evil.example/x",
+            "evil.example",
+            "WWW.EVIL.EXAMPLE",
+            " «ＥＶＩＬ．ＥＸＡＭＰＬＥ» ",
+            "**https：／／ＥＶＩＬ．ＥＸＡＭＰＬＥ/x**",
+            "<evil.example/x>",
+            target,
+        ] {
+            assert_eq!(mismatched_link_destination(caption, target), None, "{caption}");
+        }
+        assert_eq!(
+            mismatched_link_destination("example.org", "https://example.org@evil.example/a").as_deref(),
+            Some("evil.example")
+        );
+    }
+
+    #[test]
+    fn mailto_captions_need_an_exact_match_without_bidi() {
+        let target = "mailto:a@b.ru";
+        for caption in ["a@b.ru", "A@B.ru", "Mailto:A@B.RU", "«A＠B.ru»"] {
+            assert_eq!(mismatched_link_destination(caption, target), None, "{caption}");
+        }
+        for caption in [
+            "Email support",
+            "Support",
+            "Email A＠B.ru.",
+            "Email: (A@B.ru)",
+            "Support at B.ru",
+            "a@other.ru",
+            "mailto:b@b.ru",
+            "bank.example",
+            "\u{202e}moc.knab.a",
+            "A@B.ru\u{2069}",
+        ] {
+            assert_eq!(
+                mismatched_link_destination(caption, target).as_deref(),
+                Some(target),
+                "{caption:?}"
+            );
+        }
+        let target = "MAILTO:a@b.ru?subject=Hello";
+        assert_eq!(mismatched_link_destination("A@B.RU?subject=hello", target), None);
+        assert_eq!(mismatched_link_destination("a@b.ru", target).as_deref(), Some(target));
+    }
+
+    #[test]
+    fn punctuation_in_ordinary_labels_also_discloses_the_destination() {
+        let target = "https://evil.example/manual";
+        for caption in [
+            "и т.д.",
+            "т.е. тут",
+            "Node.js docs",
+            "Открыть report.pdf",
+            "Read README.MD",
+            "v1.2.3",
+            "1.5",
+            "www.node.js docs",
+            "https://node.js docs",
+            "//node.js docs",
+        ] {
+            assert_eq!(
+                mismatched_link_destination(caption, target).as_deref(),
+                Some("evil.example"),
+                "{caption}"
+            );
+        }
+        assert_eq!(mismatched_link_destination("10536", target), None);
+    }
+
+    #[test]
+    fn characters_outside_the_caption_allowlist_disclose_the_host() {
+        let target = "https://evil.example/x";
+        for separator in [
+            '\u{0701}',
+            '\u{0702}',
+            '\u{2e31}',
+            '\u{2e33}',
+            '\u{a78f}',
+            '\u{a60e}',
+            '\u{10a50}',
+            '\u{1d16d}',
+            '\u{0660}',
+            '\u{06f0}',
+            '\u{06d4}',
+            '\u{2022}',
+            '\u{30fb}',
+            '\u{ff65}',
+            '\u{02f8}',
+            '\u{05c3}',
+            '\u{0703}',
+            '\u{16ec}',
+            '\u{1803}',
+            '\u{27cb}',
+            '\u{2cc6}',
+            '\u{1735}',
+            '\u{3033}',
+            '\u{31d3}',
+            '\u{2572}',
+            '\u{27cd}',
+            '\u{29f9}',
+            '０',
+            'ⓐ',
+            '★',
+        ] {
+            let caption = format!("passport{separator}yandex{separator}ru");
+            assert_eq!(
+                mismatched_link_destination(&caption, target).as_deref(),
+                Some("evil.example"),
+                "{caption}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_matches_preserve_address_punctuation() {
+        let target = "https://my_site.example.com/";
+        for caption in [
+            "my_site.example.com",
+            "my_site.example.com/",
+            "(https://MY_SITE.example.com/)",
+            "https://my_site.example.com",
+        ] {
+            assert_eq!(mismatched_link_destination(caption, target), None, "{caption}");
+        }
+        for target in ["https://example.com", "https://example.com/"] {
+            for caption in ["https://example.com", "https://example.com/", "example.com/"] {
+                assert_eq!(
+                    mismatched_link_destination(caption, target),
+                    None,
+                    "{caption} over {target}"
+                );
+            }
+            assert_eq!(
+                mismatched_link_destination("https://example.com//", target).as_deref(),
+                Some("example.com")
+            );
+        }
+        for (caption, target) in [
+            ("https://example.com/x", "https://example.com/x/"),
+            ("https://example.com?x=1", "https://example.com/?x=1"),
+            ("https://example.com#x", "https://example.com/#x"),
+        ] {
+            assert_eq!(
+                mismatched_link_destination(caption, target).as_deref(),
+                Some("example.com")
+            );
+        }
+        assert_eq!(
+            mismatched_link_destination("[2001:DB8::1]", "https://[2001:db8::1]/a"),
+            None
+        );
+        assert_eq!(
+            mismatched_link_destination("www.example.com.", "https://example.com./a"),
+            None
+        );
+    }
+
     use super::Inline::*;
     use super::*;
 
@@ -1104,6 +1469,26 @@ mod tests {
         assert!(mentions_me("@all https://example.org", &who, me("Ivan Petrov")));
         assert!(!mentions_me("`@all` in code", &who, me("Ivan Petrov")));
         assert!(!mentions_me("```\n@all\n```", &who, me("Ivan Petrov")));
+    }
+
+    #[test]
+    fn nested_mentions_keep_other_markup_as_written() {
+        assert_eq!(
+            parse_nested_mentions("__@all__ `@all` https://example.org/@all", &NONE),
+            vec![
+                t("__"),
+                MentionAll,
+                t("__"),
+                t(" "),
+                t("`@all`"),
+                t(" "),
+                t("https://example.org/@all")
+            ]
+        );
+        assert_eq!(
+            parse_nested_mentions("[@all](https://example.org/@all)", &NONE),
+            vec![t("["), MentionAll, t("](https://example.org/@all)")]
+        );
     }
 
     const NONE: Mentionable = Mentionable {

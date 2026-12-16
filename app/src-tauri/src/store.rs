@@ -228,9 +228,15 @@ fn load_from(service: &str) -> Option<CookieJar> {
             Err(_) => return None,
         }
     }
-    serde_json::from_str::<CookieJar>(&secret)
+    decode_session(&secret)
+}
+
+/// Keep an expired session distinct from a missing one. Startup and reconnect both
+/// need to report expiry through the same path as a refusal from Telemost.
+fn decode_session(secret: &str) -> Option<CookieJar> {
+    serde_json::from_str::<CookieJar>(secret)
         .ok()
-        .filter(CookieJar::has_session)
+        .filter(|jar| jar.cookies.iter().any(|c| c.is_session()))
 }
 
 fn save_to(service: &str, jar: &CookieJar) -> Result<(), String> {
@@ -275,6 +281,18 @@ fn split(s: &str, max: usize) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expired_saved_session_is_still_loaded() {
+        let jar = decode_session(r#"{"cookies":[{"name":"Session_id","value":"s","domain":"yandex.ru","expires":1}]}"#)
+            .unwrap();
+        assert!(!jar.has_session());
+        assert_eq!(jar.header_for("telemost.360.yandex.ru", "/"), "");
+        assert!(decode_session(r#"{"cookies":[]}"#).is_none());
+        assert!(
+            decode_session(r#"{"cookies":[{"name":"Session_id","value":"noauth:1","domain":"yandex.ru"}]}"#).is_none()
+        );
+    }
 
     #[test]
     fn split_keeps_parts_within_the_limit() {
@@ -330,6 +348,8 @@ mod tests {
                     },
                     value: "v".repeat(200),
                     domain: ".yandex.ru".into(),
+                    host_only: false,
+                    ..Default::default()
                 })
                 .collect(),
         };

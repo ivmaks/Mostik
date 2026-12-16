@@ -248,20 +248,17 @@ pub fn edit_text(chat_id: &str, ts: u64, payload_id: &str, text: &str) -> Value 
 /// Edit of a message with more than text (a gallery, a file, forwarded messages): the whole
 /// original `Plain` with the new text, as the web client sends it. A `Plain` with only `Text`
 /// would turn such a message into plain text and drop its images and files.
-pub fn edit_whole(original: &Value, chat_id: &str, ts: u64, text: &str) -> Value {
-    let mut plain = original.clone();
-    if !plain.is_object() {
-        plain = json!({});
-    }
+pub fn edit_whole(original: &Value, chat_id: &str, ts: u64, text: &str) -> Option<Value> {
+    let mut plain = Value::Object(original.as_object()?.clone());
     plain["ChatId"] = json!(chat_id);
     plain["Timestamp"] = json!(ts);
-    if plain.get("Gallery").is_some() {
-        plain["Gallery"]["Text"] = json!(text);
+    if let Some(gallery) = plain.get_mut("Gallery") {
+        gallery.as_object_mut()?.insert("Text".into(), json!(text));
     } else {
         plain["Text"] = json!({ "MessageText": text });
     }
     mention(&mut plain, text);
-    json!({ "Plain": plain })
+    Some(json!({ "Plain": plain }))
 }
 
 /// `FileInfo` of an uploaded file: `file_id` is what the upload returned.
@@ -317,9 +314,23 @@ pub fn end_ringing(ringing_id: &str, reason: EndRinging) -> Value {
         "EndRinging": { "Reason": reason as u8, "SupportedFeatures": [0] } } })
 }
 
+/// Parameters of `end_personal_meeting`: the user hangs up a call with a person, which ends it for
+/// everyone in it. `meeting` is the meeting's number or link; the number goes out either way (#89).
+pub fn end_personal_meeting(meeting: &str) -> Value {
+    json!({ "meeting_id": crate::convert::meeting_id(meeting), "action": "user" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The request names the meeting the same way whether Telemost gave its number or its link.
+    #[test]
+    fn hanging_up_names_the_meeting_by_its_number() {
+        let ended = json!({ "meeting_id": "42", "action": "user" });
+        assert_eq!(end_personal_meeting("42"), ended);
+        assert_eq!(end_personal_meeting("https://telemost.360.yandex.ru/j/42"), ended);
+    }
 
     #[test]
     fn list_reactions_pages_back_from_the_last_one() {
@@ -449,7 +460,7 @@ mod tests {
         );
         assert_eq!(quote["Plain"]["ForwardedMessageRefs"][0]["ChatId"], "100/0/u_1");
         // Editing a reply resends the whole message: the reference and the quote stay.
-        let edit = edit_whole(&quote["Plain"], "100/0/u_1", 7, "edited");
+        let edit = edit_whole(&quote["Plain"], "100/0/u_1", 7, "edited").unwrap();
         assert_eq!(
             edit["Plain"]["ForwardedMessageStyles"],
             quote["Plain"]["ForwardedMessageStyles"]
@@ -458,6 +469,14 @@ mod tests {
             edit["Plain"]["ForwardedMessageRefs"],
             quote["Plain"]["ForwardedMessageRefs"]
         );
+    }
+
+    #[test]
+    fn whole_edit_refuses_malformed_messages() {
+        for invalid in [json!("x"), json!(1), json!([]), Value::Null] {
+            assert!(edit_whole(&invalid, "c", 1, "new").is_none());
+            assert!(edit_whole(&json!({"Gallery": invalid}), "c", 1, "new").is_none());
+        }
     }
 
     #[test]
@@ -472,14 +491,14 @@ mod tests {
         );
         let gallery = json!({"ChatId": "c", "PayloadId": "p", "Gallery": {"Items": items, "Text": "old"},
             "MentionedUserIds": ["gone"]});
-        let edit = edit_whole(&gallery, "c", 42, "new");
+        let edit = edit_whole(&gallery, "c", 42, "new").unwrap();
         assert_eq!(
             edit,
             json!({"Plain": {"ChatId": "c", "PayloadId": "p", "Timestamp": 42, "Gallery": {"Items": items, "Text": "new"}}})
         );
         let id = "aaaa0001-0000-4000-8000-000000000001";
         let forward = json!({"ChatId": "c", "ForwardedMessages": [{"x": 1}], "Text": {"MessageText": "old"}});
-        let edit = edit_whole(&forward, "c", 7, &format!("@{id}"));
+        let edit = edit_whole(&forward, "c", 7, &format!("@{id}")).unwrap();
         assert_eq!(edit["Plain"]["ForwardedMessages"], json!([{"x": 1}]));
         assert_eq!(edit["Plain"]["Text"]["MessageText"], format!("@{id}"));
         assert_eq!(edit["Plain"]["MentionedUserIds"], json!([id]));

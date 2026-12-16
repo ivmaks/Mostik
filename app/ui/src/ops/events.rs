@@ -6,6 +6,7 @@ use mostik_core::*;
 use crate::app::Ctx;
 use crate::bridge::LiveEvent;
 
+use super::call_activity::{observe_meeting, observe_notes};
 use super::chats::{drop_chat, forget_fresh, peer_seen};
 use super::messages::set_pinned;
 use super::people::{LAST_HEARTBEAT, apply_presence};
@@ -49,18 +50,34 @@ pub(super) fn apply_held_roles(chats: &mut [Chat]) {
     });
 }
 
+/// The user's own read marker of chat `chat` up to number `seq` (0: it did not say): the chat is
+/// read up to it, unless the user keeps it unread (`kept`, see `Ctx::kept_unread`). `deleted` are
+/// the numbers of the chat's deleted messages. Returns whether the snapshot changed.
+pub(super) fn own_seen(s: &mut Snapshot, kept: &super::KeptUnread, chat: &ChatId, seq: u64, deleted: &[u64]) -> bool {
+    !kept.contains_key(chat) && s.read_chat_to(chat, seq, deleted)
+}
+
 pub fn handle_event(c: Ctx, ev: LiveEvent) {
     match ev {
         LiveEvent::Upsert {
             message,
             author,
             mentioned,
+            payload_id,
             ..
         } => {
             if !mentioned.is_empty() {
                 c.snap.update(|s| s.learn_users(mentioned));
             }
-            let message = c.meetings.with_untracked(|m| with_call_length(*message, m));
+            observe_notes(c, std::slice::from_ref(&message), true);
+            let message = c.call_activity.with_untracked(|calls| {
+                let meeting = calls.get(&message.chat_id).and_then(|call| call.meeting());
+                with_call_length(*message, meeting)
+            });
+            if let Some(payload) = payload_id {
+                let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
+                super::messages::acknowledge(c, &key, &payload);
+            }
             upsert(c, message, author)
         }
         LiveEvent::Deleted {
@@ -90,15 +107,26 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 c.older_changed.set(Some((chat_id, ts)));
             }
         }
-        LiveEvent::ThreadSeen { chat_id, parent } => c.threads.update(|list| {
+        LiveEvent::ThreadSeen {
+            chat_id,
+            parent,
+            seq_no,
+            ..
+        } => c.threads.update(|list| {
             if let Some(t) = list
                 .iter_mut()
                 .find(|t| t.parent.chat_id == chat_id && t.parent.ts == parent)
             {
-                t.read();
+                t.read_to(seq_no);
             }
         }),
-        LiveEvent::Seen { chat_id } => c.snap.update(|s| s.read_chat(&chat_id)),
+        LiveEvent::Seen { chat_id, seq_no, .. } => {
+            let deleted = super::snapshot::deleted_of(&chat_id);
+            c.kept_unread.with_untracked(|kept| {
+                c.snap
+                    .try_maybe_update(|s| (own_seen(s, kept, &chat_id, seq_no, &deleted), ()));
+            });
+        }
         LiveEvent::PeerSeen {
             chat_id,
             user,
@@ -144,8 +172,6 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
         LiveEvent::Connection { online } => {
             if !online {
                 forget_fresh();
-                // Telemost reports a call when it changes: one going on may change unseen now.
-                c.meetings.update(|m| m.retain(|_, m| m.ended));
             }
             c.online.set(online)
         }
@@ -165,7 +191,12 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 None => hold_role(chat_id, role),
             })
         }
-        LiveEvent::ChatRemoved { chat_id } => drop_chat(c, &chat_id),
+        LiveEvent::ChatRemoved { chat_id } => {
+            c.call_activity.update(|calls| {
+                calls.remove(&chat_id);
+            });
+            drop_chat(c, &chat_id);
+        }
         LiveEvent::ChatChanged {
             chat_id,
             name,
@@ -208,9 +239,7 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 c.snap.update(|s| apply_starred(s, chats));
             }
         }
-        LiveEvent::Meeting(m) => c.meetings.update(|list| {
-            list.insert(m.chat_id.clone(), m);
-        }),
+        LiveEvent::Meeting(m) => observe_meeting(c, m),
         LiveEvent::Paused { pause } => {
             if c.snap.with_untracked(|s| s.paused != pause) {
                 c.snap.update(|s| s.paused = pause);

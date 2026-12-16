@@ -11,7 +11,7 @@ use super::threads::track_thread;
 
 /// Inserts or replaces a message; keeps the thread and unread counters up to date.
 pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
-    let open_thread = c.thread.get_untracked();
+    let open_thread = super::nav::visible_thread(c);
     let viewing = reading(c, &m.chat_id);
     let start = loaded_from(&m);
     let mut shown = true;
@@ -83,7 +83,8 @@ fn is_loaded(c: Ctx, chat: &ChatId, ts: Timestamp) -> bool {
 }
 
 /// Adds message `m`, not loaded so far, and keeps the counters: an unread message from someone
-/// else in a chat the user is not `viewing` adds to the chat's unread and mentions, a reply to
+/// else in a chat the user is not `viewing`, past the read position ([`past_seen`]), adds to the
+/// chat's unread and mentions, a reply to
 /// its thread's replies. Telemost pushes an edit as an ordinary message, so an edit counts
 /// nowhere, and a message older than the loaded part of its chat or thread (which starts at
 /// `start` when known) stays out of the feed. Returns whether the message was added.
@@ -100,7 +101,9 @@ pub(super) fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Optio
     let mine = m.author == s.me;
     // Only an unread feed message from someone else can add a mention. A ringing call is not
     // a message: Telemost counts only the note that the call ended.
-    let counts = !mine && !viewing && !m.edited && m.thread_parent.is_none() && !m.is_ringing();
+    let seen = s.chat(&m.chat_id).and_then(|ch| ch.seen_seq);
+    let counts =
+        !mine && !viewing && !m.edited && m.thread_parent.is_none() && !m.is_ringing() && past_seen(seen, m.seq_no);
     let mentioned = counts && s.mentions_me(&m.text);
     if let Some(parent) = m.thread_parent {
         if !m.edited
@@ -147,14 +150,15 @@ pub(super) fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Optio
     true
 }
 
-/// Whether chat `id` is in front of the user, so what comes in it is read: it is open and not
-/// covered by a page of the Home view, the user has not marked it unread while in it, its feed
-/// shows the latest messages rather than a date jumped to, and the window is in sight
+/// Whether chat `id` is in front of the user, so what comes in it is read: it is open and its
+/// messages are on screen ([`super::chats::Front`]: no page of the Home view over it, not "Files" or
+/// "Pinned", no thread or profile over the whole column), the user has not marked it unread while in
+/// it, its feed shows the latest messages rather than a date jumped to, and the window is in sight
 /// ([`in_sight`]).
 pub(super) fn reading(c: Ctx, id: &ChatId) -> bool {
     c.current.with_untracked(|cur| cur == id)
-        && !c.view.get_untracked().is_home_page()
-        && c.hold_unread.with_untracked(|h| h.as_ref() != Some(id))
+        && super::chats::front(c).shown()
+        && !super::chats::kept_unread(c, id)
         && !super::dates::detached(c, id)
         && in_sight()
 }
@@ -208,6 +212,86 @@ pub fn add_channel(s: &mut Snapshot, mut chat: Chat) {
 /// Deletions [`remove`] remembers: the push of the user's own comes back within seconds.
 const DELETED_KEPT: usize = 100;
 
+/// How many numbers of deleted feed messages [`DELETED_SEQ`] keeps.
+const DELETED_SEQ_KEPT: usize = 500;
+
+thread_local! {
+    /// The sequence numbers of feed messages deleted this session, by chat: after a reconnection
+    /// they keep Telemost's count, which takes them in, from counting them again ([`recount_loaded`]),
+    /// and a read marker or a page from counting a copy of one.
+    static DELETED_SEQ: std::cell::RefCell<std::collections::VecDeque<(ChatId, u64)>> = Default::default();
+}
+
+/// Notes feed message `seq` of chat `chat` as deleted. Returns whether it is news.
+pub(super) fn note_deleted(chat: &ChatId, seq: u64) -> bool {
+    DELETED_SEQ.with_borrow_mut(|d| {
+        let key = (chat.clone(), seq);
+        if d.contains(&key) {
+            return false;
+        }
+        if d.len() >= DELETED_SEQ_KEPT {
+            d.pop_front();
+        }
+        d.push_back(key);
+        true
+    })
+}
+
+/// Feed message `m`, gone from the loaded ones, was deleted: noted, and the first time it is, an
+/// unread one leaves the counts ([`Snapshot::counted_unread`]), its mention too.
+pub(super) fn deleted_unseen(s: &mut Snapshot, m: &Message) {
+    if !note_deleted(&m.chat_id, m.seq_no) {
+        return;
+    }
+    let Some(ch) = s.chat(&m.chat_id) else {
+        return;
+    };
+    if !s.counted_unread(m, ch.unread, ch.seen_seq, &ch.uncounted) {
+        return;
+    }
+    let mentioned = s.mentions_me(&m.text);
+    if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
+        ch.unread = ch.unread.saturating_sub(1);
+        if mentioned {
+            ch.mentions = ch.mentions.saturating_sub(1);
+        }
+    }
+}
+
+/// The numbers of the feed messages of chat `chat` deleted this session.
+pub(super) fn deleted_of(chat: &ChatId) -> Vec<u64> {
+    DELETED_SEQ.with_borrow(|d| d.iter().filter(|(id, _)| id == chat).map(|(_, n)| *n).collect())
+}
+
+/// The unread count of chat `chat` from its loaded feed, if that has every message above the read
+/// position (see [`Snapshot::count_unread`]); `gone` are its deleted ones ([`deleted_of`]).
+pub(super) fn count_exactly(s: &mut Snapshot, chat: &ChatId, gone: &[u64]) {
+    if let Some(n) = s.count_unread(chat, gone).filter(|n| n.exact)
+        && let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat)
+    {
+        (ch.unread, ch.mentions) = (n.unread, n.mentions);
+    }
+}
+
+/// After a reconnection: Telemost's unread counts take in the messages deleted since they came,
+/// and say nothing of mentions. A chat whose loaded feed has every message above the read position
+/// counts them itself; another takes the deletions known off Telemost's count and keeps the
+/// mentions of the messages loaded (see [`Snapshot::count_unread`]).
+pub(super) fn recount_loaded(s: &mut Snapshot) {
+    let counts: Vec<(ChatId, UnreadCount)> = s
+        .chats
+        .iter()
+        .filter(|ch| ch.unread > 0)
+        .filter_map(|ch| s.count_unread(&ch.id, &deleted_of(&ch.id)).map(|n| (ch.id.clone(), n)))
+        .collect();
+    for (id, n) in counts {
+        if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == id) {
+            ch.unread = if n.exact { n.unread } else { ch.unread.min(n.unread) };
+            ch.mentions = n.mentions.min(ch.unread);
+        }
+    }
+}
+
 /// Removes a deleted message. A reply lowers its thread's reply count even when the replies
 /// are not loaded; a deleted parent takes its thread along, from the list and the thread pane.
 /// An unread one lowers the unread count of its chat or thread, and its mention the mentions.
@@ -248,6 +332,9 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
                         .map_or((0, None, vec![]), |ch| (ch.unread, ch.seen_seq, ch.uncounted.clone()));
                     let counted = s.among_unread(chat, None, ts, unread, seen, &uncounted);
                     let seq = m.seq_no;
+                    if seq > 0 {
+                        note_deleted(chat, seq);
+                    }
                     if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) {
                         if counted {
                             ch.unread = ch.unread.saturating_sub(1);
@@ -319,9 +406,10 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
         }
         None => list.retain(|t| !(&t.parent.chat_id == chat && t.parent.ts == ts)),
     });
-    if parent.is_none() && c.thread.get_untracked() == Some(ts) && c.current.with_untracked(|cur| cur == chat) {
-        c.thread.set(None);
+    if parent.is_none() {
+        super::nav::thread_gone(c, chat, ts);
     }
+    super::nav::message_gone(chat, ts);
 }
 
 /// A message Telemost sent again, with the thread details and the call length this session
@@ -348,8 +436,8 @@ pub(super) fn keep_known(mut m: Message, old: &[Message]) -> Message {
 
 /// The end of a group call with its length: Telemost reports the call ended, with its start,
 /// a moment before the end note comes, which does not say how long it went.
-pub(super) fn with_call_length(mut m: Message, meetings: &std::collections::HashMap<ChatId, Meeting>) -> Message {
-    let Some(meeting) = meetings.get(&m.chat_id).filter(|meeting| meeting.ended) else {
+pub(super) fn with_call_length(mut m: Message, meeting: Option<&Meeting>) -> Message {
+    let Some(meeting) = meeting.filter(|meeting| meeting.ended) else {
         return m;
     };
     let lasted = call_seconds(&m, Some(meeting.started));

@@ -81,33 +81,87 @@ pub fn id_pattern(id: &str) -> String {
 /// Whether `MOSTIK_PUSH_LOG=<file>` asks for a traffic log (protocol research only: the file
 /// holds message texts and names).
 pub fn traffic_logging() -> bool {
-    std::env::var_os("MOSTIK_PUSH_LOG").is_some()
+    traffic_file().is_some()
+}
+
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "traffic log permissions allow group or other access, use mode 0600",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+fn traffic_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = std::env::var_os("MOSTIK_PUSH_LOG")?;
+        open_log(path.as_ref())
+            .inspect_err(|e| eprintln!("MOSTIK_PUSH_LOG disabled: {e}"))
+            .ok()
+            .map(Mutex::new)
+    })
+    .as_ref()
 }
 
 /// Appends one record to the traffic log, with the time in ms; does nothing without the variable.
 pub fn traffic_log(mut record: Value) {
     use std::io::Write as _;
-    let Some(path) = std::env::var_os("MOSTIK_PUSH_LOG") else {
-        return;
-    };
+    let Some(log) = traffic_file() else { return };
     record["t"] = json!(crate::clock::now_ms());
-    // Several threads log at once: one lock and one write per line keep the lines whole.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let line = format!("{record}\n");
-    let _guard = LOCK.lock();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
+    if let Ok(mut file) = log.lock() {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
-/// Bytes as a hex string, for bodies that are not JSON.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// A short sample of a frame that could not be decoded.
+pub fn hex_sample(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut sample = String::new();
+    for byte in bytes.iter().take(256) {
+        let _ = write!(sample, "{byte:02x}");
+    }
+    sample
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_prefix_of_bad_frames_is_logged() {
+        assert_eq!(hex_sample(&[0, 0xab]), "00ab");
+        assert_eq!(hex_sample(&[255; 1024]), "ff".repeat(256));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traffic_logs_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = open_log(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        file.set_permissions(std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = open_log(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("0600"));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn shape_hides_values_and_merges_items() {

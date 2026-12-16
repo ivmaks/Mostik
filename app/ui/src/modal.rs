@@ -139,6 +139,9 @@ pub fn Modal(
     /// An alert dialog with this label, for a dialog that needs an answer.
     #[prop(optional)]
     alert: Option<&'static str>,
+    /// The panel itself can receive focus, without adding a tab stop.
+    #[prop(optional)]
+    focusable: bool,
     /// A dialog that comes by itself: it takes the focus and keeps it, and gives it back when it goes.
     #[prop(optional)]
     holds: bool,
@@ -170,7 +173,7 @@ pub fn Modal(
             }
         }>
             <div class=panel node_ref=root role=alert.map(|_| "alertdialog") aria-label=alert
-                tabindex=holds.then_some("-1") data-holds-focus=holds.then_some("")
+                tabindex=(focusable || holds).then_some("-1") data-holds-focus=holds.then_some("")
                 on:click=move |ev| {
                     // Not one that was on its way to something else as the dialog came.
                     if js_sys::Date::now() - shown > STILL.as_secs_f64() * 1000.0 {

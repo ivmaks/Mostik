@@ -238,6 +238,9 @@ async fn end_session(app: &AppHandle, state: &AppState) -> Option<Arc<Live>> {
     if let Ok(mut known) = state.known_files.lock() {
         known.clear();
     }
+    if let Ok(mut known) = state.known_calls.lock() {
+        known.clear();
+    }
     if let Ok(mut profiles) = state.profiles.lock() {
         *profiles = super::ProfileCache::default();
     }
@@ -505,7 +508,15 @@ async fn connect_probed(
     {
         known.note(&snapshot.me, &snapshot.messages);
     }
+    if let Ok((snapshot, _)) = &result {
+        super::calls::with_calls(state, generation, |known| known.adopt(&snapshot.me));
+        super::calls::note_calls(state, generation, &snapshot.me, &snapshot.messages, false);
+    }
     result
+}
+
+fn check_session(jar: &CookieJar) -> Result<(), ConnectError> {
+    jar.has_session().then_some(()).ok_or(ConnectError::Unauthorized)
 }
 
 async fn connect_inner(
@@ -515,6 +526,7 @@ async fn connect_inner(
     generation: u64,
     probe: &mut Value,
 ) -> Result<(Snapshot, Live), ConnectError> {
+    check_session(&jar)?;
     let ua = identity::user_agent(identity::BROWSER_UA);
     probe["cookies"] = json!(
         jar.cookies
@@ -683,11 +695,8 @@ async fn connect_inner(
         sh.service_chats = service_chats;
         sh.orgs = snapshot.organizations.iter().map(|o| o.id).collect();
         // Pushes that arrived while connecting may already be newer than the history.
-        for (chat, (ts, seq)) in last {
-            let entry = sh.last.entry(chat).or_default();
-            if ts > entry.0 {
-                *entry = (ts, seq.max(entry.1));
-            }
+        for (chat, at) in last {
+            sh.advance_last(chat, at);
         }
         for ch in &snapshot.chats {
             if ch.muted {
@@ -753,6 +762,18 @@ async fn connect_inner(
 mod tests {
     use super::reconnect_pause;
     use std::time::Duration;
+
+    #[test]
+    fn expiry_before_reconnect_is_an_authentication_failure() {
+        let mut jar = super::CookieJar::default();
+        jar.set_cookie("yandex.ru", "/", "Session_id=s; Domain=yandex.ru; Secure; HttpOnly");
+        assert!(super::check_session(&jar).is_ok());
+        jar.cookies[0].expires = Some(1);
+        assert!(matches!(
+            super::check_session(&jar),
+            Err(super::ConnectError::Unauthorized)
+        ));
+    }
 
     #[test]
     fn reconnect_pauses_grow_with_jitter() {

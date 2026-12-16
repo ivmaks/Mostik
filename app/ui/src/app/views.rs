@@ -16,7 +16,7 @@ use crate::{bridge, ops, time};
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, place_title, status_badge};
 use super::composer::Composer;
 use super::drafts::{self, DraftKey};
-use super::feed::{Feed, call_title, chat_note_text};
+use super::feed::{Feed, call_title, chat_note_text, first_row_from, row_offset, top_row};
 use super::message::{MessageRow, Outbox, message_preview};
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
 use super::text::render_text;
@@ -50,17 +50,78 @@ pub(super) fn ThreadPane() -> impl IntoView {
             .unwrap_or_default()
     });
     let (pane, body) = (NodeRef::<leptos::html::Div>::new(), NodeRef::<leptos::html::Div>::new());
-    let stick = follow_the_bottom(pane, body);
-    // A thread opens where it did; it follows new replies once the user is at its bottom (a short
-    // thread is there already).
+    // The message kept in place, and how far below the top of the view: where the thread was left
+    // (back in its chat, a profile over it closed), held as the pane fills (replies, pictures)
+    // till the user scrolls.
+    let hold = StoredValue::new(None::<(Timestamp, f64)>);
+    // Where the pane was put to hold it: the scroll event of that is not the user's.
+    let placed = StoredValue::new(None::<i32>);
+    // The thread has just changed and is not placed yet: the scroll events till then are of the
+    // pane changing, not the user's.
+    let settling = StoredValue::new(true);
+    let stick = follow_the_bottom(pane, body, hold, placed);
+    // A thread opens where it did, or where the user left it; it follows new replies once the
+    // user is at its bottom (a short thread is there already).
     Effect::new(move |_| {
-        open.track();
+        let spot = open.get().and_then(|(chat, parent)| ops::thread_spot(&chat, parent));
+        hold.set_value(match spot {
+            Some(ops::Spot::At(ts, offset)) => Some((ts, offset)),
+            _ => None,
+        });
+        settling.set_value(true);
         request_animation_frame(move || {
-            if let Some(el) = pane.try_get_untracked().flatten() {
-                stick.try_set_value(el.scroll_height() - el.scroll_top() - el.client_height() < 2);
+            settling.try_set_value(false);
+            let Some(el) = pane.try_get_untracked().flatten() else {
+                return;
+            };
+            // A jump to a message of this thread puts it where the message is.
+            if ops::jump_thread().is_some_and(|to| open.try_get_untracked().flatten() == Some(to))
+                && c.highlight.with_untracked(Option::is_some)
+            {
+                hold.try_set_value(None);
+                return;
+            }
+            match spot {
+                Some(ops::Spot::Bottom) => {
+                    stick.try_set_value(true);
+                    el.set_scroll_top(el.scroll_height());
+                }
+                Some(ops::Spot::At(ts, offset)) => {
+                    stick.try_set_value(false);
+                    if let Some(top) = put(&el, ts, offset) {
+                        placed.try_set_value(Some(top));
+                    }
+                }
+                // Opened anew: at its top, though the pane showed another thread scrolled down.
+                None => {
+                    el.set_scroll_top(0);
+                    placed.try_set_value(Some(el.scroll_top()));
+                    stick.try_set_value(el.scroll_height() - el.client_height() < 2);
+                }
             }
         });
     });
+    // Where the thread is as the user leaves it or covers it (see `ops::on_leaving`): one following
+    // its bottom sends no scroll event as replies come. Not before it is placed: what was kept stays.
+    let measure = ops::on_leaving(move || {
+        let (Some(el), Some(Some((chat, parent)))) = (pane.try_get_untracked().flatten(), open.try_get_untracked())
+        else {
+            return;
+        };
+        if settling.try_get_value() != Some(false) {
+            return;
+        }
+        let bottom = el.scroll_height() - el.scroll_top() - el.client_height() < 2;
+        let spot = match hold.try_get_value().flatten() {
+            Some((ts, offset)) => Some(ops::Spot::At(ts, offset)),
+            None if bottom || stick.try_get_value() == Some(true) => Some(ops::Spot::Bottom),
+            None => top_row(&el).map(|(ts, offset)| ops::Spot::At(ts, offset)),
+        };
+        if let Some(spot) = spot {
+            ops::keep_thread_spot(&chat, parent, spot);
+        }
+    });
+    on_cleanup(move || ops::unmeasured(measure));
     // The user's own reply, sent or with files on the way, takes the pane to the bottom, as in
     // the chat feed. Not the replies of a thread as it loads: a thread with no replies yet is
     // short and follows anyway.
@@ -91,6 +152,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
             && (replied(newest) || now.2.iter().any(|id| !sending.contains(id)))
         {
             stick.set_value(true);
+            hold.set_value(None);
             let thread = now.0;
             to_bottom(pane, move || mine.try_with_untracked(|m| m.0) == Some(thread));
         }
@@ -99,17 +161,31 @@ pub(super) fn ThreadPane() -> impl IntoView {
     view! {
         <aside class="thread-pane">
             <header class="tp-header">
-                <div>
+                <div class="tp-heading">
                     <div class="tp-title">{tr().thread}</div>
-                    <div class="tp-sub">{move || shown.get().then(|| title.get())}</div>
+                    <div class="tp-sub truncate" title=move || shown.get().then(|| title.get())>
+                        {move || shown.get().then(|| title.get())}
+                    </div>
                 </div>
-                <button class="icon-btn" title=tr().close on:click=move |_| c.thread.set(None)>
+                <button class="icon-btn" title=tr().close on:click=move |_| ops::close_thread(c)>
                     <Icon icon=I::X/>
                 </button>
             </header>
             <div class="tp-scroll" node_ref=pane on:scroll=move |_| {
-                if let Some(el) = pane.get_untracked() {
-                    stick.set_value(el.scroll_height() - el.scroll_top() - el.client_height() < 2);
+                let Some(el) = pane.get_untracked() else { return };
+                let top = el.scroll_top();
+                let bottom = el.scroll_height() - top - el.client_height() < 2;
+                stick.set_value(bottom);
+                if settling.get_value() || placed.get_value() == Some(top) {
+                    return;
+                }
+                // The user's scroll, or the pane following its bottom: where the thread is now,
+                // for coming back to it.
+                placed.set_value(None);
+                hold.set_value(None);
+                let spot = if bottom { Some(ops::Spot::Bottom) } else { top_row(&el).map(|(ts, offset)| ops::Spot::At(ts, offset)) };
+                if let (Some((chat, parent)), Some(spot)) = (open.get_untracked(), spot) {
+                    ops::keep_thread_spot(&chat, parent, spot);
                 }
             }>
                 <div node_ref=body>
@@ -131,15 +207,32 @@ pub(super) fn ThreadPane() -> impl IntoView {
                 }}
                 </div>
             </div>
-            <Composer thread=true/>
+            // No field for a thread whose parent is not there: it would send to a thread out of sight.
+            <Show when=move || shown.get()>
+                <Composer thread=true/>
+            </Show>
         </aside>
     }
 }
 
+/// Puts message `ts` of the thread, or the first one after it if it is gone, `offset` below the top
+/// of `pane`'s view. Returns where the pane is then, or `None` while it shows no such message.
+fn put(pane: &web_sys::Element, ts: Timestamp, offset: f64) -> Option<i32> {
+    let row = row_offset(pane, ts).or_else(|| first_row_from(pane, ts).and_then(|ts| row_offset(pane, ts)))?;
+    pane.set_scroll_top(pane.scroll_top() + (row - offset).round() as i32);
+    Some(pane.scroll_top())
+}
+
 /// Keeps the scrolled `pane` at its bottom while its content `body` grows (a new reply, a picture
 /// that has loaded), if it was at the bottom before, and returns that flag: the pane's scroll
-/// events and the caller set it.
-fn follow_the_bottom(pane: NodeRef<leptos::html::Div>, body: NodeRef<leptos::html::Div>) -> StoredValue<bool> {
+/// events and the caller set it. A message to `hold` in place stays there instead, the pane
+/// `placed` where that puts it.
+fn follow_the_bottom(
+    pane: NodeRef<leptos::html::Div>,
+    body: NodeRef<leptos::html::Div>,
+    hold: StoredValue<Option<(Timestamp, f64)>>,
+    placed: StoredValue<Option<i32>>,
+) -> StoredValue<bool> {
     let stick = StoredValue::new(false);
     type Observer = (
         web_sys::ResizeObserver,
@@ -165,6 +258,12 @@ fn follow_the_bottom(pane: NodeRef<leptos::html::Div>, body: NodeRef<leptos::htm
             let Some(pane_el) = pane.try_get_untracked().flatten() else {
                 return;
             };
+            if let Some(Some((ts, offset))) = hold.try_get_value() {
+                if let Some(top) = put(&pane_el, ts, offset) {
+                    placed.try_set_value(Some(top));
+                }
+                return;
+            }
             if stick.try_get_value() == Some(true) {
                 pane_el.set_scroll_top(pane_el.scroll_height());
             }
@@ -258,7 +357,7 @@ pub(super) fn DmList() -> impl IntoView {
                             </span>
                             <span class="dm-preview">{preview}</span>
                         </span>
-                        {ch.unread_count().map(|(n, quiet)| view! { <span class="badge" class:quiet=quiet>{n}</span> })}
+                        {super::sidebar::unread_mark(&ch)}
                     </button>
                 }
             }).collect_view()}
@@ -549,23 +648,31 @@ pub(super) fn DraftsView() -> impl IntoView {
         _ => go(key.chat().clone()),
     };
     let drafts = Memo::new(move |_| {
-        c.drafts.with(|d| {
-            c.snap.with(|s| {
-                let mut list: Vec<_> = d
-                    .iter()
-                    .filter(|(k, v)| !matches!(k, DraftKey::Edit(..)) && v.has_text())
-                    .filter_map(|(k, v)| {
-                        let ch = s.chat(k.chat())?;
-                        let title = match k {
-                            DraftKey::Thread(..) => format!("{} · {}", tr().thread, display_title(s, ch)),
-                            _ => display_title(s, ch),
-                        };
-                        Some((k.clone(), title, chat_face(s, ch), Mark::of(ch), v.text.clone()))
-                    })
-                    .collect();
-                list.sort_by(|a, b| a.1.cmp(&b.1));
-                list
-            })
+        c.snap.with(|s| {
+            let row = |key: DraftKey, text: String, failed: Option<String>| {
+                let ch = s.chat(key.chat())?;
+                let title = match key {
+                    DraftKey::Thread(..) => format!("{} · {}", tr().thread, display_title(s, ch)),
+                    _ => display_title(s, ch),
+                };
+                Some((key, title, chat_face(s, ch), Mark::of(ch), text, failed))
+            };
+            let mut list = Vec::new();
+            c.outbox.with(|o| {
+                list.extend(o.iter().filter_map(|m| {
+                    let preview = m.draft_preview()?;
+                    row(DraftKey::field(m.chat.clone(), m.thread), preview, Some(m.id.clone()))
+                }));
+            });
+            c.drafts.with(|d| {
+                list.extend(
+                    d.iter()
+                        .filter(|(k, v)| !matches!(k, DraftKey::Edit(..)) && v.has_text())
+                        .filter_map(|(k, v)| row(k.clone(), v.text.clone(), None)),
+                );
+            });
+            list.sort_by(|a, b| a.1.cmp(&b.1));
+            list
         })
     });
     let sent = Memo::new(move |_| {
@@ -606,8 +713,15 @@ pub(super) fn DraftsView() -> impl IntoView {
                     if list.is_empty() {
                         return view! { <div class="empty-state"><h3>{tr().no_drafts}</h3><p>{tr().no_drafts_hint}</p></div> }.into_any();
                     }
-                    list.into_iter().map(|(key, title, face, kind, text)| {
-                        let (open, del) = (key.clone(), key.clone());
+                    list.into_iter().map(|(key, title, face, kind, text, failed)| {
+                        let open = key.clone();
+                        let retry = failed.clone().map(|id| view! {
+                            <button class="btn small" on:click=move |e| {
+                                e.stop_propagation();
+                                ops::retry_upload(c, &id);
+                            }>{tr().retry}</button>
+                        });
+                        let status = failed.is_some().then(|| view! { <span class="out-status failed">{tr().not_sent}</span> });
                         view! {
                             <div class="draft-row" on:click=move |_| go_to(&open)>
                                 <span>{match face {
@@ -618,9 +732,14 @@ pub(super) fn DraftsView() -> impl IntoView {
                                     <span class="dm-name">{title}</span>
                                     <span class="dm-preview">{c.snap.with(|s| s.plain(&text))}</span>
                                 </span>
+                                {status}
+                                {retry}
                                 <button class="icon-btn" title=tr().delete_draft on:click=move |e| {
                                     e.stop_propagation();
-                                    drafts::drop_draft(c, &del);
+                                    match &failed {
+                                        Some(id) => ops::drop_upload(c, id),
+                                        None => drafts::drop_draft(c, &key),
+                                    }
                                 }><Icon icon=I::X size=16/></button>
                             </div>
                         }

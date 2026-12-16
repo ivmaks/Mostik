@@ -649,11 +649,20 @@ mod tests {
         assert_eq!((next.info(&dir).day, next.info(&dir).limit), (1, RequestsLimit::High));
         // A request given up on counts as a failed one.
         for _ in 0..FAILURES_IN_ROW {
-            let gone = tokio::time::timeout(
-                Duration::from_millis(1500),
-                next.pass(&dir, of("a"), LONG, open, on, std::future::pending::<(Ended, ())>()),
-            );
-            assert!(gone.await.is_err());
+            let (start, started) = tokio::sync::oneshot::channel();
+            let request = next.pass(&dir, of("a"), LONG, open, on, async {
+                start.send(()).unwrap();
+                std::future::pending::<(Ended, ())>().await
+            });
+            let wait = async {
+                tokio::select! {
+                    result = started => result.expect("the request starts before cancellation"),
+                    result = request => panic!("the request ended before cancellation: {result:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), wait)
+                .await
+                .expect("the request starts in time");
         }
         assert!(next.info(&dir).closed_until_ms.is_some());
         assert!(

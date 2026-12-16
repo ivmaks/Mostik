@@ -25,6 +25,21 @@ thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The thread opening again at start, not by the user: read only as its chat would be.
     static RESTORED: std::cell::RefCell<Option<(ChatId, Timestamp)>> = const { std::cell::RefCell::new(None) };
+    /// Threads whose replies were loaded over the current connection: pushes have kept them up to
+    /// date since. At most [`LOADED_MAX`]; then it starts afresh.
+    static LOADED: std::cell::RefCell<std::collections::HashSet<(ChatId, Timestamp)>> = Default::default();
+    /// The load of each thread's replies on its way, by number: the answer to an earlier one is not
+    /// taken.
+    static LOADING: std::cell::RefCell<std::collections::HashMap<(ChatId, Timestamp), u64>> = Default::default();
+    static LOAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many threads [`LOADED`] remembers.
+const LOADED_MAX: usize = 200;
+
+/// The connection is new: pushes may have been missed, every thread's replies are asked for again.
+pub(super) fn forget_loaded() {
+    LOADED.with_borrow_mut(|l| l.clear());
 }
 
 /// The thread of message `parent` in chat `chat` opens again at start, or none any more.
@@ -70,10 +85,19 @@ fn settle_left(threads: &mut Vec<FollowedThread>, load: u64) {
     });
 }
 
+/// Opens the thread of message `parent` of the current chat, as the user asked: in place of what
+/// the right pane shows.
 pub fn open_thread(c: Ctx, parent: Timestamp) {
-    c.profile.set(None);
-    c.thread.set(Some(parent));
+    let on_date = super::dates::on_date(c, &c.current.get_untracked(), parent);
+    show_thread(c, parent, on_date);
+}
+
+/// Shows the thread of message `parent` of the current chat in the right pane, opened from a
+/// stretch of history when `on_date`, and loads its replies.
+fn show_thread(c: Ctx, parent: Timestamp, on_date: bool) {
     let id = c.current.get_untracked();
+    super::dates::thread_opened(&id, parent, on_date, c.thread.get_untracked() == Some(parent));
+    super::nav::show_thread(c, parent);
     if !c.live {
         return read_thread(c, id, parent);
     }
@@ -81,9 +105,75 @@ pub fn open_thread(c: Ctx, parent: Timestamp) {
     load_thread(c, id, parent, !restored);
 }
 
+/// The thread of message `parent` comes back with its chat `id`, as the user left it. Pushes kept
+/// its replies up to date meanwhile, unless they were never loaded over this connection (a
+/// reconnection, a load that failed): then they are asked for again. It is read as its chat is
+/// once it shows (`chats::front_changed`), not here: another thread may open in its place (a reply
+/// jumped to).
+pub(super) fn restore_thread(c: Ctx, id: ChatId, parent: Timestamp) {
+    if c.live && !LOADED.with_borrow(|l| l.contains(&(id.clone(), parent))) {
+        load_thread(c, id, parent, false);
+    }
+}
+
+/// The thread in front of the user, shown again (back in its chat, a profile or the details over
+/// it closed), is read as its chat is, if it has unread replies.
+pub(super) fn read_shown(c: Ctx) {
+    let Some(parent) = super::nav::visible_thread(c) else {
+        return;
+    };
+    let id = c.current.get_untracked();
+    let unread = c.threads.with_untracked(|l| {
+        l.iter()
+            .any(|t| t.parent.chat_id == id && t.parent.ts == parent && t.unread > 0)
+    });
+    if unread && c.settings.with_untracked(|s| s.mark_read_on_open) && in_sight() {
+        read_thread(c, id, parent);
+    }
+}
+
+/// Whether the right pane shows the thread of message `parent` of chat `id`.
+fn shows(c: Ctx, id: &ChatId, parent: Timestamp) -> bool {
+    c.current.with_untracked(|cur| cur == id) && super::nav::visible_thread(c) == Some(parent)
+}
+
+/// How many pages of replies are asked for to join the replies loaded to a latest page.
+const GAP_PAGES: usize = 4;
+
+/// Where to ask for the replies between those loaded before (`had`) and a latest page starting at
+/// `page_oldest` that does not reach back to them: after the newest of them, when the place the
+/// user left the thread at, `spot`, is one of them. `None` when nothing is to be asked for.
+fn gap_after(
+    had: impl Iterator<Item = Timestamp> + Clone,
+    page_oldest: Option<Timestamp>,
+    spot: Option<Timestamp>,
+) -> Option<Timestamp> {
+    let (oldest, spot) = (page_oldest?, spot?);
+    if spot >= oldest || had.clone().any(|ts| ts >= oldest) || !had.clone().any(|ts| ts == spot) {
+        return None;
+    }
+    had.max()
+}
+
+/// Replies loaded before that are older than a latest page of their thread starting at
+/// `page_oldest`: they stay if the page reaches back among them, so none is missing in between, and
+/// a place left among them in the thread stays too.
+fn older_kept(before: &[Message], page_oldest: Option<Timestamp>) -> Vec<Message> {
+    let Some(oldest) = page_oldest else { return vec![] };
+    if !before.iter().any(|m| m.ts >= oldest) {
+        return vec![];
+    }
+    before.iter().filter(|m| m.ts < oldest).cloned().collect()
+}
+
 /// Loads the replies of the open thread of message `parent` in chat `id` and marks it read: at
 /// once if the user has opened it, else as the chat would be.
 pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) {
+    let key = (id.clone(), parent);
+    let number = LOAD.get() + 1;
+    LOAD.set(number);
+    LOADING.with_borrow_mut(|l| l.insert(key.clone(), number));
+    let connection = super::chats::connection_mark();
     // The replies there when the page is asked for: what changed or came meanwhile stays.
     let had: std::collections::HashMap<Timestamp, Message> = c.snap.with_untracked(|s| {
         s.messages
@@ -93,19 +183,83 @@ pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) 
             .collect()
     });
     let mark = super::chats::reactions_mark();
+    // Where the user left the thread, if among the replies loaded: kept through the load.
+    let spot = match super::nav::thread_spot(&id, parent) {
+        Some(super::nav::Spot::At(ts, _)) => Some(ts),
+        _ => None,
+    };
     spawn_local(async move {
-        match bridge::history(&id.0, Page::Latest, Some(parent), None).await {
+        let page = bridge::history(&id.0, Page::Latest, Some(parent), None).await;
+        // A latest page that does not reach back to the replies loaded (many came while offline):
+        // the replies in between are asked for, a few pages at most, so that the place left
+        // stays among replies with none missing.
+        let mut between = vec![];
+        if let Ok(page) = &page
+            && page.more
+        {
+            let oldest = page.oldest.or_else(|| page.messages.iter().map(|m| m.ts).min());
+            if let (Some(mut after), Some(oldest)) = (gap_after(had.keys().copied(), oldest, spot), oldest) {
+                let mut met = false;
+                for _ in 0..GAP_PAGES {
+                    let Ok(more) = bridge::history(&id.0, Page::After(after), Some(parent), None).await else {
+                        break;
+                    };
+                    let newest = more.messages.iter().map(|m| m.ts).max();
+                    met = !more.more || newest.is_none_or(|n| n >= oldest);
+                    c.snap.update(|s| s.learn_users(more.users));
+                    between.extend(more.messages);
+                    match newest {
+                        Some(newest) if !met => after = newest,
+                        _ => break,
+                    }
+                }
+                if !met {
+                    between.clear();
+                }
+            }
+        }
+        // A later load of the thread answers for it.
+        let latest = LOADING.with_borrow_mut(|l| {
+            let latest = l.get(&key) == Some(&number);
+            if latest {
+                l.remove(&key);
+            }
+            latest
+        });
+        if !latest {
+            return;
+        }
+        match page {
             Ok(page) => {
+                if connection == super::chats::connection_mark() {
+                    LOADED.with_borrow_mut(|l| {
+                        if l.len() >= LOADED_MAX {
+                            l.clear();
+                        }
+                        l.insert(key);
+                    });
+                }
                 let deleted = c.deleted.get_untracked();
                 let mut last = None;
                 let mut summary = None;
                 c.snap.update(|s| {
                     s.learn_users(page.users);
-                    let now: Vec<Message> = s
+                    let mut now: Vec<Message> = s
                         .messages
                         .extract_if(.., |m| m.chat_id == id && m.thread_parent == Some(parent))
                         .collect();
-                    let replies = super::chats::merge_page(
+                    for m in between {
+                        if !now.iter().any(|x| x.ts == m.ts) {
+                            now.push(m);
+                        }
+                    }
+                    let page_oldest = page.oldest.or_else(|| page.messages.iter().map(|m| m.ts).min());
+                    let older = if page.more {
+                        older_kept(&now, page_oldest)
+                    } else {
+                        vec![]
+                    };
+                    let mut replies = super::chats::merge_page(
                         page.messages,
                         page.newest,
                         now,
@@ -113,6 +267,7 @@ pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) 
                         &deleted,
                         &super::chats::reacted_since(mark),
                     );
+                    replies.extend(older);
                     last = replies.iter().max_by_key(|m| m.ts).map(|m| (m.ts, m.seq_no));
                     // A thread that fits in one page gives the exact reply count, without the
                     // deleted replies Telemost's count still has; with those that came since.
@@ -133,7 +288,8 @@ pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) 
                 });
                 // The open thread is read, as in Slack. One opened again at start or loaded again
                 // after a reconnection, as the chat: with the window in sight and the setting on,
-                // else when it comes into sight.
+                // else when it comes into sight. Not one the user has left meanwhile, or that a
+                // profile or the details cover: it is read when it shows again.
                 let mut unread = false;
                 c.threads.update(|list| {
                     if let Some(t) = list
@@ -149,7 +305,8 @@ pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) 
                         unread = t.unread > 0;
                     }
                 });
-                if unread && (by_user || (c.settings.with_untracked(|s| s.mark_read_on_open) && in_sight())) {
+                let read = by_user || (c.settings.with_untracked(|s| s.mark_read_on_open) && in_sight());
+                if unread && read && shows(c, &id, parent) {
                     read_thread(c, id, parent);
                 }
             }
@@ -248,8 +405,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
     } else {
         LEFT.with_borrow(|left| left.contains_key(&key))
     };
-    let open =
-        c.current.with_untracked(|cur| cur == &m.chat_id) && c.thread.get_untracked() == Some(parent) && in_sight();
+    let open = shows(c, &m.chat_id, parent) && in_sight();
     let mut read_now = false;
     c.threads.update(|list| {
         let at = list
@@ -286,7 +442,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
         } else if open {
             read_now = t.unread > 0 || m.seq_no > 0;
             t.read();
-        } else {
+        } else if past_seen(t.seen_seq, m.seq_no) {
             t.unread = t.unread.saturating_add(1);
         }
         list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
@@ -333,15 +489,15 @@ pub fn open_followed_thread(c: Ctx, parent: Message) {
             s.messages.push(parent.clone());
         }
     });
-    c.editing.set(None);
-    // A date open in another chat closes, as leaving that chat from the sidebar closes it.
-    if c.detached
-        .with_untracked(|d| d.as_ref().is_some_and(|d| d.chat != parent.chat_id))
-    {
-        super::dates::end_jump(c);
+    // Its chat becomes current as any other way to it would make it (the chat left keeps what it
+    // showed, a date open there closes, "Back" goes to it), but the "Threads" page stays.
+    if c.current.with_untracked(|cur| *cur != parent.chat_id) {
+        super::chats::switch_to(c, parent.chat_id.clone(), true);
+    } else {
+        c.editing.set(None);
     }
-    c.current.set(parent.chat_id.clone());
-    open_thread(c, parent.ts);
+    // Not of a date: the thread stays as one opened there goes.
+    show_thread(c, parent.ts, false);
     // The chat is current now: Home, DMs or Activity show it, so it needs its history too, unless
     // it has it: the latest page again would drop the older pages loaded, and a date opened.
     // Not marked read while the "Threads" page covers it.
@@ -391,6 +547,42 @@ mod tests {
             last_seq: 0,
             seen_seq: None,
         }
+    }
+
+    fn reply(ts: Timestamp) -> Message {
+        Message {
+            thread_parent: Some(1),
+            ..thread(ts).parent
+        }
+    }
+
+    /// A latest page of a long thread keeps the older replies loaded before when it reaches back
+    /// among them (a place left there stays), not when replies could be missing in between.
+    #[test]
+    fn a_page_of_a_thread_keeps_the_older_replies_it_joins() {
+        let before = [reply(10), reply(20), reply(30)];
+        let ts = |list: Vec<Message>| list.iter().map(|m| m.ts).collect::<Vec<_>>();
+        assert_eq!(ts(older_kept(&before, Some(25))), [10, 20]);
+        assert_eq!(ts(older_kept(&before, Some(30))), [10, 20]);
+        // Replies 31 to 39 may be missing: the older ones go.
+        assert!(older_kept(&before, Some(40)).is_empty());
+        assert!(older_kept(&before, None).is_empty());
+        assert!(older_kept(&[], Some(5)).is_empty());
+    }
+
+    /// Replies between those loaded and a latest page far ahead are asked for only to keep a place
+    /// left among those loaded.
+    #[test]
+    fn the_replies_in_between_are_asked_for_a_place_left_among_the_loaded() {
+        let had = [10, 20, 30];
+        let gap = |page_oldest, spot| gap_after(had.iter().copied(), page_oldest, spot);
+        assert_eq!(gap(Some(100), Some(20)), Some(30));
+        // The page reaches back among them, or the place is not one of them, or none.
+        assert_eq!(gap(Some(25), Some(20)), None);
+        assert_eq!(gap(Some(100), Some(15)), None);
+        assert_eq!(gap(Some(100), None), None);
+        assert_eq!(gap(None, Some(20)), None);
+        assert_eq!(gap_after(std::iter::empty(), Some(100), Some(20)), None);
     }
 
     fn left(ts: Timestamp) -> bool {

@@ -37,15 +37,7 @@ pub fn start_call(c: Ctx, chat: ChatId) {
     // has it, or `create_meeting` finds it.
     let url = c
         .active_calls
-        .with_untracked(|a| a.get(&chat).cloned())
-        .and_then(|url| {
-            if url.is_empty() {
-                c.meetings
-                    .with_untracked(|m| m.get(&chat).filter(|m| !m.ended).map(|m| m.url.clone()))
-            } else {
-                Some(url)
-            }
-        });
+        .with_untracked(|a| a.get(&chat).filter(|url| !url.is_empty()).cloned());
     c.notice.set(Some(tr().call_opening.into()));
     spawn_local(async move {
         if let Err(e) = bridge::start_call(&chat.0, &label, url.as_deref()).await {
@@ -86,12 +78,11 @@ pub fn call_request(c: Ctx, r: bridge::CallRequest) {
     });
     match (r.action, r.chat_id, group) {
         // The chat itself, not the members or adding people left open over it by "Invite", nor a
-        // thread or profile, which in a narrow window covers the chat.
+        // thread or profile, which in a narrow window covers the chat. The chat left keeps what it
+        // showed.
         (bridge::CallAction::Chat, Some(id), _) => {
-            c.details.set(None);
-            c.thread.set(None);
-            c.profile.set(None);
             super::open_chat(c, id);
+            super::nav::close_all(c);
         }
         (bridge::CallAction::Chat, None, _) => c.notice.set(Some(tr().call_no_chat.into())),
         // Only admins add people, as in the chat details; anyone else shares the link.
@@ -99,7 +90,7 @@ pub fn call_request(c: Ctx, r: bridge::CallRequest) {
             let admin = bridge::chat_details(&id.0).await.is_ok_and(|d| d.role == "admin");
             if admin {
                 super::open_chat(c, id);
-                c.details.set(Some(DetailsTab::AddPeople));
+                super::nav::open_details(c, DetailsTab::AddPeople);
             } else {
                 share_call_link(c, r.url, true);
             }

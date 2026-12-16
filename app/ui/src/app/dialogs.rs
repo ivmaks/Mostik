@@ -18,7 +18,7 @@ use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon};
 use super::message::{ForwardedBlock, delete_preview};
 use super::org::in_current_org;
 use super::scoped_window_listener;
-use super::state::{DetailsTab, FolderEdit, NewChannel, ViewMode, ctx};
+use super::state::{DetailsTab, FolderEdit, NewChannel, Pane, ViewMode, ctx};
 
 /// People search field with drop-down results; `on_pick` is called for the chosen one.
 #[component]
@@ -193,8 +193,7 @@ pub(super) fn BrowseChannelsDialog() -> impl IntoView {
             spawn_local(async move {
                 match bridge::join_chat(&id.0).await {
                     Ok(chat) => {
-                        let cid = chat.id.clone();
-                        c.snap.update(|s| ops::add_channel(s, chat));
+                        let cid = ops::add_joined_channel(c.snap, c.kept, chat);
                         close();
                         ops::open_chat(c, cid);
                     }
@@ -261,8 +260,13 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
     let text = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let field = NodeRef::<html::Input>::new();
+    let comment = NodeRef::<html::Textarea>::new();
     Effect::new(move |_| {
-        if let Some(el) = field.get() {
+        if target.with(Option::is_some) {
+            if let Some(el) = comment.get() {
+                let _ = el.focus();
+            }
+        } else if let Some(el) = field.get() {
             let _ = el.focus();
         }
     });
@@ -305,6 +309,9 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
         }
     };
     let send = move || {
+        if busy.get_untracked() {
+            return;
+        }
         let Some(to) = target.get_untracked() else { return };
         busy.set(true);
         let (m, text) = (msg.clone(), text.get_untracked());
@@ -325,13 +332,27 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
             busy.try_set(false);
         });
     };
+    let send_key = send.clone();
+    let on_key = move |e: ev::KeyboardEvent| {
+        if c.ring.with_untracked(Option::is_some) || crate::modal::holds_focus() {
+            return;
+        }
+        if crate::keys::command_enter(&e) {
+            e.prevent_default();
+            e.stop_propagation();
+            if !e.repeat() {
+                send_key();
+            }
+        }
+    };
     let target_title = move || {
         target
             .get()
             .and_then(|id| c.snap.with(|s| s.chat(&id).map(|ch| display_title(s, ch))))
     };
     view! {
-        <Modal class="forward-modal" on_close=Callback::new(move |_| close())>
+        <Modal class="message-preview-modal forward-modal" focusable=true
+            on_close=Callback::new(move |_| close()) on:keydown=on_key>
             <header>
                 <h2>{tr().forward_message}</h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
@@ -343,26 +364,24 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
                     </span></div>
                 }.into_any(),
                 None => view! {
-                    <div class="picker-field">
-                        <input class="text-input" node_ref=field placeholder=tr().forward_to_ph prop:value=move || query.get()
-                            on:input=move |e| query.set(event_target_value(&e))/>
-                        <div class="picker-results inline">
-                            {move || options.get().into_iter().map(|(id, title, kind, face)| view! {
-                                <button class="picker-row" on:click=move |_| { target.set(Some(id.clone())); query.set(String::new()); }>
-                                    {match face {
-                                        Some(u) => view! { <Avatar user=u size=24/> }.into_any(),
-                                        None => view! { <span class="sr-icon">{kind_icon(&kind, 16)}</span> }.into_any(),
-                                    }}
-                                    <span class="dm-name">{title}</span>
-                                </button>
-                            }).collect_view()}
-                        </div>
+                    <input class="text-input" node_ref=field placeholder=tr().forward_to_ph prop:value=move || query.get()
+                        on:input=move |e| query.set(event_target_value(&e))/>
+                    <div class="picker-results">
+                        {move || options.get().into_iter().map(|(id, title, kind, face)| view! {
+                            <button class="picker-row" on:click=move |_| { target.set(Some(id.clone())); query.set(String::new()); }>
+                                {match face {
+                                    Some(u) => view! { <Avatar user=u size=24/> }.into_any(),
+                                    None => view! { <span class="sr-icon">{kind_icon(&kind, 16)}</span> }.into_any(),
+                                }}
+                                <span class="dm-name">{title}</span>
+                            </button>
+                        }).collect_view()}
                     </div>
                 }.into_any(),
             }}
-            <textarea class="text-input area" placeholder=tr().forward_comment_ph prop:value=move || text.get()
+            <textarea class="text-input area" node_ref=comment placeholder=tr().forward_comment_ph prop:value=move || text.get()
                 on:input=move |e| text.set(event_target_value(&e))></textarea>
-            <ForwardedBlock f=preview/>
+            <div class="message-preview" tabindex="0"><ForwardedBlock f=preview/></div>
             <div class="modal-actions">
                 <button class="btn" on:click=move |_| close()>{tr().cancel}</button>
                 <button class="btn primary" disabled=move || target.get().is_none() || busy.get() on:click=move |_| send()>{tr().forward_btn}</button>
@@ -449,10 +468,17 @@ pub(super) fn CreateChannelDialog(to: NewChannel) -> impl IntoView {
         v.push(c.snap.with(|s| s.me.clone()));
         v
     });
+    let heading = move || {
+        if step.get() == 1 {
+            tr().create_channel.to_owned()
+        } else {
+            format!("{} #{}", tr().add_people_to, name.get())
+        }
+    };
     view! {
         <Modal on_close=Callback::new(move |_| close())>
             <header>
-                <h2>{move || if step.get() == 1 { tr().create_channel.to_owned() } else { format!("{} #{}", tr().add_people_to, name.get()) }}</h2>
+                <h2 class="truncate" title=heading>{heading}</h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>
             {move || if step.get() == 1 {
@@ -504,15 +530,34 @@ pub(super) fn CreateChannelDialog(to: NewChannel) -> impl IntoView {
     }
 }
 
-/// Channel details, as in Slack: "About" (name, description, leave) and "Members".
+/// Channel details, as in Slack: "About" (name, description, leave) and "Members". The tab is the
+/// one of the details pane (see `ops::open_details`), so it comes back with the chat.
 #[component]
-pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
+pub(super) fn ChannelDetailsDialog() -> impl IntoView {
     let c = ctx();
+    let initial = c.details.get_untracked().unwrap_or(DetailsTab::About);
     // "Invite" in the call window: the members, with adding people open over them.
-    let tab = RwSignal::new(if initial == DetailsTab::AddPeople {
-        DetailsTab::Members
-    } else {
-        initial
+    let shown = |tab| {
+        if tab == DetailsTab::AddPeople {
+            DetailsTab::Members
+        } else {
+            tab
+        }
+    };
+    let tab = RwSignal::new(shown(initial));
+    let adding = RwSignal::new(initial == DetailsTab::AddPeople);
+    // Another tab picked, here or by "Invite" in the call window while the details are open.
+    Effect::new(move |seen: Option<Option<DetailsTab>>| {
+        let now = c.details.get();
+        if let (Some(seen), Some(now)) = (seen, now)
+            && seen != Some(now)
+        {
+            tab.set(shown(now));
+            if now == DetailsTab::AddPeople {
+                adding.set(true);
+            }
+        }
+        now
     });
     let chat_id = c.current.get_untracked();
     let details: RwSignal<Option<bridge::ChatDetails>> = RwSignal::new(None);
@@ -520,10 +565,40 @@ pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
     let name = RwSignal::new(String::new());
     let description = RwSignal::new(String::new());
     let confirm_leave = RwSignal::new(false);
-    let member_query = RwSignal::new(String::new());
-    let adding = RwSignal::new(initial == DetailsTab::AddPeople);
+    // The member list as it was left in this chat (a profile opened from it, then another chat):
+    // its words, and where it was scrolled once the members are in and the details show.
+    let kept = ops::members_view(&chat_id);
+    let member_query = RwSignal::new(kept.as_ref().map(|(q, _)| q.clone()).unwrap_or_default());
+    let scroll_back = StoredValue::new(kept.map(|(_, top)| top).filter(|top| *top > 0));
+    let body = NodeRef::<html::Div>::new();
+    let of = StoredValue::new(chat_id.clone());
+    let keep_members = move || {
+        let top = body.get_untracked().map_or(0, |el| el.scroll_top());
+        of.with_value(|id| ops::keep_members(id, Some((member_query.get_untracked(), top))));
+    };
+    Effect::new(move |_| {
+        let shown = c.panes.with(|p| matches!(p.last(), Some(Pane::Details(_))));
+        if !shown || members.with(Vec::is_empty) {
+            return;
+        }
+        if let Some(top) = scroll_back.get_value() {
+            scroll_back.set_value(None);
+            request_animation_frame(move || {
+                if let Some(el) = body.try_get_untracked().flatten() {
+                    el.set_scroll_top(top);
+                }
+            });
+        }
+    });
     let kind = c.snap.with_untracked(|s| s.chat(&chat_id).map(|ch| ch.kind.clone()));
-    let close = move || c.details.set(None);
+    let close = move || ops::close_details(c);
+    // Adding people done or given up: back on the members, so that "Invite" opens it again.
+    let added = move || {
+        adding.set(false);
+        if c.details.get_untracked() == Some(DetailsTab::AddPeople) {
+            ops::open_details(c, DetailsTab::Members);
+        }
+    };
     let load = {
         let chat_id = chat_id.clone();
         move || {
@@ -633,17 +708,17 @@ pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
                         let emoji = name.with(|n| split_chat_icon(n).0.map(str::to_owned));
                         kind_icon(&Mark { kind, emoji }, 20)
                     })}
-                    <span>{title}</span>
+                    <span class="truncate" title=title>{title}</span>
                 </h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>
             <nav class="ch-tabs modal-tabs">
-                <button class="tab" class:active=move || tab.get() == DetailsTab::About on:click=move |_| tab.set(DetailsTab::About)>{tr().about_channel}</button>
-                <button class="tab" class:active=move || tab.get() == DetailsTab::Members on:click=move |_| tab.set(DetailsTab::Members)>
+                <button class="tab" class:active=move || tab.get() == DetailsTab::About on:click=move |_| ops::open_details(c, DetailsTab::About)>{tr().about_channel}</button>
+                <button class="tab" class:active=move || tab.get() == DetailsTab::Members on:click=move |_| ops::open_details(c, DetailsTab::Members)>
                     {move || format!("{} {}", tr().members_tab, members.with(Vec::len))}
                 </button>
             </nav>
-            <div class="details-body">
+            <div class="details-body" node_ref=body on:scroll=move |_| keep_members()>
                 {move || match tab.get() {
                     DetailsTab::About => {
                         let (save, leave) = (save2.clone(), leave2.clone());
@@ -680,7 +755,7 @@ pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
                         let (rm, me) = (change_rm.clone(), me.clone());
                         view! {
                             <input class="text-input member-search" placeholder=tr().find_members prop:value=move || member_query.get()
-                                on:input=move |e| member_query.set(event_target_value(&e))/>
+                                on:input=move |e| { member_query.set(event_target_value(&e)); keep_members(); }/>
                             <Show when=move || admin.get()>
                                 <button class="member-row add-people-row" on:click=move |_| adding.set(true)>
                                     <span class="pf-icon"><Icon icon=I::Plus size=18/></span>
@@ -696,12 +771,13 @@ pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
                                     let (rm, pid, name_id) = (rm.clone(), id.clone(), id.clone());
                                     view! {
                                         <div class="member-row">
-                                            <button class="face-btn" on:click=move |_| { close(); ops::open_profile(c, pid.clone()); }>
+                                            // The profile goes over the details, which come back when it closes.
+                                            <button class="face-btn" on:click=move |_| ops::open_profile(c, pid.clone())>
                                                 <Avatar user=profile_face(&m.profile) size=36/>
                                             </button>
                                             <span class="dm-body">
                                                 <span class="dm-name">
-                                                    <button class="person-link" on:click=move |_| { close(); ops::open_profile(c, name_id.clone()); }>{m.profile.display_name.clone()}</button>
+                                                    <button class="person-link" on:click=move |_| ops::open_profile(c, name_id.clone())>{m.profile.display_name.clone()}</button>
                                                     {(m.role == "admin").then(|| view! { <span class="role-tag">{tr().admin}</span> })}
                                                 </span>
                                                 <span class="dm-preview">{m.profile.position.clone().unwrap_or_default()}</span>
@@ -722,8 +798,8 @@ pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
             let add = change_add.clone();
             view! {
                 <AddPeopleDialog chat_id=picker_chat.clone() title=Signal::derive(move || name.get()) exclude=exclude
-                    on_close=Callback::new(move |_| adding.set(false))
-                    on_add=Callback::new(move |ids: Vec<UserId>| { adding.set(false); add(ids, true); })/>
+                    on_close=Callback::new(move |_| added())
+                    on_add=Callback::new(move |ids: Vec<UserId>| { added(); add(ids, true); })/>
             }
         })}
     }
@@ -750,10 +826,11 @@ fn AddPeopleDialog(
         v.extend(people.with(|p| p.iter().map(|x| x.id.clone()).collect::<Vec<_>>()));
         v
     });
+    let heading = move || format!("{} #{}", tr().add_people_to, title.get());
     view! {
         <Modal nested=true on_close=on_close>
             <header>
-                <h2>{move || format!("{} #{}", tr().add_people_to, title.get())}</h2>
+                <h2 class="truncate" title=heading>{heading}</h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| on_close.run(())><Icon icon=I::X/></button>
             </header>
             <PeoplePicker chat_id=chat_id exclude=all_excluded on_pick=Callback::new(move |p: UserProfile| people.update(|v| v.push(p)))/>
@@ -789,10 +866,10 @@ pub(super) fn DeleteDialog() -> impl IntoView {
         c.confirm_delete
             .get()
             .and_then(|m| c.snap.with(|s| delete_preview(s, &m)))
-            .map(|line| view! { <blockquote class="quote">{line}</blockquote> })
+            .map(|line| view! { <blockquote class="quote message-preview" tabindex="0">{line}</blockquote> })
     };
     view! {
-        <Modal on_close=Callback::new(move |_| close())>
+        <Modal class="message-preview-modal" on_close=Callback::new(move |_| close())>
             <header><h2>{tr().delete_message}</h2></header>
             <p>{tr().delete_message_warning}</p>
             {preview}
@@ -918,9 +995,10 @@ pub(super) fn LeaveDialog(id: ChatId) -> impl IntoView {
         close();
         ops::leave_chat(c, id.clone());
     };
+    let heading = tr().leave_title(&title);
     view! {
         <Modal on_close=Callback::new(move |_| close())>
-            <header><h2>{tr().leave_title(&title)}</h2></header>
+            <header><h2 class="truncate" title=heading>{heading.clone()}</h2></header>
             <p>{tr().leave_confirm}</p>
             <div class="modal-actions">
                 <button class="btn" on:click=move |_| close()>{tr().cancel}</button>

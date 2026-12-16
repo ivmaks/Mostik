@@ -34,7 +34,7 @@ bytes = "1"
 futures-util = "0.3"
 imagesize = "0.13"
 # Custom emoji: still images are scaled down to 128 px and posted as PNG; a GIF goes as is, undecoded.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "windows-native", "apple-native"] }
 mime_guess = "2"
 mostik-core.workspace = true
@@ -76,6 +76,7 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["s
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+uuid.workspace = true
 # Catalogs signed in the tests, with keys made there.
 minisign = "0.10"
 
@@ -93,12 +94,13 @@ windows-core = "0.62"
 # ShellExecuteW for links and saved files: `cmd /C start` would parse `&` in a link as a command separator.
 # The registry for the Windows version in a bug report. The clipboard for the call link (see clipboard.rs).
 # The pipe agents' bridges connect to, and whose processes they are (see mcp/pipe.rs); the time zone of
-# plugins' calls.
+# plugins' calls. The job object that bounds the voice decoder (see voice.rs).
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
@@ -109,9 +111,13 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# WebKit's spell checking switch in the app's defaults (see webview.rs). Same versions as wry uses.
+# WebKit spell checking (webview.rs) and original cookie domains (login.rs). Same versions as wry uses.
+block2 = "0.6"
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore",
+] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSHTTPCookie", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(unix)'.dependencies]
 # fd setup for the DevTools pipe of the call browser; close-on-exec flags before the restart after an

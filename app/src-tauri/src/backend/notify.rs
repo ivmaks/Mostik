@@ -124,10 +124,7 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
     // A thread reply lives in the thread chat: its time and number mean nothing in the parent chat.
     // A ringing call is not a message in the chat: the read marker cannot point at it.
     if m.thread_parent.is_none() && !m.is_ringing() {
-        let entry = sh.last.entry(m.chat_id.0.clone()).or_default();
-        if m.ts > entry.0 {
-            *entry = (m.ts, m.seq_no.max(entry.1));
-        }
+        sh.advance_last(m.chat_id.0.clone(), (m.ts, m.seq_no));
     }
     // Only the start of a call notifies; "the call ended" and changes of the chat are just lines in it.
     let ended = matches!(m.call, Some(mostik_core::CallNote::Ended { .. }));

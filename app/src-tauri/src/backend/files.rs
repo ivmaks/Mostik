@@ -278,12 +278,14 @@ struct Saving<'a>(&'a std::sync::atomic::AtomicUsize);
 impl<'a> Saving<'a> {
     fn start(count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < SAVES_AT_ONCE).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(count))
+        let mut current = count.load(Ordering::SeqCst);
+        while current < SAVES_AT_ONCE {
+            match count.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(count)),
+                Err(actual) => current = actual,
+            }
+        }
+        None
     }
 }
 
@@ -342,6 +344,58 @@ pub fn served_type(kind: &str) -> &str {
 /// The most pixels a preview of a local picture may have (see [`serve_file`]).
 const PREVIEW_PIXELS: u64 = 40_000_000;
 
+// Only one full-size photo in memory at once, off the async runtime.
+static THUMBNAILS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Read the header before decoding. A 64 px PNG covers the 32 px card on a HiDPI screen.
+fn thumbnail(mut source: impl std::io::BufRead + std::io::Seek, size: u64) -> Option<Vec<u8>> {
+    if size > mostik_ipc::THUMB_MAX {
+        return None;
+    }
+    let dims = imagesize::reader_size(&mut source).ok()?;
+    if (dims.width as u64).saturating_mul(dims.height as u64) > PREVIEW_PIXELS {
+        return None;
+    }
+    source.rewind().ok()?;
+    let mut reader = image::ImageReader::new(source).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    use image::ImageDecoder;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    // Keep the output buffer within the same budget as ImageReader::decode.
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut thumb = image::DynamicImage::from_decoder(decoder).ok()?.thumbnail(64, 64);
+    // Rotate the small image so a quarter turn never needs a second full-size buffer.
+    thumb.apply_orientation(orientation);
+    let mut png = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
+async fn serve_thumbnail(path: String, kept: Option<bytes::Bytes>) -> Result<(Vec<u8>, String), String> {
+    let permit = THUMBNAILS.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match kept {
+            Some(data) => thumbnail(std::io::Cursor::new(&data), data.len() as u64),
+            None => {
+                let file = std::fs::File::open(path).ok()?;
+                let size = file.metadata().ok()?.len();
+                thumbnail(std::io::BufReader::new(file), size)
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map(|png| (png, "image/png".into()))
+    .ok_or_else(|| "no thumbnail".into())
+}
+
 /// Serves an attachment for the `mostikfile://localhost/<id>?size=…` scheme.
 pub async fn serve_file(app: &AppHandle, path: &str, query: Option<&str>) -> Result<(Vec<u8>, String), String> {
     let id = percent_decode(path.trim_start_matches('/'));
@@ -359,6 +413,9 @@ pub async fn serve_file(app: &AppHandle, path: &str, query: Option<&str>) -> Res
             return Err("not a picked file".into());
         }
         let kept = state.kept_files.lock().ok().and_then(|k| k.get(path).cloned());
+        if query.is_some_and(|q| q.split('&').any(|kv| kv == "size=thumb")) {
+            return serve_thumbnail(path.to_owned(), kept).await;
+        }
         let bytes = match kept {
             Some(bytes) => bytes.to_vec(),
             None => tokio::fs::read(path).await.map_err(|e| e.to_string())?,
@@ -673,6 +730,7 @@ pub async fn open_url(
     if !mostik_core::markup::safe_url(&url) {
         return Err("this link cannot be opened".into());
     }
+    let session = state.session.current();
     if call::is_meeting_url(&url)
         && let Ok(live) = live(&state).await
     {
@@ -680,7 +738,7 @@ pub async fn open_url(
             chat_id: None,
             label: text(&app, "Встреча в Телемосте", "Telemost meeting").to_owned(),
         };
-        let opened = call::open(&app, &url, info, live.web.jar()).await;
+        let opened = call::open(&app, &url, info, live.web.jar(), session).await;
         // The meeting rings for the user: joining it by its link answers it.
         if opened.is_ok() {
             crate::ring::accept(&app, &url);
@@ -878,11 +936,29 @@ pub(super) struct Uploads {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct SentParts {
     texts: usize,
+    payloads: BTreeMap<Part, String>,
     paths: std::collections::BTreeSet<String>,
     parts: Option<Vec<String>>,
     /// How far the files going through Yandex Disk got, by path: a retry goes on from there
     /// instead of uploading gigabytes again (#65).
     disk: BTreeMap<String, DiskUpload>,
+}
+
+/// A timeout after a push may mean only the answer was lost. Telemost deduplicates by
+/// PayloadId, so each part keeps its own id across attempts, even if a file is removed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Gallery,
+    Text(usize),
+    File(String),
+}
+
+fn payload_id(state: &AppState, upload: Option<&String>, part: Part) -> String {
+    let mut id = None;
+    mark_sent(state, upload, |s| {
+        id = Some(s.payloads.entry(part).or_insert_with(request_id).clone());
+    });
+    id.unwrap_or_else(request_id)
 }
 
 /// How far a file going through Yandex Disk got: the address it goes to, its place on the Disk
@@ -974,13 +1050,23 @@ fn mark_sent(state: &AppState, upload: Option<&String>, change: impl FnOnce(&mut
 /// has not begun yet is skipped when its turn comes.
 #[tauri::command]
 pub fn cancel_upload(state: tauri::State<'_, AppState>, args: Args<cmd::CancelUpload>) -> Out<cmd::CancelUpload> {
-    let UploadFileArgs { upload, path } = args;
     if let Ok(mut uploads) = state.uploads.lock() {
+        uploads.cancel(args);
+    }
+}
+
+impl Uploads {
+    fn cancel(&mut self, UploadFileArgs { upload, path }: UploadFileArgs) {
+        let Some(path) = path else {
+            self.sent.remove(&upload);
+            self.cancelled.retain(|(u, _)| u != &upload);
+            return;
+        };
         let key = (upload, path);
-        match uploads.running.remove(&key) {
+        match self.running.remove(&key) {
             Some(abort) => abort.abort(),
             None => {
-                uploads.cancelled.insert(key);
+                self.cancelled.insert(key);
             }
         }
     }
@@ -1015,7 +1101,7 @@ pub async fn send_files(
         return Err(format!("the file was not picked by the user: {bad}"));
     }
     let target = target_chat(&chat_id, thread)?;
-    let gallery_id = request_id();
+    let gallery_id = payload_id(&state, upload.as_ref(), Part::Gallery);
     // A retry of a sending that failed halfway sends only what has not gone.
     let done = upload
         .as_ref()
@@ -1026,8 +1112,7 @@ pub async fn send_files(
         let all = state.kept_files.lock().map_err(|e| e.to_string())?;
         to_send.iter().map(|p| all.get(*p).cloned()).collect()
     };
-    // Files are read and uploaded a few at a time, the first failure stops the rest at once; the
-    // gallery keeps their order.
+    // Files are read and uploaded a few at a time. The gallery keeps their order.
     let uploads: Vec<_> = to_send
         .iter()
         .zip(kept)
@@ -1036,6 +1121,7 @@ pub async fn send_files(
                 web: live.web.clone_light(),
                 target: target.clone(),
                 gallery_id: gallery_id.clone(),
+                file_payload: payload_id(&state, upload.as_ref(), Part::File((*path).clone())),
                 path: (*path).clone(),
                 kept,
                 disk: done.disk.get(*path).cloned().unwrap_or_default(),
@@ -1079,7 +1165,7 @@ pub async fn send_files(
             Uploaded::Cancelled => {}
         }
     }
-    let mut sent = Vec::new();
+    let mut queue = Vec::new();
     let parts = match done.parts {
         Some(parts) => parts,
         None => super::messages::split_text(&live, text.trim()),
@@ -1106,39 +1192,101 @@ pub async fn send_files(
         };
         let (notify, important) = how();
         let msg = wire::with_options(wire::gallery(&target, &gallery_id, images, caption), notify, important);
-        sent.push(send_plain(&live, &chat_id, thread, msg, caption).await?);
         next = next.max(usize::from(!parts.is_empty()));
-        mark_sent(&state, upload.as_ref(), |s| {
-            s.texts = next;
-            s.paths.extend(image_paths);
+        queue.push(Queued {
+            msg,
+            caption,
+            texts: next,
+            paths: image_paths,
         });
     }
     for (i, part) in parts.iter().enumerate().skip(next) {
         let (notify, important) = how();
-        let msg = wire::with_options(wire::plain_text(&target, &request_id(), part), notify, important);
-        sent.push(send_plain(&live, &chat_id, thread, msg, part).await?);
-        mark_sent(&state, upload.as_ref(), |s| s.texts = i + 1);
+        let payload = payload_id(&state, upload.as_ref(), Part::Text(i));
+        let msg = wire::with_options(wire::plain_text(&target, &payload, part), notify, important);
+        queue.push(Queued {
+            msg,
+            caption: part,
+            texts: i + 1,
+            paths: vec![],
+        });
     }
     for (path, payload, info) in files {
         let msg = json!({ "Plain": { "ChatId": target, "PayloadId": payload, "MiscFile": { "FileInfo": info } } });
         let (notify, important) = how();
-        let msg = wire::with_options(msg, notify, important);
-        sent.push(send_plain(&live, &chat_id, thread, msg, "").await?);
-        mark_sent(&state, upload.as_ref(), |s| {
-            s.paths.insert(path);
+        queue.push(Queued {
+            msg: wire::with_options(msg, notify, important),
+            caption: "",
+            texts: parts.len(),
+            paths: vec![path],
         });
     }
-    if let Some(upload) = &upload
+    let sent = send_parts(&state, upload.as_ref(), &parts, done.texts, queue, |msg, caption| {
+        send_plain(&live, &chat_id, thread, msg, caption)
+    })
+    .await?;
+    if sent.unsent.is_none()
+        && let Some(upload) = &upload
         && let Ok(mut uploads) = state.uploads.lock()
     {
         uploads.sent.remove(upload);
     }
     if let Ok(mut kept) = state.kept_files.lock() {
-        for p in &paths {
+        let finished = if sent.unsent.is_some() {
+            &sent.sent_paths
+        } else {
+            &paths
+        };
+        for p in finished {
             kept.remove(p);
         }
     }
-    note_files(&state, &live.me, &sent);
+    note_files(&state, &live.me, &sent.messages);
+    Ok(sent)
+}
+
+/// One push and the text count and paths to acknowledge only after it succeeds.
+struct Queued<'a> {
+    msg: Value,
+    caption: &'a str,
+    texts: usize,
+    paths: Vec<String>,
+}
+
+async fn send_parts<'a, F: Future<Output = Result<Message, String>>>(
+    state: &AppState,
+    upload: Option<&String>,
+    parts: &[String],
+    mut acknowledged: usize,
+    queue: Vec<Queued<'a>>,
+    mut push: impl FnMut(Value, &'a str) -> F,
+) -> Result<mostik_ipc::SentFiles, String> {
+    let mut sent = mostik_ipc::SentFiles::default();
+    for Queued {
+        msg,
+        caption,
+        texts,
+        paths,
+    } in queue
+    {
+        match push(msg, caption).await {
+            Ok(message) => sent.messages.push(message),
+            Err(why) if sent.messages.is_empty() => return Err(why),
+            Err(why) => {
+                sent.unsent = Some(mostik_ipc::Unsent {
+                    text: parts[acknowledged..].join("\n"),
+                    why,
+                });
+                break;
+            }
+        }
+        acknowledged = texts;
+        mark_sent(state, upload, |s| {
+            s.texts = texts;
+            s.paths.extend(paths.iter().cloned());
+        });
+        sent.sent_paths.extend(paths);
+    }
     Ok(sent)
 }
 
@@ -1160,6 +1308,7 @@ struct Upload {
     web: WebClient,
     target: String,
     gallery_id: String,
+    file_payload: String,
     path: String,
     kept: Option<bytes::Bytes>,
     disk: DiskUpload,
@@ -1272,6 +1421,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         mut web,
         target,
         gallery_id,
+        file_payload,
         path,
         kept,
         disk,
@@ -1289,19 +1439,17 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         }
     };
     if on_disk > cmd::MAX_UPLOAD {
-        let file = match kept {
-            Some(bytes) => DiskFile::Memory(bytes),
-            None => DiskFile::Path(p.to_owned()),
-        };
         let video = mime.type_() == "video";
         let to = DiskTarget {
+            path: p,
             chat: &target,
             name: &name,
             video,
+            payload: file_payload,
             size: on_disk,
             stamp,
         };
-        return upload_to_disk(&mut web, to, file, disk, disk_step, progress).await;
+        return upload_to_disk(&mut web, to, kept, disk, disk_step, progress).await;
     }
     let bytes = match kept {
         Some(bytes) => bytes,
@@ -1312,7 +1460,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
     let dims = (mime.type_() == "image")
         .then(|| imagesize::blob_size(&bytes).ok())
         .flatten();
-    let payload = if dims.is_some() { gallery_id } else { request_id() };
+    let payload = if dims.is_some() { gallery_id } else { file_payload };
     let total = size as u64;
     let id = web
         .upload_file_with_progress(
@@ -1324,18 +1472,29 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
             Arc::new(move |sent| progress(sent, total)),
         )
         .await
-        .map_err(|e| match e {
-            // The storage's own refusal: `upload: HTTP <status> <data.code>`, no file name in it.
-            WebError::BadResponse(s) if s.starts_with("upload: HTTP ") && s.ends_with(" bad_file") => {
-                format!("{name}: {}", cmd::FILE_REFUSED)
-            }
-            e => format!("{name}: {e}"),
-        })?;
+        .map_err(|e| upload_error(&name, e))?;
     let info = wire::file_info(&id, &name, size);
     Ok(match dims {
         Some(d) => Uploaded::Image(wire::gallery_image(d.width as u64, d.height as u64, info)),
         None => Uploaded::File(payload, info),
     })
+}
+
+/// Both upload routes report the same known errors. The transport details stay in the log.
+fn upload_error(name: &str, error: WebError) -> String {
+    let reason = match &error {
+        WebError::DiskFull => cmd::DISK_FULL,
+        WebError::FileChanged => cmd::FILE_CHANGED,
+        WebError::DiskTooLarge => cmd::DISK_FILE_TOO_LARGE,
+        WebError::Stalled => cmd::UPLOAD_STALLED,
+        WebError::BadResponse(s) if s.starts_with("upload: HTTP ") && s.ends_with(" bad_file") => cmd::FILE_REFUSED,
+        WebError::Http(_) | WebError::Net(_) | WebError::Unavailable { .. } => {
+            eprintln!("upload failed: {error:?}");
+            cmd::UPLOAD_OFFLINE
+        }
+        _ => return format!("{name}: {error}"),
+    };
+    format!("{name}: {reason}")
 }
 
 /// What of the try before (`done`) holds for the file as it is now: all of it, or nothing for a
@@ -1355,9 +1514,11 @@ fn carried(done: DiskUpload, size: u64, stamp: Option<std::time::SystemTime>) ->
 /// Where a file through Yandex Disk goes: chat `chat`, under `name`; a `video` gets a preview.
 /// `size` and `stamp` (when it was last changed) tell the file from one changed since a try before.
 struct DiskTarget<'a> {
+    path: &'a std::path::Path,
     chat: &'a str,
     name: &'a str,
     video: bool,
+    payload: String,
     size: u64,
     stamp: Option<std::time::SystemTime>,
 }
@@ -1371,28 +1532,25 @@ struct DiskTarget<'a> {
 async fn upload_to_disk(
     web: &mut WebClient,
     to: DiskTarget<'_>,
-    file: DiskFile,
+    kept: Option<bytes::Bytes>,
     done: DiskUpload,
     step: Arc<dyn Fn(DiskUpload) + Send + Sync>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<Uploaded, String> {
     let DiskTarget {
+        path,
         chat,
         name,
         video,
+        payload,
         size,
         stamp,
     } = to;
-    let failed = |e: WebError| match e {
-        WebError::DiskFull => format!("{name}: {}", cmd::DISK_FULL),
-        WebError::DiskTooLarge => format!("{name}: {}", cmd::DISK_FILE_TOO_LARGE),
-        WebError::Stalled => format!("{name}: {}", cmd::UPLOAD_STALLED),
-        e => format!("{name}: {e}"),
-    };
+    let failed = |e| upload_error(name, e);
     let mut disk = carried(done, size, stamp);
     if let Some(id) = &disk.file_id {
         progress(size, size);
-        return Ok(Uploaded::File(request_id(), wire::disk_file_info(id, name, size)));
+        return Ok(Uploaded::File(payload, wire::disk_file_info(id, name, size)));
     }
     let location = match disk.location.clone() {
         Some(location) => {
@@ -1400,6 +1558,10 @@ async fn upload_to_disk(
             location
         }
         None => {
+            let file = match kept {
+                Some(bytes) => DiskFile::Memory(bytes),
+                None => DiskFile::open(path, size, stamp).await.map_err(&failed)?,
+            };
             progress(0, size);
             let moved = Arc::new(Moved::default());
             let sent = {
@@ -1409,7 +1571,8 @@ async fn upload_to_disk(
                     progress(sent, size);
                 }) as Arc<dyn Fn(u64) + Send + Sync>
             };
-            let fresh = match old_url_to_use(web, &disk, std::time::Instant::now()).await {
+            let old = old_url_to_use(&disk, std::time::Instant::now(), async |url| web.disk_offset(url).await).await;
+            let fresh = match old {
                 Some(url) => match web.disk_put(&url, &file, size, true, sent.clone()).await {
                     Ok(location) => Some(location),
                     // Broken off again: the next retry goes on at the same address, unless it
@@ -1419,7 +1582,9 @@ async fn upload_to_disk(
                         step(disk.clone());
                         return Err(failed(e));
                     }
-                    Err(e @ WebError::DiskTooLarge) => return Err(failed(e)),
+                    Err(e @ (WebError::DiskTooLarge | WebError::FileChanged | WebError::Read(_))) => {
+                        return Err(failed(e));
+                    }
                     // The address no longer takes the file (an expired one may answer as if the
                     // Disk were full): a new one, from the start; the Disk tells there if it is.
                     Err(e) => {
@@ -1477,15 +1642,19 @@ async fn upload_to_disk(
     };
     disk.file_id = Some(id.clone());
     step(disk);
-    Ok(Uploaded::File(request_id(), wire::disk_file_info(&id, name, size)))
+    Ok(Uploaded::File(payload, wire::disk_file_info(&id, name, size)))
 }
 
 /// The Disk address of a try before to go on at, if any (see [`OldUrl`]): one quiet for long only
 /// if it answers when asked how much it has.
-async fn old_url_to_use(web: &WebClient, disk: &DiskUpload, now: std::time::Instant) -> Option<String> {
+async fn old_url_to_use(
+    disk: &DiskUpload,
+    now: std::time::Instant,
+    probe: impl AsyncFnOnce(&str) -> Result<u64, WebError>,
+) -> Option<String> {
     match disk.old_url(now) {
         OldUrl::GoOn(url) => Some(url.to_owned()),
-        OldUrl::Ask(url) => match web.disk_offset(url).await {
+        OldUrl::Ask(url) => match probe(url).await {
             Ok(_) => Some(url.to_owned()),
             Err(e) => {
                 eprintln!("disk upload: the address quiet for long does not answer ({e}), a new one");
@@ -1529,6 +1698,89 @@ mod tests {
     use mostik_core::{Attachment, AttachmentKind, Forwarded, UserId};
 
     use super::*;
+
+    #[test]
+    fn both_storage_services_report_connection_errors_without_details() {
+        let network = reqwest::Client::new().get("://").build().unwrap_err();
+        for err in [
+            WebError::from(network),
+            WebError::Unavailable {
+                method: "upload".into(),
+                status: 503,
+            },
+        ] {
+            assert_eq!(upload_error("a.txt", err), format!("a.txt: {}", cmd::UPLOAD_OFFLINE));
+        }
+        for (error, why) in [
+            (
+                WebError::BadResponse("upload: HTTP 400 bad_file".into()),
+                cmd::FILE_REFUSED,
+            ),
+            (WebError::FileChanged, cmd::FILE_CHANGED),
+            (WebError::DiskFull, cmd::DISK_FULL),
+            (WebError::DiskTooLarge, cmd::DISK_FILE_TOO_LARGE),
+            (WebError::Stalled, cmd::UPLOAD_STALLED),
+        ] {
+            assert_eq!(upload_error("a", error), format!("a: {why}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn composer_thumbnails_are_small_for_pasted_and_picked_pictures() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(640, 320)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = png.into_inner();
+        let path = std::env::temp_dir().join(format!("mostik-thumb-{}.png", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let picked = serve_thumbnail(path.display().to_string(), None).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(picked.1, "image/png");
+        let thumb = image::load_from_memory(&picked.0).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (64, 32));
+        assert_eq!(serve_thumbnail(String::new(), Some(data.into())).await.unwrap(), picked);
+    }
+
+    #[test]
+    fn thumbnails_follow_camera_orientation_and_support_gif_and_bmp() {
+        use image::{DynamicImage, ImageFormat};
+        use std::io::Cursor;
+
+        let picture = DynamicImage::new_rgb8(160, 80);
+        for format in [ImageFormat::Jpeg, ImageFormat::Gif, ImageFormat::Bmp] {
+            let mut encoded = Cursor::new(Vec::new());
+            picture.write_to(&mut encoded, format).unwrap();
+            let mut data = encoded.into_inner();
+            let expected = if format == ImageFormat::Jpeg {
+                // APP1 with a little-endian EXIF orientation tag (6 = 90 degrees clockwise).
+                let exif = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+                data.splice(2..2, exif.iter().copied());
+                (32, 64)
+            } else {
+                (64, 32)
+            };
+            let png = thumbnail(Cursor::new(&data), data.len() as u64).unwrap();
+            let thumb = image::load_from_memory(&png).unwrap();
+            assert_eq!((thumb.width(), thumb.height()), expected, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_thumbnails_stop_before_reading_the_body() {
+        let mut png = vec![0; 65536];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&10000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&10000u32.to_be_bytes());
+        assert_eq!(imagesize::blob_size(&png).unwrap().width, 10000);
+        let mut source = std::io::Cursor::new(png);
+        assert!(thumbnail(&mut source, mostik_ipc::THUMB_MAX + 1).is_none());
+        assert_eq!(source.position(), 0);
+        assert!(thumbnail(&mut source, 65536).is_none());
+        assert!(source.position() < 65536);
+        assert!(thumbnail(std::io::Cursor::new(b"broken"), 6).is_none());
+    }
 
     /// A file saved before a restart is found again while it is in its place, for its account
     /// only; saving it again keeps one entry, and the oldest go past the limit.
@@ -1659,6 +1911,104 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_late_failure_returns_only_acknowledged_messages_and_keeps_the_rest() {
+        let state = AppState::default();
+        let id = String::from("up1");
+        let parts = ["caption".into(), "second".into(), "third".into()];
+        let part = |texts, paths| Queued {
+            msg: Value::Null,
+            caption: "",
+            texts,
+            paths,
+        };
+        for (fail_at, rest, paths) in [
+            (0, "", vec![]),
+            (1, "second\nthird", vec!["a", "b"]),
+            (2, "third", vec!["a", "b"]),
+            (4, "", vec!["a", "b", "c"]),
+            (5, "", vec!["a", "b", "c", "d"]),
+        ] {
+            let queue = vec![
+                part(1, vec!["a".into(), "b".into()]),
+                part(2, vec![]),
+                part(3, vec![]),
+                part(3, vec!["c".into()]),
+                part(3, vec!["d".into()]),
+            ];
+            let mut calls = 0;
+            let sent = send_parts(&state, Some(&id), &parts, 0, queue, |_, _| {
+                let failed = calls == fail_at;
+                calls += 1;
+                std::future::ready(if failed {
+                    Err("offline".into())
+                } else {
+                    Ok(message(vec![], vec![]))
+                })
+            })
+            .await;
+            if fail_at == 0 {
+                assert_eq!(sent.unwrap_err(), "offline");
+                continue;
+            }
+            let sent = sent.unwrap();
+            assert_eq!(sent.messages.len(), fail_at);
+            assert_eq!(sent.sent_paths, paths);
+            assert_eq!(
+                sent.unsent,
+                (fail_at < 5).then(|| mostik_ipc::Unsent {
+                    text: rest.into(),
+                    why: "offline".into()
+                })
+            );
+            let done = state.uploads.lock().unwrap().sent.remove(&id).unwrap();
+            assert_eq!(done.texts, fail_at.min(3));
+            assert_eq!(done.paths.into_iter().collect::<Vec<_>>(), paths);
+        }
+    }
+
+    #[test]
+    fn removing_a_failed_send_releases_only_its_retry_state() {
+        let mut uploads = Uploads::default();
+        for id in ["one", "two"] {
+            uploads.sent.insert(id.into(), SentParts::default());
+            uploads.cancel(UploadFileArgs {
+                upload: id.into(),
+                path: Some("file".into()),
+            });
+        }
+        uploads.cancel(UploadFileArgs {
+            upload: "one".into(),
+            path: None,
+        });
+        assert!(!uploads.sent.contains_key("one"));
+        assert!(uploads.sent.contains_key("two"));
+        assert_eq!(
+            uploads.cancelled.into_iter().collect::<Vec<_>>(),
+            [("two".into(), "file".into())]
+        );
+    }
+
+    #[test]
+    fn ambiguous_push_retries_reuse_only_the_same_parts_payload() {
+        let state = AppState::default();
+        let id = "up1".to_owned();
+        let other = "up2".to_owned();
+        let mut ids = std::collections::BTreeSet::new();
+        for part in [
+            Part::Gallery,
+            Part::Text(0),
+            Part::Text(1),
+            Part::File("x".into()),
+            Part::File("y".into()),
+        ] {
+            let first = payload_id(&state, Some(&id), part.clone());
+            assert!(ids.insert(first.clone()));
+            assert_eq!(first, payload_id(&state, Some(&id), part.clone()));
+            assert_ne!(first, payload_id(&state, Some(&other), part));
+        }
+    }
+
     /// A retry of a sending that failed halfway knows what has gone; one without an id records nothing.
     #[test]
     fn sent_parts_are_kept_by_sending() {
@@ -1699,16 +2049,18 @@ mod tests {
         let steps = Arc::new(std::sync::Mutex::new(0));
         let counted = steps.clone();
         let to = DiskTarget {
+            path: std::path::Path::new("/nonexistent/x.bin"),
             chat: "0/0/c",
             name: "x.bin",
             video: false,
+            payload: "payload".into(),
             size,
             stamp: None,
         };
         let got = upload_to_disk(
             &mut web,
             to,
-            DiskFile::Path("/nonexistent/x.bin".into()),
+            None,
             done,
             Arc::new(move |_| *counted.lock().unwrap() += 1),
             Arc::new(|_, _| {}),
@@ -1820,7 +2172,12 @@ mod tests {
     /// that refuses or does not answer gives way to a new one; a lately active one is not asked.
     #[tokio::test]
     async fn an_address_quiet_for_long_is_asked_first() {
-        let web = WebClient::new(Default::default(), "Mostik/test".into()).unwrap();
+        // The real Disk probe only accepts Yandex HTTPS URLs. Exercise the same HEAD on loopback.
+        async fn probe(url: &str) -> Result<u64, WebError> {
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            http.head(url).send().await?.error_for_status()?;
+            Ok(0)
+        }
         let now = std::time::Instant::now();
         let quiet = |url: &str| DiskUpload {
             url: Some(url.into()),
@@ -1831,26 +2188,26 @@ mod tests {
         let ok = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
         let (url, asked) = fake_disk(ok).await;
         assert_eq!(
-            old_url_to_use(&web, &quiet(&url), later).await.as_deref(),
+            old_url_to_use(&quiet(&url), later, probe).await.as_deref(),
             Some(url.as_str())
         );
         assert_eq!(*asked.lock().unwrap(), ["HEAD"]);
         // Lately active: gone on at with no question.
         assert_eq!(
-            old_url_to_use(&web, &quiet(&url), now).await.as_deref(),
+            old_url_to_use(&quiet(&url), now, probe).await.as_deref(),
             Some(url.as_str())
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
         let gone = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let (url, asked) = fake_disk(gone).await;
-        assert_eq!(old_url_to_use(&web, &quiet(&url), later).await, None);
+        assert_eq!(old_url_to_use(&quiet(&url), later, probe).await, None);
         assert_eq!(*asked.lock().unwrap(), ["HEAD"]);
         // Nobody there.
         let closed = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/upload-target/x", listener.local_addr().unwrap())
         };
-        assert_eq!(old_url_to_use(&web, &quiet(&closed), later).await, None);
+        assert_eq!(old_url_to_use(&quiet(&closed), later, probe).await, None);
     }
 
     #[test]

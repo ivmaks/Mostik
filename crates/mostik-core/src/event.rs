@@ -42,6 +42,9 @@ pub enum LiveEvent {
     /// for the names of the people it mentions.
     Upsert {
         message: Box<Message>,
+        /// The sender's id for an outgoing message, when echoed to its author.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_id: Option<String>,
         author: Option<User>,
         mentioned: Vec<User>,
         /// How the sender wants the members told of it.
@@ -69,9 +72,14 @@ pub enum LiveEvent {
         #[serde(default)]
         version: u64,
     },
-    /// The user read the chat (possibly on another device).
+    /// The user read the chat (possibly on another device) up to message `ts`, numbered `seq_no`;
+    /// 0 for a marker that did not say. Messages after it are still unread.
     Seen {
         chat_id: ChatId,
+        #[serde(default)]
+        ts: Timestamp,
+        #[serde(default)]
+        seq_no: u64,
     },
     /// Someone else read the chat up to message `ts`; `reads` are that message's counters, if
     /// it is the user's.
@@ -81,10 +89,15 @@ pub enum LiveEvent {
         ts: Timestamp,
         reads: Option<Reads>,
     },
-    /// The user read the thread of message `parent` in `chat_id` (possibly on another device).
+    /// The user read the thread of message `parent` in `chat_id` (possibly on another device) up
+    /// to reply `ts`, numbered `seq_no` in the thread; 0 for a marker that did not say.
     ThreadSeen {
         chat_id: ChatId,
         parent: Timestamp,
+        #[serde(default)]
+        ts: Timestamp,
+        #[serde(default)]
+        seq_no: u64,
     },
     /// A person came online (their `Heartbeat` arrived).
     Online {
@@ -232,6 +245,25 @@ mod tests {
             json!({ "type": "peer_seen", "chat_id": "c1", "user": "u1", "ts": 7, "reads": null }),
         );
         pinned(
+            LiveEvent::Seen {
+                chat_id: chat("c1"),
+                ts: 7,
+                seq_no: 3,
+            },
+            json!({ "type": "seen", "chat_id": "c1", "ts": 7, "seq_no": 3 }),
+        );
+        // A marker from an older backend says only the chat.
+        assert_eq!(
+            serde_json::from_value::<LiveEvent>(json!({ "type": "thread_seen", "chat_id": "c1", "parent": 5 }))
+                .unwrap(),
+            LiveEvent::ThreadSeen {
+                chat_id: chat("c1"),
+                parent: 5,
+                ts: 0,
+                seq_no: 0,
+            }
+        );
+        pinned(
             LiveEvent::ChatChanged {
                 chat_id: chat("c1"),
                 name: Some("dev".into()),
@@ -270,6 +302,7 @@ mod tests {
         let author = snapshot.users.first().cloned();
         let json = round_trip(LiveEvent::Upsert {
             message: Box::new(message),
+            payload_id: Some("payload".into()),
             author,
             mentioned: vec![],
             alert: Alert::Quiet,

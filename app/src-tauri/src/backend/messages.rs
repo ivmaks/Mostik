@@ -17,6 +17,7 @@ use mostik_yandex::xiva_client::XivaError;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 
+use super::calls::note_calls;
 use super::events::unnamed_mentions;
 use super::files::prefetch_previews;
 use super::{AppState, EVENT, Live, fill_profiles, live, note_files, push, sending_options, target_chat};
@@ -45,6 +46,7 @@ pub async fn history(
         thread,
         limit,
     } = args;
+    let session = state.session.current();
     let live = live(&state).await?;
     let target = target_chat(&chat_id, thread)?;
     let span = after.map_or(Span::Before(before), Span::After);
@@ -67,7 +69,9 @@ pub async fn history(
     users.extend(unnamed_mentions(&data.messages, &users));
     if let Ok(mut sh) = live.shared.lock() {
         if span == Span::Before(None) && thread.is_none() {
-            sh.last.extend(data.last);
+            for (chat, at) in data.last {
+                sh.advance_last(chat, at);
+            }
         }
         // Someone already known by name needs no directory request; a stand-in name is not known.
         users.retain(|u| !sh.names.contains_key(&u.id.0));
@@ -95,6 +99,7 @@ pub async fn history(
     }
     prefetch_previews(live.clone(), &data.messages);
     note_files(&state, &live.me, &data.messages);
+    note_calls(&state, session, &live.me, &data.messages, false);
     let peer_seen = match thread {
         None => data.chats.first().map_or(0, |c| c.peer_seen_ts),
         Some(_) => 0,
@@ -213,6 +218,7 @@ pub async fn send_message(
     args: Args<cmd::SendMessage>,
 ) -> Result<Out<cmd::SendMessage>, String> {
     let SendArgs {
+        send,
         chat_id: ChatId(chat_id),
         text,
         thread,
@@ -227,11 +233,12 @@ pub async fn send_message(
     let parts = split_text(&live, &text);
     let mut messages = Vec::with_capacity(parts.len());
     for (i, part) in parts.iter().enumerate() {
+        let payload = send.as_ref().map_or_else(request_id, |send| send.payload(i));
         let msg = match (&reply, i) {
-            (Some(r), 0) => wire::reply(&target, &request_id(), part, &target, r.ts, r.quote.as_deref()),
-            _ => wire::plain_text(&target, &request_id(), part),
+            (Some(r), 0) => wire::reply(&target, &payload, part, &target, r.ts, r.quote.as_deref()),
+            _ => wire::plain_text(&target, &payload, part),
         };
-        let (notify, important) = sending_options(options, i == 0);
+        let (notify, important) = sending_options(options, i == 0 && !options.follows);
         let sent = match push(&live, wire::with_options(msg, notify, important))
             .await
             .and_then(|r| sent_from_reply(&r))
@@ -300,7 +307,7 @@ pub async fn edit_message(
     let target = target_chat(&chat_id, thread)?;
     let msg = if whole {
         let original = original_plain(&live, &target, ts).await?;
-        wire::edit_whole(&original, &target, ts, &text)
+        wire::edit_whole(&original, &target, ts, &text).ok_or(cmd::INVALID_ORIGINAL)?
     } else {
         wire::edit_text(&target, ts, &request_id(), &text)
     };
@@ -534,6 +541,23 @@ pub async fn forward_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_or_reply_retry_uses_the_original_payload_even_after_a_partial_send() {
+        let mut send = cmd::TextSend {
+            id: "one".into(),
+            part: 0,
+        };
+        let first = send.payload(0);
+        let second = send.payload(1);
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        assert_ne!(first, second);
+        assert_eq!(send.payload(0), first);
+        send.part = 1;
+        assert_eq!(send.payload(0), second);
+        send.id = "two".into();
+        assert_ne!(send.payload(0), second);
+    }
 
     #[test]
     fn a_page_towards_the_present_is_full_while_limit_records_follow_the_time() {

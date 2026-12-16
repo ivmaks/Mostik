@@ -109,6 +109,12 @@ pub(super) fn HoverTip() -> impl IntoView {
     // the timer.
     let owner = StoredValue::new_local(None::<web_sys::Element>);
     let waiting = StoredValue::new_local(None::<(web_sys::Element, TimeoutHandle)>);
+    // Moving between an icon and the padding of a pressed button can fire another mouseover.
+    let pressed = StoredValue::new_local(None::<web_sys::Element>);
+    let element = |target: Option<web_sys::EventTarget>| {
+        target.and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+    };
+    let tip_owner = |el: web_sys::Element| el.closest("[data-tip]").ok().flatten();
     let stop_waiting = move || {
         if let Some((_, timer)) = waiting.try_update_value(Option::take).flatten() {
             timer.clear();
@@ -139,10 +145,12 @@ pub(super) fn HoverTip() -> impl IntoView {
         }
     };
     scoped_window_listener(ev::mouseover, move |e| {
-        let el = e
-            .target()
-            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
-            .and_then(|el| el.closest("[data-tip]").ok().flatten());
+        let target = element(e.target());
+        if pressed.with_value(|p| p.as_ref().is_some_and(|p| p.contains(target.as_deref()))) {
+            return;
+        }
+        pressed.set_value(None);
+        let el = target.and_then(tip_owner);
         let Some(el) = el else { return hide() };
         let delay = el.get_attribute("data-tip-delay").and_then(|d| d.parse::<u64>().ok());
         let Some(delay) = delay else {
@@ -172,10 +180,14 @@ pub(super) fn HoverTip() -> impl IntoView {
     scoped_window_listener(ev::mouseout, move |e| {
         // The pointer left the window.
         if e.related_target().is_none() {
+            pressed.set_value(None);
             hide();
         }
     });
-    scoped_window_listener(ev::mousedown, move |_| hide());
+    scoped_window_listener(ev::mousedown, move |e| {
+        pressed.set_value(element(e.target()).and_then(tip_owner));
+        hide();
+    });
     scoped_window_listener(ev::wheel, move |_| hide());
     let node = NodeRef::<html::Div>::new();
     // Shifts the tip back inside the window when the element is near its edge.

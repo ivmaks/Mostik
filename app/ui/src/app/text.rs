@@ -2,7 +2,10 @@
 //! emoji.
 
 use leptos::prelude::*;
-use mostik_core::markup::{Inline, MENTION_ALL, Me, Mentionable, parse_inline};
+use mostik_core::markup::{
+    Inline, MENTION_ALL, Me, Mentionable, is_meeting_url, mismatched_link_destination, parse_inline,
+    parse_nested_mentions,
+};
 use mostik_core::*;
 
 use crate::i18n::tr;
@@ -46,75 +49,146 @@ fn render_blocks(text: &str, who: &Mentionable, me: Me, edited: bool, links: boo
 fn render_inline(text: &str, who: &Mentionable, me: Me, links: bool) -> AnyView {
     parse_inline(text, who)
         .into_iter()
+        .map(|p| render_span(p, who, me, links, false))
+        .collect_view()
+        .into_any()
+}
+
+fn render_mentions(text: &str, who: &Mentionable, me: Me, in_caption: bool) -> AnyView {
+    parse_nested_mentions(text, who)
+        .into_iter()
         .map(|p| match p {
-            // The address as written, after a caption that differs from it.
-            Inline::Link { text, url } if !links => {
-                let shown = if text == url { url } else { format!("{text} ({url})") };
-                view! { <span class="msg-link-text">{shown}</span> }.into_any()
-            }
-            // Plain text: a chip that looks like a mention would point and underline as if it opened someone.
-            Inline::UserMention { name, .. } if !links => {
-                let name = name.unwrap_or_else(|| tr().unknown_user.to_owned());
-                view! { <span class="mention-text">"@"{name}</span> }.into_any()
-            }
-            Inline::Mention(n) | Inline::ChannelMention(n) if !links => {
-                view! { <span class="mention-text">"@"{n}</span> }.into_any()
-            }
-            Inline::MentionAll if !links => view! { <span class="mention-text">"@"{MENTION_ALL}</span> }.into_any(),
-            Inline::Text(t) => custom_text(t),
-            Inline::Bold(t) => view! { <b>{t}</b> }.into_any(),
-            Inline::Italic(t) => view! { <i>{t}</i> }.into_any(),
-            Inline::Strike(t) => view! { <s>{t}</s> }.into_any(),
-            Inline::Underline(t) => view! { <u>{t}</u> }.into_any(),
-            Inline::Code(t) => view! { <code>{t}</code> }.into_any(),
-            Inline::Link { text, url } => {
-                let (target, middle) = (url.clone(), url.clone());
-                // A middle click is no `click`: left to the webview, WebKitGTK opens the link
-                // right in the app window. It opens in the default browser, like a click. Its
-                // release would also paste the X11 selection into the focused message field.
-                view! {
-                    <a class="msg-link" href=url.clone() title=url on:click=move |e| {
-                        e.prevent_default();
-                        ops::open_url(ctx(), target.clone());
-                    } on:auxclick=move |e| {
-                        e.prevent_default();
-                        if e.button() == 1 {
-                            ops::open_url(ctx(), middle.clone());
-                        }
-                    } on:mouseup=|e| {
-                        if e.button() == 1 {
-                            e.prevent_default();
-                        }
-                    }>{text}</a>
-                }
-                .into_any()
-            }
-            Inline::Mention(n) => {
-                let cls = if n == me.name { "mention me" } else { "mention" };
-                view! { <span class=cls>"@"{n}</span> }.into_any()
-            }
-            Inline::UserMention { id, name } => {
-                let cls = if id == me.id {
-                    "mention me person"
-                } else {
-                    "mention person"
-                };
-                let name = name.unwrap_or_else(|| tr().unknown_user.to_owned());
-                let profile = UserId(id);
-                view! {
-                    <span class=cls on:click=move |e| {
-                        e.stop_propagation();
-                        ops::open_profile(ctx(), profile.clone());
-                    }>"@"{name}</span>
-                }
-                .into_any()
-            }
-            // The user is in every public chat that can be mentioned, and in the chat for `@all`.
-            Inline::ChannelMention(n) => view! { <span class="mention me group">"@"{n}</span> }.into_any(),
-            Inline::MentionAll => view! { <span class="mention me group">"@"{MENTION_ALL}</span> }.into_any(),
+            Inline::Text(t) => t.into_any(),
+            p => render_span(p, who, me, true, in_caption),
         })
         .collect_view()
         .into_any()
+}
+
+fn render_span(p: Inline, who: &Mentionable, me: Me, links: bool, in_caption: bool) -> AnyView {
+    let formatted = |t: String| {
+        if links {
+            render_mentions(&t, who, me, in_caption)
+        } else {
+            t.into_any()
+        }
+    };
+    match p {
+        // The address as written, after a caption that differs from it.
+        Inline::Link { text, url } if !links => {
+            let shown = if text == url { url } else { format!("{text} ({url})") };
+            view! { <span class="msg-link-text">{shown}</span> }.into_any()
+        }
+        // Plain text: a chip that looks like a mention would point and underline as if it opened someone.
+        Inline::UserMention { name, .. } if !links => {
+            let name = name.unwrap_or_else(|| tr().unknown_user.to_owned());
+            view! { <span class="mention-text">"@"{name}</span> }.into_any()
+        }
+        Inline::Mention(n) | Inline::ChannelMention(n) if !links => {
+            view! { <span class="mention-text">"@"{n}</span> }.into_any()
+        }
+        Inline::MentionAll if !links => view! { <span class="mention-text">"@"{MENTION_ALL}</span> }.into_any(),
+        Inline::Text(t) => custom_text(t),
+        Inline::Bold(t) => view! { <b>{formatted(t)}</b> }.into_any(),
+        Inline::Italic(t) => view! { <i>{formatted(t)}</i> }.into_any(),
+        Inline::Strike(t) => view! { <s>{formatted(t)}</s> }.into_any(),
+        Inline::Underline(t) => view! { <u>{formatted(t)}</u> }.into_any(),
+        Inline::Code(t) => view! { <code>{t}</code> }.into_any(),
+        Inline::Link { text, url } => render_link(text, url, who, me),
+        Inline::Mention(n) => {
+            let cls = if n == me.name { "mention me" } else { "mention" };
+            view! { <span class=cls>"@"{n}</span> }.into_any()
+        }
+        Inline::UserMention { id, name } => {
+            let cls = match (id == me.id, in_caption) {
+                (true, true) => "mention me",
+                (false, true) => "mention",
+                (true, false) => "mention me person",
+                (false, false) => "mention person",
+            };
+            let name = name.unwrap_or_else(|| tr().unknown_user.to_owned());
+            if in_caption {
+                return view! { <span class=cls>"@"{name}</span> }.into_any();
+            }
+            let profile = UserId(id);
+            view! {
+                <span class=cls on:click=move |e| {
+                    e.stop_propagation();
+                    ops::open_profile(ctx(), profile.clone());
+                }>"@"{name}</span>
+            }
+            .into_any()
+        }
+        // The user is in every public chat that can be mentioned, and in the chat for `@all`.
+        Inline::ChannelMention(n) => view! { <span class="mention me group">"@"{n}</span> }.into_any(),
+        Inline::MentionAll => view! { <span class="mention me group">"@"{MENTION_ALL}</span> }.into_any(),
+    }
+}
+
+fn confirm_meeting_link(caption: &str, url: &str) -> bool {
+    caption != url && url.strip_prefix("https://") != Some(caption) && is_meeting_url(url)
+}
+
+#[component]
+pub(super) fn ConfirmMeetingDialog(url: String) -> impl IntoView {
+    let c = ctx();
+    let close = move || c.confirm_meeting.set(None);
+    view! {
+        <crate::modal::Modal alert=tr().call_join_confirm on_close=Callback::new(move |_| close())>
+            <header><h2>{tr().call_join_confirm}</h2></header>
+            <p class="msg-text meeting-address"><bdi dir="ltr">{url.clone()}</bdi></p>
+            <div class="modal-actions">
+                <button class="btn" on:click=move |_| close()>{tr().cancel}</button>
+                <button class="btn primary" on:click=move |_| {
+                    close();
+                    ops::open_url(c, url.clone());
+                }>{tr().call_join}</button>
+            </div>
+        </crate::modal::Modal>
+    }
+}
+
+fn render_link(text: String, url: String, who: &Mentionable, me: Me) -> AnyView {
+    let confirm = confirm_meeting_link(&text, &url);
+    let destination = mismatched_link_destination(&text, &url);
+    let caption = if text == url {
+        view! { <bdi dir="ltr">{text}</bdi> }.into_any()
+    } else {
+        render_mentions(&text, who, me, true)
+    };
+    let label = if let Some(destination) = destination {
+        view! { <bdi>{caption}</bdi>" "<bdi dir="ltr">"("{destination}")"</bdi> }.into_any()
+    } else {
+        caption
+    };
+    let target = url.clone();
+    let open = move || {
+        let c = ctx();
+        if confirm {
+            c.confirm_meeting.set(Some(target.clone()));
+        } else {
+            ops::open_url(c, target.clone());
+        }
+    };
+    let open_middle = open.clone();
+    // A middle click is no `click`: left to the webview, WebKitGTK opens the link
+    // right in the app window. Its release can also paste the X11 selection into the field.
+    view! {
+        <a class="msg-link" href=url.clone() title=url on:click=move |e| {
+            e.prevent_default();
+            open();
+        } on:auxclick=move |e| {
+            e.prevent_default();
+            if e.button() == 1 {
+                open_middle();
+            }
+        } on:mouseup=|e| {
+            if e.button() == 1 {
+                e.prevent_default();
+            }
+        }>{label}</a>
+    }
+    .into_any()
 }
 
 /// Plain text with the custom emoji of its `:name:` codes as images.
@@ -134,4 +208,97 @@ fn custom_text(t: String) -> AnyView {
         })
         .collect_view()
         .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captioned_meeting_links_require_confirmation() {
+        for url in [
+            "https://telemost.yandex.ru/j/123",
+            "HTTPS://telemost.360.yandex.ru/private-join/123?theme=dark",
+            "https://TELEMOST.YANDEX.RU/room/../j/123",
+        ] {
+            assert!(confirm_meeting_link("report.pdf", url));
+            assert!(confirm_meeting_link("https://telemost.yandex.ru/j/456", url));
+            assert!(!confirm_meeting_link(url, url));
+        }
+        let url = "https://telemost.yandex.ru/j/123";
+        assert!(!confirm_meeting_link("telemost.yandex.ru/j/123", url));
+        assert!(confirm_meeting_link("telemost.yandex.ru/j/123 ", url));
+        assert!(confirm_meeting_link("http://telemost.yandex.ru/j/123", url));
+        assert!(!confirm_meeting_link("Meeting", "https://telemost.yandex.ru/"));
+        assert!(!confirm_meeting_link("Meeting", "https://example.org/j/123"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn renders_destination_and_nested_mention_chips() {
+        let who = Mentionable::default();
+        let me = Me { id: "", name: "" };
+        let html = render_inline("[bank.example](https://evil.example/x)", &who, me, true).to_html();
+        assert!(html.contains("evil.example"), "{html}");
+        assert!(html.contains("<bdi dir=\"ltr\">"), "{html}");
+        assert!(html.contains("title=\"https://evil.example/x\""), "{html}");
+        let html = render_inline("[read the report](https://evil.example/x)", &who, me, true).to_html();
+        assert!(!html.contains("<bdi dir=\"ltr\">"), "{html}");
+        for message in [
+            "**@all**",
+            "__@all__",
+            "~~@all~~",
+            "++@all++",
+            "[@all](https://example.org)",
+        ] {
+            let html = render_inline(message, &who, me, true).to_html();
+            assert!(html.contains("class=\"mention me group\""), "{html}");
+        }
+        let html = render_inline("**`@all` https://example.org**", &who, me, true).to_html();
+        assert!(!html.contains("class=\"mention"), "{html}");
+        assert!(!html.contains("<a "), "{html}");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn link_captions_disclose_destinations_unless_they_match() {
+        let who = Mentionable::default();
+        let me = Me { id: "", name: "" };
+        for (markup, disclosed) in [
+            ("[Вход:passport.yandex.ru\u{200d}](https://evil.example)", true),
+            ("[Открыть report.pdf](https://evil.example)", true),
+            ("[Email support](mailto:a@b.ru)", true),
+            ("[Email A@B.ru](mailto:a@b.ru)", true),
+            ("[A@B.ru](mailto:a@b.ru)", false),
+            ("[\u{202e}moc.knab.a](mailto:a@b.ru)", true),
+            ("[Email b@b.ru](mailto:a@b.ru)", true),
+            ("[my_site.example.com](https://my_site.example.com/)", false),
+            ("[https://my_site.example.com](https://my_site.example.com/)", false),
+            ("[passportꓸyandexꓸru](https://evil.example/x)", true),
+            ("[Подробнее…](https://evil.example/x)", false),
+        ] {
+            let html = render_inline(markup, &who, me, true).to_html();
+            assert_eq!(html.contains("<bdi dir=\"ltr\">"), disclosed, "{html}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn caption_mention_uses_link_styling() {
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let who = Mentionable {
+            ids: &[(id, "Anna")],
+            ..Mentionable::default()
+        };
+        for (me, class) in [
+            (Me { id, name: "Anna" }, "mention me"),
+            (Me { id: "", name: "" }, "mention"),
+        ] {
+            let link = render_inline(&format!("[@{id}](https://example.org)"), &who, me, true).to_html();
+            assert!(link.contains(&format!("class=\"{class}\"")), "{link}");
+            assert!(!link.contains("person"), "{link}");
+            let mention = render_inline(&format!("@{id}"), &who, me, true).to_html();
+            assert!(mention.contains(&format!("class=\"{class} person\"")), "{mention}");
+        }
+    }
 }
