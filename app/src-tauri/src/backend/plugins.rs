@@ -6904,7 +6904,7 @@ impl PluginHost {
                 .iter_mut()
                 .find(|g| g.number == r.number && g.generation == self.generation && g.install == self.install)
         }) {
-            g.settle(r.take, r.since, got);
+            g.settle(r.take, r.since, got, Instant::now());
         }
     }
 }

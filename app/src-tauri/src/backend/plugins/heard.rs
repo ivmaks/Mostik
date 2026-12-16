@@ -682,7 +682,7 @@ async fn collect(
                 missed.push("budget".to_owned());
                 continue;
             }
-            g.settle(0, g.since, &[(view.message.thread, view.message.ts)]);
+            g.settle(0, g.since, &[(view.message.thread, view.message.ts)], now);
             read.insert(g.chat.clone());
             room = room.saturating_sub(size);
             by.insert(grant);

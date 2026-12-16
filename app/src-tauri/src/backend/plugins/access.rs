@@ -150,10 +150,12 @@ impl Grant {
     }
 
     /// Ends a read `taken` messages were taken from the budget begun at `from` for: it got the messages
-    /// `got`. Those the plugin had go back too: one that looks at a busy chat again and again would
+    /// `got`, `now`. Those the plugin had go back too: one that looks at a busy chat again and again would
     /// otherwise spend the budget on the same messages and lose the chat for hours. A budget begun anew
-    /// since has nothing of the read to give back, only what it got to count.
-    pub(super) fn settle(&mut self, taken: u32, from: Instant, got: &[Seen]) {
+    /// since, or whose time is over now, has nothing of the read to give back, only what it got to count.
+    pub(super) fn settle(&mut self, taken: u32, from: Instant, got: &[Seen], now: Instant) {
+        // Ended now, it begins anew here: not with the next read, which would forget what this one got.
+        self.begin_budget(now);
         let taken = if from == self.since { taken } else { 0 };
         let new = got.iter().filter(|m| self.given.insert(**m)).count() as u32;
         self.read = self.read.saturating_sub(taken) + new;
@@ -1743,7 +1745,7 @@ mod tests {
         let at = |ts: &[u64]| ts.iter().map(|&ts| (None, ts)).collect::<Vec<Seen>>();
         let mut read = |taken: u32, got: &[u64]| {
             g.read += taken;
-            g.settle(taken, g.since, &at(got));
+            g.settle(taken, g.since, &at(got), g.since);
             g.read
         };
         assert_eq!(read(50, &[1, 2, 3]), 3);
@@ -1754,12 +1756,12 @@ mod tests {
         // Another read is on its way: what it took stays taken.
         g.read += 10;
         g.read += 50;
-        g.settle(50, g.since, &at(&[4, 5]));
+        g.settle(50, g.since, &at(&[4, 5]), g.since);
         assert_eq!(g.read, 15);
-        g.settle(10, g.since, &at(&[5, 6]));
+        g.settle(10, g.since, &at(&[5, 6]), g.since);
         assert_eq!(g.read, 6);
         // A reply in a thread at the time of a message read is another message.
-        g.settle(0, g.since, &[(Some(1), 6)]);
+        g.settle(0, g.since, &[(Some(1), 6)], g.since);
         assert_eq!(g.read, 7);
         // A new budget counts them all anew.
         g.begin_budget(g.since + GRANT_BUDGET_FOR);
@@ -1776,9 +1778,32 @@ mod tests {
         g.read = 1000;
         g.begin_budget(old + GRANT_BUDGET_FOR);
         // A wait gave message 9 under the new budget.
-        g.settle(0, g.since, &[(None, 9)]);
-        g.settle(1, old, &[(None, 9), (None, 10)]);
+        g.settle(0, g.since, &[(None, 9)], g.since);
+        g.settle(1, old, &[(None, 9), (None, 10)], g.since);
         assert_eq!(g.read, 2);
+    }
+
+    /// A read that ends after the time of its budget is over, with nothing else in between, counts what
+    /// it got against the new budget, as it would had another read begun it anew meanwhile.
+    #[test]
+    fn a_read_that_ends_after_its_budget_counts_against_the_new_one() {
+        let ends = |between: bool| {
+            let mut g = grant("0/0/a", ChatRight::Read);
+            let old = g.since;
+            g.read = 949;
+            g.settle(0, old, &[(None, 1)], old);
+            // 50 more are taken just before the end.
+            g.read += 50;
+            let after = old + GRANT_BUDGET_FOR;
+            if between {
+                g.begin_budget(after);
+            }
+            g.settle(50, old, &[(None, 1), (None, 2)], after);
+            (g.read, g.since.duration_since(old), g.given)
+        };
+        let (read, since, given) = ends(false);
+        assert_eq!((read, since, given.len()), (2, GRANT_BUDGET_FOR, 2));
+        assert_eq!((read, since, given), ends(true));
     }
 
     fn known(chats: &[&str], folder: Option<&[&str]>) -> Known {
