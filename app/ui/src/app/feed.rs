@@ -272,6 +272,16 @@ pub(super) fn MessageList() -> impl IntoView {
             ops::saw_first_new(&c.current.get_untracked());
         }
     };
+    // The window is back in front: the line "New" that came into view without the focus is seen now, and the
+    // chat is read at its bottom. A list that fits has no scroll to tell it later.
+    super::scoped_window_listener(leptos::ev::focus, move |_| {
+        request_animation_frame(move || {
+            if let Some(el) = list_ref.try_get_untracked().flatten() {
+                note_line(&el);
+                ops::read_end(c);
+            }
+        });
+    });
     // Where the user is in this chat, for coming back to it: after their scroll and after the list
     // has moved by itself. Not in a stretch of history, which closes when they leave, nor while the
     // place left waits for its message.
