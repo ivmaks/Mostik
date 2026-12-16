@@ -3248,6 +3248,7 @@ version = "0.9.1"
 dependencies = [
  "console_error_panic_hook",
  "emojis",
+ "futures-util",
  "js-sys",
  "leptos",
  "mostik-core",

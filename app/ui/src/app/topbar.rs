@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use futures_util::future::join;
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
@@ -450,12 +451,15 @@ fn SearchResults(
                             .take(20)
                             .collect()
                     });
-                    let found = bridge::search_messages(&q, chats, org, f.clone()).await;
                     // People are found by name, not by a filter.
-                    let people = match q.chars().count() >= 2 && f.is_empty() {
-                        true => bridge::search_people(&q, None).await,
-                        false => Ok(vec![]),
+                    let people = async {
+                        match q.chars().count() >= 2 && f.is_empty() {
+                            true => bridge::search_people(&q, None).await,
+                            false => Ok(vec![]),
+                        }
                     };
+                    let messages = bridge::search_messages(&q, chats, org, f.clone());
+                    let (found, people) = join(messages, people).await;
                     let asked = (Some(n), chat, org);
                     if (
                         seq.try_get_untracked(),
