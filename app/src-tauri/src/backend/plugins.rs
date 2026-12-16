@@ -1421,10 +1421,12 @@ async fn read_plugins(app: &AppHandle) -> bool {
                     return Entry {
                         record,
                         plugin: None,
-                        problem: Some(
+                        problem: Some(t(
+                            &handle,
+                            "запись о плагине изменена не Мостиком: включите плагин, чтобы одобрить его заново".into(),
                             "the record of this plugin was changed outside Mostik: turn it on to approve it again"
                                 .into(),
-                        ),
+                        )),
                         icon: icon::Drawn::default(),
                     };
                 }
@@ -1440,14 +1442,19 @@ async fn read_plugins(app: &AppHandle) -> bool {
                     }
                 } else {
                     // One whose loading panics keeps the others from nothing.
-                    let load = std::panic::AssertUnwindSafe(|| load_entry(&runtime, &dir, record.clone()));
+                    let load =
+                        std::panic::AssertUnwindSafe(|| load_entry(&runtime, &dir, record.clone(), lang(&handle)));
                     std::panic::catch_unwind(load).unwrap_or_else(|_| Entry {
                         record: Record {
                             enabled: false,
                             ..record.clone()
                         },
                         plugin: None,
-                        problem: Some("the module cannot be loaded".into()),
+                        problem: Some(t(
+                            &handle,
+                            "модуль не загружается".into(),
+                            "the module cannot be loaded".into(),
+                        )),
                         icon: icon::Drawn::default(),
                     })
                 }
@@ -1498,7 +1505,11 @@ async fn read_plugins(app: &AppHandle) -> bool {
                 let e = &mut inner.plugins[i];
                 e.record.enabled = false;
                 e.plugin = None;
-                e.problem = Some("another plugin has one of its commands or tools".into());
+                e.problem = Some(tl(
+                    lang,
+                    "такая же команда или инструмент есть у другого плагина".into(),
+                    "another plugin has one of its commands or tools".into(),
+                ));
             }
             // Nor two of names that read alike (the name of a record that did not verify is
             // whatever wrote it, and it is off anyway).
@@ -1510,7 +1521,11 @@ async fn read_plugins(app: &AppHandle) -> bool {
                 let e = &mut inner.plugins[i];
                 e.record.enabled = false;
                 e.plugin = None;
-                e.problem = Some("another plugin has a name that looks like its name".into());
+                e.problem = Some(tl(
+                    lang,
+                    "у другого плагина похожее название".into(),
+                    "another plugin has a name that looks like its name".into(),
+                ));
             }
         }
         inner.problem = problem;
@@ -1800,7 +1815,8 @@ fn unquoted(title: &str) -> String {
 
 /// A record's module, loaded only when it is the approved one: the file's hash is checked before
 /// any of its code runs.
-fn load_entry(runtime: &Runtime, dir: &Path, mut record: Record) -> Entry {
+fn load_entry(runtime: &Runtime, dir: &Path, mut record: Record, lang: Lang) -> Entry {
+    let say = |ru: &str, en: &str| tl(lang, ru.into(), en.into());
     let problem = |record: Record, why: String| {
         let mut record = record;
         record.enabled = false;
@@ -1812,20 +1828,29 @@ fn load_entry(runtime: &Runtime, dir: &Path, mut record: Record) -> Entry {
         }
     };
     if !mostik_plugin_api::id_ok(&record.id) {
-        return problem(record, "a bad plugin id in the registry".into());
+        return problem(
+            record,
+            say(
+                "неверный идентификатор плагина в реестре",
+                "a bad plugin id in the registry",
+            ),
+        );
     }
     let path = match real_plugin_dir(dir, &record.id) {
         Ok(d) => d.join(MODULE),
-        Err(e) => return problem(record, format!("the module file: {e}")),
+        Err(e) => return problem(record, format!("{}: {e}", say("файл модуля", "the module file"))),
     };
     let wasm = match read_bounded(&path, limits::MAX_MODULE_BYTES) {
         Ok(wasm) => wasm,
-        Err(e) => return problem(record, format!("the module file: {e}")),
+        Err(e) => return problem(record, format!("{}: {e}", say("файл модуля", "the module file"))),
     };
     if sha256_hex(&wasm) != record.sha256 {
         return problem(
             record,
-            "the module file changed since it was approved: install the plugin again".into(),
+            say(
+                "файл модуля изменился после одобрения: установите плагин заново",
+                "the module file changed since it was approved: install the plugin again",
+            ),
         );
     }
     if !record.enabled {
@@ -1838,11 +1863,23 @@ fn load_entry(runtime: &Runtime, dir: &Path, mut record: Record) -> Entry {
     }
     let (plugin, problem) = match runtime.load(&wasm) {
         Err(e) => (None, Some(mostik_plugin_api::cleaned(&e.to_string(), false, 300))),
-        Ok(p) if p.manifest.id != record.id => (None, Some("the module is another plugin".into())),
-        Ok(p) if p.manifest.publisher != record.publisher => (None, Some("the module names another publisher".into())),
+        Ok(p) if p.manifest.id != record.id => (
+            None,
+            Some(say("это модуль другого плагина", "the module is another plugin")),
+        ),
+        Ok(p) if p.manifest.publisher != record.publisher => (
+            None,
+            Some(say(
+                "в модуле указан другой издатель",
+                "the module names another publisher",
+            )),
+        ),
         Ok(p) if sorted(&p.manifest.permissions) != sorted(&record.permissions) => (
             Some(p),
-            Some("the module asks for other permissions than were approved".into()),
+            Some(say(
+                "модуль запрашивает не те разрешения, что были одобрены",
+                "the module asks for other permissions than were approved",
+            )),
         ),
         Ok(p) => {
             approve(&mut record, &p);
@@ -4559,7 +4596,8 @@ pub async fn set_plugin_enabled(
                 enabled: true,
                 ..before.clone()
             };
-            let entry = tauri::async_runtime::spawn_blocking(move || load_entry(&runtime, &dir, record))
+            let lang = lang(&app);
+            let entry = tauri::async_runtime::spawn_blocking(move || load_entry(&runtime, &dir, record, lang))
                 .await
                 .map_err(|e| e.to_string())?;
             match (entry.plugin, entry.problem) {
@@ -7715,7 +7753,7 @@ mod tests {
             withdrawn: None,
             mac: String::new(),
         };
-        let ok = load_entry(&runtime, &dir, approved.clone());
+        let ok = load_entry(&runtime, &dir, approved.clone(), Lang::En);
         assert!(ok.record.enabled && ok.problem.is_none());
         // A plugin that is off is checked, not loaded: none of its code runs.
         let off = load_entry(
@@ -7725,6 +7763,7 @@ mod tests {
                 enabled: false,
                 ..approved.clone()
             },
+            Lang::Ru,
         );
         assert!(off.plugin.is_none() && off.problem.is_none());
         // A module that is not the approved one is not even started.
@@ -7735,8 +7774,16 @@ mod tests {
                 sha256: "0".repeat(64),
                 ..approved.clone()
             },
+            Lang::Ru,
         );
-        assert!(!other.record.enabled && other.problem.is_some() && other.plugin.is_none());
+        assert!(!other.record.enabled && other.plugin.is_none());
+        // Said in the language of the interface.
+        assert!(
+            other
+                .problem
+                .as_deref()
+                .is_some_and(|why| why.starts_with("файл модуля изменился"))
+        );
         assert!(approved_manifest(&ok).is_some_and(|m| m.commands == ok.record.commands));
         // A changed module keeps the approved commands, not its own.
         assert!(approved_manifest(&other).is_none());
@@ -7748,6 +7795,7 @@ mod tests {
                 permissions: vec![Permission::Commands],
                 ..approved
             },
+            Lang::En,
         );
         assert!(!fewer.record.enabled && fewer.problem.is_some());
         let _ = std::fs::remove_dir_all(&dir);
