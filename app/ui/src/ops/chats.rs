@@ -1036,7 +1036,8 @@ pub(super) fn held(c: Ctx, id: &ChatId) -> bool {
     missing
 }
 
-/// Whether the loaded feed of chat `id` misses some of its unread messages ([`misses_unread`]).
+/// Whether the loaded feed of chat `id` misses some of its unread messages ([`misses_unread`]). One with no
+/// message left (the latest ones deleted) and more before it does not tell: it may.
 fn feed_misses_unread(c: Ctx, id: &ChatId) -> bool {
     let start = cursor(id);
     !c.exhausted.with_untracked(|e| e.contains(id))
@@ -1046,7 +1047,7 @@ fn feed_misses_unread(c: Ctx, id: &ChatId) -> bool {
                 .messages
                 .iter()
                 .filter(|m| &m.chat_id == id && start.is_none_or(|from| m.ts >= from));
-            misses_unread(seen, loaded)
+            latest_in_feed(s, id).is_none() || misses_unread(seen, loaded)
         })
 }
 
@@ -2022,6 +2023,41 @@ mod tests {
         saw_first_new(&id);
         read_end(c);
         assert_eq!(state(c, &id), (0, Some(30)));
+    }
+
+    /// The line "New" seen in a date, the latest messages deleted meanwhile: back at the recent ones the feed
+    /// has no message to tell by, and the chat stays held till an older page does.
+    #[test]
+    fn a_held_chat_with_its_latest_messages_deleted_stays_held_till_older_ones_tell() {
+        let emptied = || {
+            let (c, id) = open_unread(100);
+            latest(c, &id, page_of(110..=110, 1100, true));
+            c.detached.set(Some(crate::app::Detached {
+                chat: id.clone(),
+                to: 200,
+            }));
+            saw_first_new(&id);
+            super::super::snapshot::remove(c, &id, 1100, None);
+            c.detached.set(None);
+            read_end(c);
+            assert!(held(c, &id));
+            (c, id)
+        };
+        let unread = |c, id| state(c, id).0;
+        // Messages 11 to 50 are still missing.
+        let (c, id) = emptied();
+        let before = unread(c, &id);
+        assert!(before > 0);
+        older(c, &id, page_of(51..=90, 510, true));
+        assert_eq!(state(c, &id), (before, Some(10)));
+        older(c, &id, page_of(5..=50, 50, true));
+        assert_eq!(unread(c, &id), 0);
+
+        // The whole history is in, with nothing unread in it: not held for good.
+        let (c, id) = emptied();
+        older(c, &id, page_of(5..=10, 50, false));
+        assert!(!held(c, &id));
+        assert_eq!(unread(c, &id), 0);
     }
 
     /// The parent of a thread open, kept from before the page, is no message of the feed to read up to.
