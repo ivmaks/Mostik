@@ -365,19 +365,13 @@ fn first_in_chat(c: Ctx, id: &ChatId, mark: Mark) -> Option<Timestamp> {
         .ts()
 }
 
-/// The first new reply of those the pane of thread `thread` shows.
-pub(super) fn first_in_thread(c: Ctx, (chat, parent): &Thread, mark: Mark) -> Option<Timestamp> {
-    let pages = c
-        .thread_pages
-        .with_untracked(|all| all.get(&(chat.clone(), *parent)).cloned())
-        .unwrap_or_default();
-    c.snap
-        .with_untracked(|s| {
-            let mut list = s.thread_replies(chat, *parent);
-            list.retain(|m| pages.shows(m.ts));
-            first_new(&list, &s.me, mark, pages.part(c.live))
-        })
-        .ts()
+/// The first new reply of those `pages` of thread `thread` show.
+pub(super) fn first_in_thread(c: Ctx, (chat, parent): &Thread, pages: &super::ThreadPages, mark: Mark) -> First {
+    c.snap.with_untracked(|s| {
+        let mut list = s.thread_replies(chat, *parent);
+        list.retain(|m| pages.shows(m.ts));
+        first_new(&list, &s.me, mark, pages.part(c.live))
+    })
 }
 
 #[cfg(test)]

@@ -183,6 +183,13 @@ impl ThreadPages {
         }
     }
 
+    /// The page before the latest replies loaded, going back toward the start of the thread: none
+    /// before the latest page has come over this connection, nor once they reach the start.
+    pub(super) fn before_latest(&self) -> Option<Page> {
+        let latest = self.stretches.last().filter(|s| s.to == Timestamp::MAX)?;
+        (latest.from > 0).then_some(Page::Before(latest.from))
+    }
+
     /// Whether replies are missing at end `end` of those shown.
     pub fn more(&self, end: End) -> bool {
         self.next(end).is_some()
@@ -805,5 +812,26 @@ mod tests {
         all.entry(thread(1)).or_default().begin_latest(13);
         assert_eq!(to_evict(&all, |_| false), Some(thread(2)));
         assert_eq!(to_evict(&all, |_| true), None);
+    }
+
+    /// Going back from the latest replies toward a reply known only by its number: page after page,
+    /// whatever the pane shows, till the thread starts; nothing before the latest page has come.
+    #[test]
+    fn pages_go_back_from_the_latest_replies_to_the_start() {
+        let server = replies(1, 120);
+        let mut pane = Pane::default();
+        assert_eq!(pane.pages.before_latest(), None);
+        pane.take(&server, Page::Latest);
+        pane.pages.show(Some(1200));
+        assert_eq!(pane.pages.before_latest(), Some(Page::Before(710)));
+        pane.take(&server, Page::Before(710));
+        assert_eq!(pane.pages.before_latest(), Some(Page::Before(210)));
+        pane.take(&server, Page::Before(210));
+        assert_eq!(pane.pages.before_latest(), None);
+        assert!(pane.pages.whole());
+        // A stretch of older replies on its own is not the latest one.
+        let mut pane = Pane::default();
+        pane.take(&server, Page::After(300));
+        assert_eq!(pane.pages.before_latest(), None);
     }
 }

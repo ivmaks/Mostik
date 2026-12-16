@@ -15,7 +15,7 @@ use super::failed;
 use super::nav::Spot;
 use super::snapshot::in_sight;
 use super::thread_pages::{End, ThreadPages, covered, merge_replies, to_evict, total};
-use super::unread::{self, Mark};
+use super::unread::{self, First, Mark};
 
 /// A thread: its chat and the message it is under.
 pub type Thread = (ChatId, Timestamp);
@@ -45,6 +45,8 @@ thread_local! {
     static TO_READ: std::cell::RefCell<Option<Thread>> = const { std::cell::RefCell::new(None) };
     /// The end of the last load of the followed-thread list ([`load_threads`]).
     static LISTED: std::cell::RefCell<std::rc::Rc<Done>> = std::cell::RefCell::default();
+    /// Whether the followed-thread list has come: whether the user follows a thread goes by it.
+    static LIST: std::cell::Cell<Listed> = const { std::cell::Cell::new(Listed::Coming) };
     /// Chats the user has left this session, and how many times: a list of threads asked for before
     /// may have theirs still ([`drop_departed`]).
     static GONE: std::cell::RefCell<std::collections::HashMap<ChatId, u64>> = Default::default();
@@ -52,13 +54,29 @@ thread_local! {
     static LATEST: std::cell::RefCell<std::collections::HashMap<Thread, LatestLoad>> = Default::default();
 }
 
-/// A load of a thread's latest page on its way: the connection it was asked over, whether the user
-/// has opened the thread meanwhile, and the end that everyone waiting for the page waits for.
+/// A load of a thread's latest page on its way: the connection it was asked over, the time and the
+/// number of the last reply known as the user opened the thread meanwhile, if they did, and the end
+/// that everyone waiting for the page waits for.
 struct LatestLoad {
     connection: u64,
-    by_user: bool,
+    opened: Option<(Timestamp, u64)>,
     done: std::rc::Rc<Done>,
 }
+
+/// What is known of the followed-thread list ([`load_threads`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Listed {
+    /// None has come yet: one is on its way.
+    Coming,
+    /// None came: the load failed.
+    Failed,
+    /// One came, if empty: the user follows no thread.
+    Known,
+}
+
+/// How many pages before the latest replies are asked for to find the first new reply of a read
+/// marker with no time ([`toward`]).
+const BACK_PAGES_MAX: u32 = 20;
 
 /// How many threads [`Ctx::thread_pages`] has; then one goes for each that comes ([`to_evict`]).
 const PAGES_MAX: usize = 200;
@@ -353,6 +371,9 @@ enum Goal {
     /// At its start: the user does not follow it, so how far they have read it is not known.
     Start,
     Bottom,
+    /// Not known yet: the followed-thread list, which tells whether the user follows it and how far
+    /// they have read it, is on its way.
+    Unknown,
 }
 
 /// Where thread `thread` is to show: where the user left it this session, if not at its bottom; else at
@@ -366,14 +387,57 @@ fn goal(c: Ctx, thread: &Thread) -> Goal {
     if let Some(mark) = untrack(|| unread::new_mark(c, &(chat.clone(), Some(*parent)))) {
         return Goal::New(mark);
     }
-    // With no list of them (not come yet, or not at all) it may well be one the user follows.
-    let followed = c.threads.with_untracked(|list| {
-        list.is_empty() || list.iter().any(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)
-    });
-    if left.is_some() || followed || !has_replies(c, thread) {
-        Goal::Bottom
-    } else {
-        Goal::Start
+    if left.is_some() || !has_replies(c, thread) {
+        return Goal::Bottom;
+    }
+    let followed = match LIST.get() {
+        Listed::Coming => return Goal::Unknown,
+        // With no list of them it may well be one the user follows.
+        Listed::Failed => true,
+        Listed::Known => c
+            .threads
+            .with_untracked(|list| list.iter().any(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)),
+    };
+    if followed { Goal::Bottom } else { Goal::Start }
+}
+
+/// The time the replies of a thread of message `parent` are shown from to be at `goal`.
+fn from(goal: Goal, parent: Timestamp) -> Timestamp {
+    match goal {
+        Goal::Left(ts, _) => ts,
+        Goal::New(mark) => mark.ts.max(parent).saturating_add(1),
+        Goal::Start | Goal::Bottom | Goal::Unknown => parent.saturating_add(1),
+    }
+}
+
+/// Whether read marker `mark` has the number of the last reply read and not its time: where the new
+/// replies start is found by the numbers of those loaded.
+fn untimed(mark: Mark) -> bool {
+    mark.ts == 0 && mark.seq > 0
+}
+
+/// Read marker `mark` with a time when it has none ([`untimed`]): that of the latest of `replies`
+/// it has read, if any. The new ones start after it.
+fn with_time(mark: Mark, replies: &[Message]) -> Mark {
+    if !untimed(mark) {
+        return mark;
+    }
+    let read = replies.iter().filter(|m| m.seq_no > 0 && m.seq_no <= mark.seq);
+    Mark {
+        ts: read.map(|m| m.ts).max().unwrap_or(0),
+        ..mark
+    }
+}
+
+/// `goal` in thread `thread`, its first new reply found by the replies loaded when its read marker has
+/// no time.
+fn timed(c: Ctx, (chat, parent): &Thread, goal: Goal) -> Goal {
+    match goal {
+        Goal::New(mark) if untimed(mark) => {
+            let replies = c.snap.with_untracked(|s| s.thread_replies(chat, *parent));
+            Goal::New(with_time(mark, &replies))
+        }
+        goal => goal,
     }
 }
 
@@ -384,18 +448,13 @@ pub(super) fn go_to_new(c: Ctx, thread: Thread, mark: Mark) {
 
 /// Has the pane of thread `thread`, which is open, go to `goal`, with the replies there loaded. With
 /// `opened` the thread has just been opened (by the user or not) and its latest replies are loaded
-/// first, as [`load_thread`] does.
+/// first, as [`load_thread`] does. Till the pane is there, what it shows is not what the user has
+/// come to read: so too after a failure, which the thread opened again or the bar to the new replies
+/// tries again.
 fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
     let parent = thread.1;
-    if matches!(goal, Goal::New(_)) && opened == Some(true) {
-        TO_READ.set(Some(thread.clone()));
-    }
-    let from = match goal {
-        Goal::Left(ts, _) => ts,
-        Goal::New(mark) => mark.ts.max(parent).saturating_add(1),
-        Goal::Start | Goal::Bottom => parent.saturating_add(1),
-    };
-    if goal == Goal::Bottom || settle(c, &thread, goal, from) {
+    to_read(&thread, goal, opened);
+    if goal == Goal::Bottom || settle(c, &thread, goal) {
         if goal == Goal::Bottom {
             super::nav::keep_thread_spot(&thread.0, parent, Spot::Bottom);
         }
@@ -405,82 +464,148 @@ fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
         }
         return;
     }
-    // What the pane shows till then is not what the user has come to read.
-    AWAITED.set(Some((thread.clone(), from)));
-    GOING.set(Some(goal));
+    // Its own number: another one, a jump or a reply sent takes its place.
+    OPENED.set(OPENED.get() + 1);
     let number = OPENED.get();
+    await_goal(&thread, goal);
     spawn_local(async move {
-        let here = || jump_going(number) && is_open(c, &thread);
         if let Some(by_user) = opened {
             load_latest_replies(c, thread.clone(), by_user).await;
         }
-        // Mostly they are among the latest ones; else they are a stretch of their own. Not after a
-        // failure, which has been told.
-        let up_to_date = c
-            .thread_pages
-            .with_untracked(|all| all.get(&thread).is_some_and(ThreadPages::up_to_date));
-        let mut settled = here() && settle(c, &thread, goal, from);
-        while here() && !settled && up_to_date {
-            let asked = Asked::new(c, &thread, Page::After(from.saturating_sub(1)));
-            let page = asked.answer(&thread).await;
-            match (page, jump_answer(here(), asked.up_to_date())) {
-                (_, Answer::Dropped) => break,
-                (Err(e), _) => {
-                    leptos::logging::warn!("thread page: {e}");
-                    break;
-                }
-                (Ok(_), Answer::AskAgain) => {}
-                (Ok(page), Answer::Counts) => {
-                    take_page(c, &thread, &asked, page);
-                    settled = settle(c, &thread, goal, from);
-                    break;
-                }
-            }
-        }
-        if jump_going(number) {
+        let settled = reach(c, &thread, goal, opened, number).await;
+        if settled && jump_going(number) {
             AWAITED.set(None);
             GOING.set(None);
-            // Not there, the pane shows the latest replies with those to read not loaded: they are not
-            // read for that, and the bar leads to them.
-            if settled {
-                c.thread_place.set(Some(thread));
-                // Gone to from further up, they are read as the user gets to the last of them.
-                if opened.is_some() {
-                    read_shown(c);
-                } else {
-                    read_shown_end(c);
-                }
+            c.thread_place.set(Some(thread));
+            // Gone to from further up, they are read as the user gets to the last of them.
+            if opened.is_some() {
+                read_shown(c);
+            } else {
+                read_shown_end(c);
             }
         }
     });
 }
 
-/// Has the pane show the replies of thread `thread` from time `from` on, if they are loaded, and keeps
-/// where `goal` is among them as its place. Returns whether they are.
-fn settle(c: Ctx, thread: &Thread, goal: Goal, from: Timestamp) -> bool {
-    let (chat, parent) = thread;
-    let loaded = c
-        .thread_pages
-        .try_maybe_update(|all| match all.get_mut(thread) {
-            Some(pages) if pages.has(from) => {
-                let moved = !pages.shows(from);
-                pages.show(Some(from));
-                (moved, true)
-            }
-            _ => (false, false),
-        })
-        .unwrap_or(false);
-    if !loaded {
-        return false;
+/// Thread `thread`, opened by the user (`opened`) at its first new reply (`goal`), is read once they
+/// come to the latest replies ([`TO_READ`]).
+fn to_read(thread: &Thread, goal: Goal, opened: Option<bool>) {
+    if matches!(goal, Goal::New(_)) && opened == Some(true) {
+        TO_READ.set(Some(thread.clone()));
     }
+}
+
+/// The pane of thread `thread` is on its way to `goal`: the replies it shows meanwhile are not those
+/// the user has come to read.
+fn await_goal(thread: &Thread, goal: Goal) {
+    AWAITED.set(Some((thread.clone(), from(goal, thread.1))));
+    GOING.set(Some(goal));
+}
+
+/// Takes the pane of thread `thread` on to `goal`, for positioning number `number` ([`OPENED`]): once
+/// the followed-thread list has come, if it is to tell where that is, with the pages up to it. Returns
+/// whether it is there; not after a failure, nor if the user has gone elsewhere meanwhile.
+async fn reach(c: Ctx, thread: &Thread, mut to: Goal, opened: Option<bool>, number: u64) -> bool {
+    let here = || jump_going(number) && is_open(c, thread);
+    // Not after a failure of the latest page, which has been told.
+    let up_to_date = c
+        .thread_pages
+        .with_untracked(|all| all.get(thread).is_some_and(ThreadPages::up_to_date));
+    let mut back = 0;
+    while here() {
+        if to == Goal::Unknown {
+            listed().await;
+            to = goal(c, thread);
+            if here() {
+                to_read(thread, to, opened);
+                await_goal(thread, to);
+            }
+            continue;
+        }
+        if to == Goal::Bottom {
+            show_latest_replies(c, thread);
+            super::nav::keep_thread_spot(&thread.0, thread.1, Spot::Bottom);
+            return true;
+        }
+        if settle(c, thread, to) {
+            return true;
+        }
+        let pages = c
+            .thread_pages
+            .with_untracked(|all| all.get(thread).cloned())
+            .unwrap_or_default();
+        let Some(page) = toward(timed(c, thread, to), thread.1, &pages).filter(|_| up_to_date) else {
+            return false;
+        };
+        if matches!(page, Page::Before(_)) {
+            back += 1;
+            if back > BACK_PAGES_MAX {
+                return false;
+            }
+        }
+        let asked = Asked::new(c, thread, page);
+        let answer = asked.answer(thread).await;
+        match (answer, jump_answer(here(), asked.up_to_date())) {
+            (_, Answer::Dropped) => return false,
+            (Err(e), _) => {
+                failed(c, tr().err_thread, e);
+                return false;
+            }
+            (Ok(_), Answer::AskAgain) => {}
+            (Ok(page), Answer::Counts) => take_page(c, thread, &asked, page),
+        }
+    }
+    false
+}
+
+/// The page that brings the replies where `goal` is in the thread of message `parent`, `pages` of it
+/// loaded: those from its time on; for the first new reply of a read marker with no time, those before
+/// the latest ones, back to one it has read. None when there is none to ask for.
+fn toward(goal: Goal, parent: Timestamp, pages: &ThreadPages) -> Option<Page> {
+    let from = from(goal, parent);
+    match goal {
+        Goal::New(mark) if untimed(mark) => pages.before_latest(),
+        Goal::Unknown | Goal::Bottom => None,
+        // Loaded, and not there all the same.
+        _ if pages.has(from) => None,
+        _ => Some(Page::After(from.saturating_sub(1))),
+    }
+}
+
+/// Has the pane show the replies of thread `thread` where `goal` is among them, if they are loaded,
+/// and keeps that as its place. Returns whether they are; not when the first new reply is to come
+/// with more of them.
+fn settle(c: Ctx, thread: &Thread, goal: Goal) -> bool {
+    let (chat, parent) = thread;
+    let goal = timed(c, thread, goal);
+    let from = from(goal, *parent);
+    let Some(mut pages) = c
+        .thread_pages
+        .with_untracked(|all| all.get(thread).filter(|pages| pages.has(from)).cloned())
+    else {
+        return false;
+    };
+    pages.show(Some(from));
     let spot = match goal {
         Goal::Left(ts, offset) => Spot::At(ts, offset),
-        Goal::New(mark) => {
-            unread::first_in_thread(c, thread, mark).map_or(Spot::Bottom, |ts| Spot::At(ts, unread::BELOW_TOP))
-        }
+        Goal::New(mark) => match unread::first_in_thread(c, thread, &pages, mark) {
+            First::At(ts) => Spot::At(ts, unread::BELOW_TOP),
+            // None is left: the user has answered, or they were deleted.
+            First::Gone => Spot::Bottom,
+            First::Away => return false,
+        },
         Goal::Start => Spot::At(*parent, unread::BELOW_TOP),
         Goal::Bottom => Spot::Bottom,
+        Goal::Unknown => return false,
     };
+    c.thread_pages.try_maybe_update(|all| match all.get_mut(thread) {
+        Some(pages) => {
+            let moved = !pages.shows(from);
+            pages.show(Some(from));
+            (moved, ())
+        }
+        None => (false, ()),
+    });
     super::nav::keep_thread_spot(chat, *parent, spot);
     true
 }
@@ -528,12 +653,26 @@ fn show_latest_replies(c: Ctx, thread: &Thread) {
 }
 
 /// A reply is being sent to thread `thread` of chat `chat`: it shows at the bottom, with the latest
-/// ones, so a stretch of older replies gives way to them.
+/// ones, so a stretch of older replies gives way to them, and so does one on its way (a jump, or the
+/// first new reply): it would take the pane back up. Nor is the thread read then whatever the
+/// setting, as one come to its first new reply is ([`TO_READ`]).
 pub(super) fn to_latest_for(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) {
     if let Some(parent) = thread {
-        show_latest_replies(c, &(chat.clone(), parent));
+        let thread = (chat.clone(), parent);
+        if awaited(&thread).is_some() {
+            give_way(&thread);
+        }
+        show_latest_replies(c, &thread);
         read_shown(c);
     }
+}
+
+/// What the pane of thread `thread` was on its way to is not gone to.
+fn give_way(thread: &Thread) {
+    OPENED.set(OPENED.get() + 1);
+    AWAITED.set(None);
+    GOING.set(None);
+    TO_READ.with_borrow_mut(|t| _ = t.take_if(|t| t == thread));
 }
 
 /// The thread of message `parent` comes back with its chat `id`, as the user left it. Pushes kept
@@ -762,7 +901,8 @@ pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) 
 /// page is asked for again, for everyone waiting. Returns once the page is in, has failed or the
 /// thread is gone.
 async fn load_latest_replies(c: Ctx, thread: Thread, by_user: bool) {
-    let (done, joined) = LATEST.with_borrow_mut(|l| join_load(l, &thread, connection_mark(), by_user));
+    let opened = by_user.then(|| last_reply(c, &thread));
+    let (done, joined) = LATEST.with_borrow_mut(|l| join_load(l, &thread, connection_mark(), opened));
     if joined {
         return done.wait().await;
     }
@@ -784,13 +924,13 @@ async fn load_latest_replies(c: Ctx, thread: Thread, by_user: bool) {
         if asked.up_to_date() {
             break (asked, page);
         }
-        LATEST.with_borrow_mut(|l| join_load(l, &thread, connection_mark(), by_user));
+        LATEST.with_borrow_mut(|l| join_load(l, &thread, connection_mark(), opened));
     };
-    let by_user = LATEST
+    let opened = LATEST
         .with_borrow_mut(|l| l.remove(&thread))
-        .map_or(by_user, |load| load.by_user);
+        .map_or(opened, |load| load.opened);
     match page {
-        Ok(page) => take_latest(c, thread, &asked, page, by_user),
+        Ok(page) => take_latest(c, thread, &asked, page, opened),
         // Nothing is missing: a thread is opened to write its first reply too, and what Telemost
         // answers for one that is not there yet may be no page.
         Err(e) if !has_replies(c, &thread) => leptos::logging::warn!("thread: {e}"),
@@ -800,25 +940,27 @@ async fn load_latest_replies(c: Ctx, thread: Thread, by_user: bool) {
 }
 
 /// Joins the load of thread `thread`'s latest page on its way in `loads`, asked for over connection
-/// `connection`, or begins one. Returns its end and whether to wait for it; else the page is to be
-/// asked for: there is no load, or it is of a connection lost since.
+/// `connection`, or begins one; `opened` by the user, with this last reply known. Returns its end and
+/// whether to wait for it; else the page is to be asked for: there is no load, or it is of a connection
+/// lost since.
 fn join_load(
     loads: &mut std::collections::HashMap<Thread, LatestLoad>,
     thread: &Thread,
     connection: u64,
-    by_user: bool,
+    opened: Option<(Timestamp, u64)>,
 ) -> (std::rc::Rc<Done>, bool) {
     let Some(load) = loads.get_mut(thread) else {
         let done = std::rc::Rc::new(Done::default());
         let load = LatestLoad {
             connection,
-            by_user,
+            opened,
             done: done.clone(),
         };
         loads.insert(thread.clone(), load);
         return (done, false);
     };
-    load.by_user |= by_user;
+    // Opened first, the user knows the replies of then.
+    load.opened = load.opened.or(opened);
     let joined = load.connection == connection;
     load.connection = connection;
     (load.done.clone(), joined)
@@ -859,8 +1001,40 @@ fn has_replies(c: Ctx, (chat, parent): &Thread) -> bool {
     })
 }
 
+/// The time and the number of the last reply of followed thread `thread` known; 0 for one not in the
+/// list.
+fn last_reply(c: Ctx, (chat, parent): &Thread) -> (Timestamp, u64) {
+    c.threads.with_untracked(|list| {
+        list.iter()
+            .find(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)
+            .map_or((0, 0), |t| (t.last_ts, t.last_seq))
+    })
+}
+
+/// Whether a thread whose last reply was `known` has had replies since: its last one is `now`. By their
+/// numbers, when both have one.
+fn came_since((ts, seq): (Timestamp, u64), (now_ts, now_seq): (Timestamp, u64)) -> bool {
+    if seq > 0 && now_seq > 0 {
+        now_seq > seq
+    } else {
+        now_ts > ts
+    }
+}
+
+/// Whether the latest page of a thread in front of the user, its last reply `now`, has it read. One the
+/// user has `opened`, with the last reply then, is read as it opens, as in Slack, but what came since only
+/// with the thread `seen` at its bottom. Another one (opened again at start, loaded again after a
+/// reconnection) is read so with "Mark as read on open" on (`on_open`).
+fn reads_latest(opened: Option<(Timestamp, u64)>, now: (Timestamp, u64), on_open: bool, seen: bool) -> bool {
+    match opened {
+        Some(known) if !came_since(known, now) => true,
+        Some(_) => seen,
+        None => on_open && seen,
+    }
+}
+
 /// The latest page of thread `thread` is in: it is put in, and the thread read if it is to be.
-fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, by_user: bool) {
+fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, opened: Option<(Timestamp, u64)>) {
     take_page(c, &thread, asked, page);
     // A page that does not reach back to the replies the user is at (many came while offline) is a
     // stretch of its own: theirs stays, and the ones in between come as they scroll on.
@@ -879,11 +1053,19 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, by_user
         list.iter()
             .any(|t| t.parent.chat_id == id && t.parent.ts == parent && t.unread > 0)
     });
-    let latest = at_latest(c, &(id.clone(), parent));
-    let seen = || in_sight() && super::nav::thread_at_end(&id, parent);
-    let read = by_user || (c.settings.with_untracked(|s| s.mark_read_on_open) && seen());
-    if unread && latest && read && shows(c, &id, parent) {
+    let thread = (id.clone(), parent);
+    let latest = at_latest(c, &thread);
+    let seen = in_sight() && super::nav::thread_at_end(&id, parent);
+    let on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
+    let read = reads_latest(opened, last_reply(c, &thread), on_open, seen);
+    if !(unread && latest && shows(c, &id, parent)) {
+        return;
+    }
+    if read {
         read_thread(c, id, parent);
+    } else if opened.is_some() {
+        // Replies came while it opened, below where the user is: it is not read for being shown.
+        TO_READ.with_borrow_mut(|t| _ = t.take_if(|t| *t == thread));
     }
 }
 
@@ -1001,12 +1183,17 @@ pub fn load_threads(c: Ctx) {
                 .collect()
         });
         c.threads.set(list);
+        LIST.set(Listed::Known);
         return;
     }
     let load = LOADS.get() + 1;
     LOADS.set(load);
     let done = std::rc::Rc::new(Done::default());
     LISTED.set(done.clone());
+    // One that came before stays good till this one comes.
+    if LIST.get() != Listed::Known {
+        LIST.set(Listed::Coming);
+    }
     spawn_local(async move {
         match bridge::followed_threads().await {
             Ok(mut t) => {
@@ -1014,8 +1201,14 @@ pub fn load_threads(c: Ctx) {
                 settle_left(&mut t.threads, load);
                 apply_thread_settings(c, &mut t.threads);
                 c.threads.set(t.threads);
+                LIST.set(Listed::Known);
             }
-            Err(e) => leptos::logging::warn!("threads: {e}"),
+            Err(e) => {
+                leptos::logging::warn!("threads: {e}");
+                if LIST.get() != Listed::Known {
+                    LIST.set(Listed::Failed);
+                }
+            }
         }
         done.finish();
     });
@@ -1035,6 +1228,7 @@ pub(super) fn merge_threads(c: Ctx, mut fresh: Vec<FollowedThread>) {
     settle_left(&mut fresh, u64::MAX);
     apply_thread_settings(c, &mut fresh);
     c.threads.try_maybe_update(|list| (merge_thread_list(list, fresh), ()));
+    LIST.set(Listed::Known);
 }
 
 fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread>) -> bool {
@@ -1453,15 +1647,15 @@ mod tests {
     fn one_load_of_the_latest_replies_at_a_time() {
         let mut loads = std::collections::HashMap::new();
         let (one, two) = ((ChatId("c".into()), 1), (ChatId("c".into()), 2));
-        let (first, joined) = join_load(&mut loads, &one, 7, false);
+        let (first, joined) = join_load(&mut loads, &one, 7, None);
         assert!(!joined);
-        // Opened again meanwhile, now by the user: it is to be read.
-        let (same, joined) = join_load(&mut loads, &one, 7, true);
-        assert!(joined && std::rc::Rc::ptr_eq(&first, &same) && loads[&one].by_user);
-        assert!(!join_load(&mut loads, &two, 7, false).1);
-        let (again, joined) = join_load(&mut loads, &one, 8, false);
-        assert!(!joined && std::rc::Rc::ptr_eq(&first, &again) && loads[&one].by_user);
-        assert!(join_load(&mut loads, &one, 8, false).1);
+        // Opened again meanwhile, now by the user: it is to be read, as far as it was then.
+        let (same, joined) = join_load(&mut loads, &one, 7, Some((50, 5)));
+        assert!(joined && std::rc::Rc::ptr_eq(&first, &same) && loads[&one].opened == Some((50, 5)));
+        assert!(!join_load(&mut loads, &two, 7, None).1);
+        let (again, joined) = join_load(&mut loads, &one, 8, Some((60, 6)));
+        assert!(!joined && std::rc::Rc::ptr_eq(&first, &again) && loads[&one].opened == Some((50, 5)));
+        assert!(join_load(&mut loads, &one, 8, None).1);
     }
 
     /// A jump to a reply ends as the user leaves the chat, though the same thread is open again when
@@ -1508,5 +1702,161 @@ mod tests {
         settle_left(&mut list, u64::MAX);
         assert_eq!(list.len(), 1);
         assert!(!left(1));
+    }
+
+    fn reply_of(ts: Timestamp, seq_no: u64, author: &str) -> Message {
+        Message {
+            author: UserId(author.into()),
+            thread_parent: Some(10),
+            seq_no,
+            ..thread(ts).parent
+        }
+    }
+
+    fn mark(seq: u64, ts: Timestamp) -> Mark {
+        Mark {
+            seq,
+            ts,
+            count: 1,
+            read: false,
+            upto: seq,
+            seen: false,
+        }
+    }
+
+    /// A read marker with no time takes that of the latest reply loaded it has read, by their numbers;
+    /// with none of them loaded, where the new replies start is not known.
+    #[test]
+    fn a_read_marker_with_no_time_takes_that_of_the_last_reply_it_read() {
+        let marker = mark(5, 0);
+        let replies = [
+            reply_of(30, 3, "anna"),
+            reply_of(40, 0, "me"),
+            reply_of(60, 6, "anna"),
+            reply_of(70, 7, "anna"),
+        ];
+        assert!(untimed(marker));
+        assert_eq!(with_time(marker, &replies).ts, 30);
+        assert_eq!(with_time(marker, &replies[2..]).ts, 0);
+        // One with its time keeps it, and one that has read nothing starts at the parent.
+        let timed = mark(5, 50);
+        let nothing = mark(0, 0);
+        assert!(!untimed(timed) && !untimed(nothing));
+        assert_eq!(with_time(timed, &replies), timed);
+        assert_eq!(with_time(nothing, &replies), nothing);
+    }
+
+    /// The first new reply of a read marker with no time is looked for back from the latest replies,
+    /// not from the start of the thread, and the pane does not settle at a stretch without it.
+    #[test]
+    fn a_thread_settles_only_at_its_first_new_reply() {
+        use super::super::thread_pages::Stretch;
+        let mut c = crate::ops::test_ctx();
+        c.live = true;
+        let key: Thread = (ChatId("c".into()), 10);
+        c.snap.update(|s| {
+            s.me = UserId("me".into());
+            // The latest page: replies 6 to 9 of others.
+            s.messages.extend((6..=9).map(|n| reply_of(n * 100, n, "anna")));
+        });
+        let stretch = |from, to| Stretch { from, to };
+        let join = |from, to| {
+            c.thread_pages
+                .update(|all| all.entry(key.clone()).or_default().join(stretch(from, to)))
+        };
+        join(600, Timestamp::MAX);
+        let pages = || c.thread_pages.with_untracked(|all| all[&key].clone());
+        // Read up to reply 5, not loaded, its time not known: the pages before the latest bring it.
+        assert!(!settle(c, &key, Goal::New(mark(5, 0))));
+        assert_eq!(
+            toward(timed(c, &key, Goal::New(mark(5, 0))), 10, &pages()),
+            Some(Page::Before(600))
+        );
+        // The user's replies 1 to 4 are loaded too: the page after the last of them.
+        c.snap
+            .update(|s| s.messages.extend((1..=4).map(|n| reply_of(n * 100, n, "me"))));
+        join(100, 400);
+        assert_eq!(
+            toward(timed(c, &key, Goal::New(mark(5, 0))), 10, &pages()),
+            Some(Page::After(400))
+        );
+        // With its time: the page from it on.
+        assert_eq!(toward(Goal::New(mark(5, 500)), 10, &pages()), Some(Page::After(500)));
+        // Read up to reply 2: the stretch after it has none of others, and the pane stays.
+        assert!(!settle(c, &key, Goal::New(mark(2, 200))));
+        assert!(pages().shows(900) && super::super::nav::thread_spot(&key.0, 10).is_none());
+        assert_eq!(toward(Goal::New(mark(2, 200)), 10, &pages()), None);
+        // Read up to reply 7, its time not known: found by the numbers.
+        assert!(settle(c, &key, Goal::New(mark(7, 0))));
+        let spot = super::super::nav::thread_spot(&key.0, 10);
+        assert_eq!(spot, Some(Spot::At(800, unread::BELOW_TOP)));
+        assert_eq!(toward(Goal::Unknown, 10, &pages()), None);
+    }
+
+    /// While the list of the threads followed is on its way, where a thread opens waits for it; an
+    /// empty one says the user follows none, and a failed one says nothing.
+    #[test]
+    fn where_a_thread_opens_waits_for_the_list_of_those_followed() {
+        let c = crate::ops::test_ctx();
+        let key: Thread = (ChatId("c".into()), 10);
+        let mut parent = thread(10).parent;
+        parent.thread = Some(ThreadSummary {
+            reply_count: 3,
+            last_reply_ts: 30,
+            participants: vec![],
+        });
+        c.snap.update(|s| s.messages.push(parent));
+        assert_eq!(LIST.get(), Listed::Coming);
+        assert_eq!(goal(c, &key), Goal::Unknown);
+        LIST.set(Listed::Failed);
+        assert_eq!(goal(c, &key), Goal::Bottom);
+        LIST.set(Listed::Known);
+        assert_eq!(goal(c, &key), Goal::Start);
+        c.threads.set(vec![thread(10)]);
+        assert_eq!(goal(c, &key), Goal::Bottom);
+        let unread = FollowedThread {
+            unread: 2,
+            seen_seq: Some(4),
+            seen_ts: 20,
+            ..thread(10)
+        };
+        c.threads.set(vec![unread]);
+        assert!(matches!(goal(c, &key), Goal::New(Mark { seq: 4, ts: 20, .. })));
+    }
+
+    /// A reply sent to a thread on its way to older replies ends that way: the pane stays at the
+    /// latest ones, and those it was going to are not read for that. Not a way in another thread.
+    #[test]
+    fn a_reply_sent_ends_the_way_to_older_replies() {
+        let c = crate::ops::test_ctx();
+        let (key, other): (Thread, Thread) = ((ChatId("c".into()), 10), (ChatId("c".into()), 20));
+        let number = OPENED.get();
+        AWAITED.set(Some((other.clone(), 300)));
+        to_latest_for(c, &key.0, Some(10));
+        assert!(jump_going(number) && awaited(&other).is_some());
+        AWAITED.set(Some((key.clone(), 300)));
+        GOING.set(Some(Goal::Start));
+        TO_READ.set(Some(key.clone()));
+        to_latest_for(c, &key.0, Some(10));
+        assert!(!jump_going(number) && awaited(&key).is_none() && GOING.get().is_none());
+        assert!(TO_READ.with_borrow(Option::is_none));
+    }
+
+    /// A thread the user opens is read with the replies it had then; one that came while it opened,
+    /// only with the user at its bottom.
+    #[test]
+    fn replies_that_came_while_a_thread_opened_are_read_only_at_its_bottom() {
+        assert!(!came_since((50, 5), (50, 5)));
+        assert!(came_since((50, 5), (60, 6)));
+        // By the times, when a number is missing.
+        assert!(came_since((50, 0), (60, 6)));
+        assert!(!came_since((50, 0), (50, 6)));
+        assert!(reads_latest(Some((50, 5)), (50, 5), false, false));
+        assert!(!reads_latest(Some((50, 5)), (60, 6), true, false));
+        assert!(reads_latest(Some((50, 5)), (60, 6), false, true));
+        // Not opened by the user: with the setting on, at the bottom.
+        assert!(!reads_latest(None, (50, 5), false, true));
+        assert!(!reads_latest(None, (50, 5), true, false));
+        assert!(reads_latest(None, (50, 5), true, true));
     }
 }
