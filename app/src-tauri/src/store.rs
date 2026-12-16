@@ -158,6 +158,21 @@ pub fn set_plugins_owner(place: &str, owner: Option<&str>) -> Result<(), String>
         .unwrap_or_else(|| Err("the system's password store did not answer".into()))
 }
 
+/// The hash of the list of runners let in at `place`, as Mostik wrote it last: a list changed in the data
+/// directory, or an older one put back, is not it. `Some(None)` when none was written, `None` when the store
+/// cannot be had (or did not answer within `wait`).
+pub fn plugins_runners(place: &str, wait: std::time::Duration) -> Option<Option<String>> {
+    let name = format!("{RUNNERS}-{place}");
+    in_order(move || read_entry(&name), Some(wait))?
+}
+
+/// Notes the hash of the list of runners let in at `place` (see [`plugins_runners`]).
+pub fn set_plugins_runners(place: &str, hash: &str) -> Result<(), String> {
+    let (name, hash) = (format!("{RUNNERS}-{place}"), hash.to_owned());
+    in_order(move || write_entry(&name, Some(&hash)), Some(MARK_WAIT))
+        .unwrap_or_else(|| Err("the system's password store did not answer".into()))
+}
+
 /// See [`plugins_marks`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginsMarks {
@@ -237,6 +252,7 @@ fn write_plugins_mark(place: &str, pending: bool, mark: Option<&str>) -> Result<
 const COMMITTED: &str = "plugins-registry";
 const PENDING: &str = "plugins-registry-pending";
 const OWNER: &str = "plugins-owner";
+const RUNNERS: &str = "plugins-runners";
 
 struct Keyring<'a>(&'a str);
 

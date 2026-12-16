@@ -361,28 +361,63 @@ fn link_like(text: &str) -> bool {
             || c == '.'
             || c == '-'
     };
-    // The runs of what a name is made of, with what stands before and after each.
     let chars: Vec<char> = lower.chars().collect();
+    let run_at = |from: usize| -> String { chars[from..].iter().take_while(|c| part(**c)).collect() };
+    // Where the e-mail that begins at `from` ends, when a whole one does, from what parts words to what does: a
+    // name that only touches an `@` is a site's still (`data.evil.example@x`, `data.evil.example@x.org@y`).
+    let mail = |from: usize| -> Option<usize> {
+        let before = from.checked_sub(1).map(|i| chars[i]);
+        let name = chars[from..]
+            .iter()
+            .take_while(|c| part(**c) || "+_".contains(**c))
+            .count();
+        let at = from + name;
+        let site = chars.get(at).filter(|c| **c == '@').map(|_| run_at(at + 1))?;
+        let end = at + 1 + site.chars().count();
+        let parts = |c: Option<char>, signs: &str| c.is_none_or(|c| c.is_whitespace() || signs.contains(c));
+        let name: String = chars[from..at].iter().collect();
+        (parts(before, "(<[\"'«“„:,;*_~`")
+            && parts(chars.get(end).copied(), ")>]\"'»”“:,;!?*_~`")
+            && mailbox(&name, site.strip_suffix('.').unwrap_or(&site)))
+        .then_some(end)
+    };
+    // The runs of what a name is made of, but those of e-mails.
     let mut at = 0;
     while at < chars.len() {
         if !part(chars[at]) {
             at += 1;
             continue;
         }
-        let from = at;
-        while at < chars.len() && part(chars[at]) {
-            at += 1;
+        if let Some(end) = mail(at) {
+            at = end;
+            continue;
         }
-        let before = from.checked_sub(1).map(|i| chars[i]);
-        let after = chars.get(at).copied();
-        // An e-mail's own name, and the site after its `@`.
-        let mail = after == Some('@') || before == Some('@');
-        let run: String = chars[from..at].iter().collect();
-        if !mail && site_name(&run) {
+        let run = run_at(at);
+        if site_name(&run) {
             return true;
         }
+        at += run.chars().count();
     }
     false
+}
+
+/// Whether `name@site` is an e-mail's address: the name of ASCII letters, digits and `+_-`, parted by single
+/// dots, at most 64; the site of letters, digits and inner hyphens, parted so too, at most 253.
+fn mailbox(name: &str, site: &str) -> bool {
+    let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "+_-".contains(c));
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| c.is_alphanumeric() || c == '-')
+    };
+    name.len() <= 64 && name.split('.').all(word) && site.len() <= 253 && site.split('.').all(label) && site_name(site)
+}
+
+/// Whether a message of `body` by `right` would carry a link to whoever it leads to with nobody asked.
+fn link_unasked(right: ChatRight, body: &str) -> bool {
+    right != ChatRight::Ask && link_like(body)
 }
 
 /// Whether `run` (letters, digits, dots and hyphens) has a site's name or an IP address in it: two
@@ -606,7 +641,7 @@ async fn send(app: &AppHandle, caller: &Caller<'_>, wanted: Wanted, body: String
     }
     // A link in a message no one sees before it goes would carry what the agent puts in it to whoever
     // the link leads to, by the preview a client or the server fetches (#113).
-    if message.right != ChatRight::Ask && link_like(&message.body) {
+    if link_unasked(message.right, &message.body) {
         return denied(
             "the text: a link or a site's name; a message that goes without asking has none (write it where the \
              user is asked first)"
@@ -1167,8 +1202,25 @@ mod tests {
             "//example.org",
             "[note]\n\n[note]: https&#58;//example&#46;org",
             "report.pdf",
+            "see secret-data.evil.example@x",
+            "evil.example@",
+            "evil.example@ x.org",
+            "evil.example@x@y",
+            "evil.example@x.org@y",
+            "a@evil.example@x.org",
+            "evil.example@x.org/path",
+            "/evil.example@x.org",
+            "a=evil.example@x.org",
+            "secret..evil.example@x.org",
+            ".evil.example@x.org",
+            "evil.example.@x.org",
+            "evil.example@x..org",
+            "evil.example@-x.org",
+            "данные.пример.рф@x.org",
+            "(@evil.example",
         ] {
             assert!(link_like(link), "{link}");
+            assert!(link_unasked(ChatRight::Send, link) && !link_unasked(ChatRight::Ask, link));
         }
         for text in [
             "Hello, Anna.",
@@ -1177,6 +1229,10 @@ mod tests {
             "e.g. this",
             "Mail a@b.com",
             "Mail jane.doe@example.org",
+            "jane.doe@example.org, bob@example.org",
+            "Mail jane.doe@example.org.",
+            "Mail (jane.doe+news@example.org).",
+            "«jane_doe@example.org»: ask there",
             "a.b",
             "3.14",
             "end. Next",

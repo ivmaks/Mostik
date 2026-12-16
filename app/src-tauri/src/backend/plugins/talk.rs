@@ -26,8 +26,11 @@ use tokio::sync::mpsc;
 
 use super::chat::conversations;
 use super::icon::Drawn;
+use super::peer::Program;
 use super::window::{self, Part};
-use super::{AppState, PLUGINS_EVENT, audit_in, changed, dir, lang, lock, read_bounded, t, write_atomic};
+use super::{
+    AppState, PLUGINS_EVENT, audit_in, changed, dir, lang, lock, place, read_bounded, sha256_hex, t, write_atomic,
+};
 
 /// The most answers coming at once: each is a process of the agent's (Claude's takes some 230 MB).
 const MAX_GOING: usize = 3;
@@ -41,6 +44,8 @@ const MAX_REFUSED: usize = 32;
 const MAX_WAITING: usize = 12;
 /// How often the pieces of answers are passed on to the page.
 const FLUSH: Duration = Duration::from_millis(50);
+/// How long a runner may take to read a line sent to it: one that does not is gone, whatever its connection says.
+const WRITE_WAIT: Duration = Duration::from_secs(30);
 /// The programs let in as runners once for all, in the plugins' directory.
 const RUNNERS: &str = "runners.json";
 const MAX_RUNNERS_FILE: usize = 64 * 1024;
@@ -65,7 +70,9 @@ struct Inner {
     runner: Option<Runner>,
     /// A runner is asked about now.
     asking: bool,
-    /// Programs the user did not let in, while Mostik runs.
+    /// The programs let in once for all, the last first: read with the plugins (see [`read_let_in`]).
+    let_in: Vec<Program>,
+    /// Programs the user did not let in, while Mostik runs, by their [`Program::id`].
     refused: BTreeSet<String>,
     turns: BTreeMap<u64, Turn>,
     /// The turns waiting for their place, the first first.
@@ -94,7 +101,7 @@ struct Inner {
 struct Runner {
     number: u64,
     client: String,
-    program: Option<String>,
+    program: Option<Program>,
     agents: Vec<AgentInfo>,
     /// When it told of other agents in the last minute: each time their pictures are drawn again.
     told: std::collections::VecDeque<Instant>,
@@ -431,7 +438,7 @@ pub(super) fn ask(
         Err(why) => {
             // What the plugin sends next misses this question: the conversation remembers it, before another turn
             // may begin in it.
-            conversations::missed(app, id, generation, &q.conversation);
+            conversations::missed(app, (id, install, generation), &q.conversation);
             {
                 let mut inner = lock(&state.plugins.talk.0);
                 if let Some(at) = inner.marking.iter().position(|(p, k)| p == id && k == &q.conversation) {
@@ -442,12 +449,12 @@ pub(super) fn ask(
             return Err(why.unwrap_or_else(|| not_running(app)));
         }
     };
-    let begun = conversations::begin(app, id, generation, &mut q, &agent, waiting);
+    let begun = conversations::begin(app, (id, install, generation), &mut q, &agent, waiting);
     let begun = match begun {
         Ok(begun) => begun,
         Err(why) => {
             // Before another turn may begin: it must know.
-            conversations::missed(app, id, generation, &q.conversation);
+            conversations::missed(app, (id, install, generation), &q.conversation);
             release(app, id, &q.conversation);
             return Err(why);
         }
@@ -509,12 +516,11 @@ pub(super) fn ask(
         drop(inner);
         // Closed while it was put, and made again for it by a command: it goes again.
         if closed && begun.made {
-            conversations::unmake(app, id, generation, &q.conversation);
+            conversations::unmake(app, (id, install, generation), &q.conversation);
         }
         let _ = conversations::finish(
             app,
-            id,
-            generation,
+            (id, install, generation),
             &q.conversation,
             begun.n,
             String::new(),
@@ -618,7 +624,7 @@ fn next(app: &AppHandle) {
             }
             let Some(turn) = inner.turns.get_mut(&id) else { continue };
             turn.sent = Some(number);
-            sent.push((turn.plugin.clone(), turn.generation, turn.n));
+            sent.push((turn.plugin.clone(), turn.install, turn.generation, turn.n));
             if let Some(e) = answer_event(turn, AnswerState::Going, None) {
                 events.push(e);
             }
@@ -630,8 +636,8 @@ fn next(app: &AppHandle) {
         }
     }
     // Written outside the lock: the files' lock comes after it nowhere.
-    for (plugin, generation, n) in sent {
-        conversations::going(app, &plugin, generation, n);
+    for (plugin, install, generation, n) in sent {
+        conversations::going(app, (&plugin, install, generation), n);
     }
     for e in events {
         let _ = app.emit(PLUGINS_EVENT, e);
@@ -780,8 +786,7 @@ fn end(app: &AppHandle, id: u64, how: End) {
     let began = session.is_some();
     let written = conversations::finish(
         app,
-        &turn.plugin,
-        turn.generation,
+        (&turn.plugin, turn.install, turn.generation),
         &turn.conversation,
         turn.n,
         text.clone(),
@@ -792,7 +797,8 @@ fn end(app: &AppHandle, id: u64, how: End) {
         state_now == AnswerState::Lost || turn.sent.is_none() || (state_now == AnswerState::Stopped && !began),
     );
     if let Some(why) = &why {
-        conversations::say(app, &turn.plugin, turn.generation, Some(&turn.conversation), why);
+        let of = (turn.plugin.as_str(), turn.install, turn.generation);
+        conversations::say(app, of, Some(&turn.conversation), why);
     }
     release(app, &turn.plugin, &turn.conversation);
     if written.is_err() {
@@ -1211,18 +1217,35 @@ fn keep_known(app: &AppHandle) {
     }
 }
 
-/// The programs let in once for all.
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// The programs let in once for all, as [`RUNNERS`] has them.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Remembered {
-    #[serde(default)]
-    programs: Vec<String>,
+    programs: Vec<Program>,
+}
+
+/// The programs of the file `bytes`, when it is the one Mostik wrote last, whose hash is `mark`: one changed
+/// since, an older one put back, or one of before it was noted lets nobody in, and the user is asked again.
+fn let_in_by(bytes: &[u8], mark: Option<&str>) -> Vec<Program> {
+    if mark != Some(sha256_hex(bytes).as_str()) {
+        return vec![];
+    }
+    serde_json::from_slice::<Remembered>(bytes).unwrap_or_default().programs
+}
+
+/// Reads the programs let in once for all, as the plugins are read. Waits for the password store.
+pub(super) fn read_let_in(app: &AppHandle, dir: &std::path::Path, at: &str) {
+    let Ok(bytes) = read_bounded(&dir.join(RUNNERS), MAX_RUNNERS_FILE) else {
+        return;
+    };
+    let mark = crate::store::plugins_runners(at, crate::store::LOAD_WAIT).flatten();
+    lock(&app.state::<AppState>().plugins.talk.0).let_in = let_in_by(&bytes, mark.as_deref());
 }
 
 /// What starts the runner in a terminal: the program let in last, when a file is there as it is shown (a shown
 /// path may have lost a character, a space at its end, say), or the runner's name; the name too when it is that
 /// program by `PATH`.
 fn start_command(app: &AppHandle) -> String {
-    let shown = remembered(app).programs.into_iter().next();
+    let shown = remembered(app).into_iter().next().map(|p| p.shown);
     let program = shown.as_deref().and_then(|s| match s.strip_prefix("~/") {
         Some(rest) => std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(rest)),
         None => Some(std::path::PathBuf::from(s)),
@@ -1278,22 +1301,38 @@ fn not_running(app: &AppHandle) -> String {
     )
 }
 
-fn remembered(app: &AppHandle) -> Remembered {
-    let Ok(path) = dir(app).map(|d| d.join(RUNNERS)) else {
-        return Remembered::default();
-    };
-    read_bounded(&path, MAX_RUNNERS_FILE)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn remembered(app: &AppHandle) -> Vec<Program> {
+    lock(&app.state::<AppState>().plugins.talk.0).let_in.clone()
 }
 
-fn remember(app: &AppHandle, f: impl FnOnce(&mut Vec<String>)) -> Result<(), String> {
-    let path = dir(app)?.join(RUNNERS);
-    let mut r = remembered(app);
-    f(&mut r.programs);
-    r.programs.truncate(MAX_REMEMBERED);
-    write_atomic(&path, &serde_json::to_vec(&r).map_err(|e| e.to_string())?)
+/// Changes the programs let in, now and on the disk, one change at a time. Where it cannot be written, none is
+/// left there: the next start asks about each again, rather than let in one forgotten now. Off the async
+/// threads: the password store may take its time.
+async fn remember(app: &AppHandle, f: impl FnOnce(&mut Vec<Program>) + Send + 'static) -> Result<(), String> {
+    let app = app.clone();
+    let write = move || {
+        static WRITING: StdMutex<()> = StdMutex::new(());
+        let _writing = lock(&WRITING);
+        let programs = {
+            let state = app.state::<AppState>();
+            let mut inner = lock(&state.plugins.talk.0);
+            f(&mut inner.let_in);
+            inner.let_in.truncate(MAX_REMEMBERED);
+            inner.let_in.clone()
+        };
+        let dir = dir(&app)?;
+        let path = dir.join(RUNNERS);
+        let bytes = serde_json::to_vec(&Remembered { programs }).map_err(|e| e.to_string())?;
+        // The password store first: an older file is not taken from here on, whatever comes of the write.
+        crate::store::set_plugins_runners(&place(&dir), &sha256_hex(&bytes))
+            .and_then(|()| write_atomic(&path, &bytes))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&path);
+            })
+    };
+    tauri::async_runtime::spawn_blocking(write)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// The runner as Preferences show it: where a plugin that is on may ask agents.
@@ -1301,7 +1340,7 @@ pub(super) fn info(app: &AppHandle, any: bool) -> Option<RunnerInfo> {
     if !any {
         return None;
     }
-    let remembered = remembered(app).programs;
+    let remembered = remembered(app).into_iter().map(|p| p.shown).collect();
     let state = app.state::<AppState>();
     // Only while it is not connected, when it is shown; looked at outside the lock: a program or a folder of
     // `PATH` on a slow disk holds nothing up.
@@ -1329,7 +1368,7 @@ pub(super) fn info(app: &AppHandle, any: bool) -> Option<RunnerInfo> {
     Some(RunnerInfo {
         connected: r.is_some(),
         client: r.map(|r| r.client.clone()),
-        program: r.and_then(|r| r.program.clone()),
+        program: r.and_then(|r| r.program.as_ref()).map(|p| p.shown.clone()),
         remembered,
         agents: r.map(|r| r.agents.iter().map(shown).collect()).unwrap_or_default(),
         known: match r {
@@ -1344,13 +1383,17 @@ pub(super) fn info(app: &AppHandle, any: bool) -> Option<RunnerInfo> {
     })
 }
 
-/// The user forgets a program let in as a runner: it asks again, and goes now if it is connected.
+/// The user forgets a program let in as a runner, by its path as shown (all that read so): it asks again, and
+/// goes now if it is connected.
 #[tauri::command]
 pub async fn forget_runner(app: AppHandle, args: Args<cmd::ForgetRunner>) -> Result<Out<cmd::ForgetRunner>, String> {
     let RunnerArgs { program } = args;
-    remember(&app, |list| list.retain(|p| *p != program))?;
-    disconnect_if(&app, |r| r.program.as_deref() == Some(program.as_str()));
-    Ok(changed(&app))
+    let gone = program.clone();
+    let written = remember(&app, move |list| list.retain(|p| p.shown != gone)).await;
+    // Forgotten now, whatever the disk says.
+    disconnect_if(&app, |r| r.program.as_ref().is_some_and(|p| p.shown == program));
+    let now = changed(&app);
+    written.map(|()| now)
 }
 
 /// No plugin asks agents any more: the runner goes.
@@ -1393,8 +1436,43 @@ fn runner_gone(app: &AppHandle, number: u64) {
     next(app);
 }
 
+/// Why a runner that was let in is not taken.
+#[derive(Debug, PartialEq)]
+enum NotTaken {
+    Another,
+    /// The user forgot it since.
+    Forgotten,
+}
+
+impl Inner {
+    /// Whether the user let `program` in once for all. Never an interpreter: the next script it runs may be
+    /// another.
+    fn knows(&self, program: &Program) -> bool {
+        !program.interpreter && self.let_in.iter().any(|p| p.id == program.id)
+    }
+
+    /// `runner` is the one connected from now on; its number. Looked at again under the lock it is taken under:
+    /// the user may have forgotten it since it was let in, when there was none to disconnect.
+    fn admit(&mut self, mut runner: Runner) -> Result<u64, NotTaken> {
+        if self.runner.is_some() {
+            return Err(NotTaken::Another);
+        }
+        // An interpreter is let in for this connection alone: there is nothing to forget.
+        let of = |p: &Program| p.interpreter || self.knows(p);
+        if !runner.program.as_ref().is_some_and(of) {
+            return Err(NotTaken::Forgotten);
+        }
+        self.last += 1;
+        runner.number = self.last;
+        self.runner = Some(runner);
+        self.draw_faces();
+        self.know();
+        Ok(self.last)
+    }
+}
+
 /// A connection of a runner: `hello` its first line. Let in by the user, it takes turns until it ends.
-pub(super) async fn serve<R, W>(app: &AppHandle, mut read: R, mut write: W, programs: Vec<String>, hello: &str)
+pub(super) async fn serve<R, W>(app: &AppHandle, mut read: R, mut write: W, program: Option<Program>, hello: &str)
 where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -1416,59 +1494,49 @@ where
     }
     let client = super::agents::client_name(&client);
     let agents = cleaned_agents(agents);
-    let program = programs.first().cloned();
     // Nothing is asked of the user while no plugin would ask agents, or while a runner is connected already.
     if let Some(why) = no_room(app) {
         let _ = write.write_all(&refuse(why)).await;
         return;
     }
-    if let Err(why) = let_in(app, &client, program.as_deref(), &agents).await {
+    if let Err(why) = let_in(app, &client, program.as_ref(), &agents).await {
         let _ = write.write_all(&refuse(why)).await;
         return;
     }
-    let (out, mut lines) = mpsc::channel::<Vec<u8>>(256);
+    let (out, lines) = mpsc::channel::<Vec<u8>>(256);
     let ended = Arc::new(tokio::sync::Notify::new());
-    let taken = {
-        let state = app.state::<AppState>();
-        let mut inner = lock(&state.plugins.talk.0);
-        match inner.runner.is_some() {
-            true => None,
-            false => {
-                inner.last += 1;
-                let number = inner.last;
-                inner.runner = Some(Runner {
-                    number,
-                    client,
-                    program,
-                    agents,
-                    told: std::collections::VecDeque::new(),
-                    later: None,
-                    waits: false,
-                    out: out.clone(),
-                    end: ended.clone(),
-                });
-                inner.draw_faces();
-                inner.know();
-                Some(number)
-            }
+    let runner = Runner {
+        number: 0,
+        client,
+        program,
+        agents,
+        told: std::collections::VecDeque::new(),
+        later: None,
+        waits: false,
+        out: out.clone(),
+        end: ended.clone(),
+    };
+    let taken = lock(&app.state::<AppState>().plugins.talk.0).admit(runner);
+    let number = match taken {
+        Ok(number) => number,
+        Err(why) => {
+            let why = match why {
+                NotTaken::Another => t(
+                    app,
+                    "Уже подключён другой исполнитель".into(),
+                    "Another runner is connected".into(),
+                ),
+                NotTaken::Forgotten => t(
+                    app,
+                    "Пользователь не впустил исполнитель".into(),
+                    "The user did not let the runner in".into(),
+                ),
+            };
+            let _ = write.write_all(&refuse(why)).await;
+            return;
         }
     };
-    let Some(number) = taken else {
-        let why = t(
-            app,
-            "Уже подключён другой исполнитель".into(),
-            "Another runner is connected".into(),
-        );
-        let _ = write.write_all(&refuse(why)).await;
-        return;
-    };
-    let writer = tauri::async_runtime::spawn(async move {
-        while let Some(line) = lines.recv().await {
-            if write.write_all(&line).await.is_err() {
-                break;
-            }
-        }
-    });
+    let mut writer = tauri::async_runtime::spawn(write_lines(write, lines, WRITE_WAIT));
     let _ = out
         .send(runner::line(&ToRunner::Welcome {
             version: runner::VERSION,
@@ -1494,6 +1562,8 @@ where
             line = heard_lines.recv() => line,
             // Forgotten, or no plugin asks any more: the connection ends, and the runner learns it.
             () = ended.notified() => None,
+            // It takes nothing more: no question reaches it, and its answers coming would come forever.
+            _ = &mut writer => None,
         };
         let Some(line) = line else { break };
         let Ok(said) = serde_json::from_str::<FromRunner>(&line) else {
@@ -1512,6 +1582,16 @@ where
     reader.abort();
     writer.abort();
     disconnect_if(app, |r| r.number == number);
+}
+
+/// Sends `lines` to a runner, each within `wait`: ends when one does not go.
+async fn write_lines(mut write: impl AsyncWrite + Unpin, mut lines: mpsc::Receiver<Vec<u8>>, wait: Duration) {
+    while let Some(line) = lines.recv().await {
+        let sent = tokio::time::timeout(wait, write.write_all(&line)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            break;
+        }
+    }
 }
 
 /// Why a runner may not connect now: no plugin that is on asks agents, or another runner is connected.
@@ -1537,23 +1617,24 @@ fn no_room(app: &AppHandle) -> Option<String> {
 }
 
 /// Whether the user lets program `program`, calling itself `client`, in as the runner: once for all, asked in a
-/// window of the system the first time. A program Mostik cannot tell is not let in: it could not be named in
+/// window of the system the first time; an interpreter each time, as which script it runs is not known. A program
+/// Mostik cannot tell is not let in: it could not be named in
 /// the window, nor forgotten later.
-async fn let_in(app: &AppHandle, client: &str, program: Option<&str>, agents: &[AgentInfo]) -> Result<(), String> {
+async fn let_in(app: &AppHandle, client: &str, program: Option<&Program>, agents: &[AgentInfo]) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let Some(place) = program.map(str::to_owned) else {
+    let Some(program) = program.cloned() else {
         return Err(t(
             app,
             "Мостик не может узнать программу исполнителя".into(),
             "Mostik cannot tell the runner's program".into(),
         ));
     };
-    if remembered(app).programs.contains(&place) {
-        return Ok(());
-    }
     {
         let mut inner = lock(&state.plugins.talk.0);
-        if inner.refused.contains(&place) {
+        if inner.knows(&program) {
+            return Ok(());
+        }
+        if inner.refused.contains(&program.id) {
             return Err(t(
                 app,
                 "Пользователь не впустил исполнитель".into(),
@@ -1582,8 +1663,19 @@ async fn let_in(app: &AppHandle, client: &str, program: Option<&str>, agents: &[
             format!("«{client}» хочет запускать ИИ-агентов для плагинов."),
             format!("“{client}” wants to run AI agents for plugins."),
         )),
-        Part::Small(place.clone()),
+        Part::Small(program.shown.clone()),
     ];
+    if program.interpreter {
+        parts.push(Part::Line(t(
+            app,
+            "Это интерпретатор: Мостик не видит, какой скрипт он выполняет, и спросит снова при следующем \
+             подключении."
+                .into(),
+            "This is an interpreter: Mostik cannot see which script it runs, so it will ask again at the next \
+             connection."
+                .into(),
+        )));
+    }
     if !listed.is_empty() {
         parts.push(Part::Line(t(
             app,
@@ -1614,7 +1706,7 @@ async fn let_in(app: &AppHandle, client: &str, program: Option<&str>, agents: &[
         let mut inner = lock(&state.plugins.talk.0);
         inner.asking = false;
         if choice.is_some() && !allowed && inner.refused.len() < MAX_REFUSED {
-            inner.refused.insert(place.clone());
+            inner.refused.insert(program.id.clone());
         }
     }
     if choice.is_none() {
@@ -1635,10 +1727,14 @@ async fn let_in(app: &AppHandle, client: &str, program: Option<&str>, agents: &[
             "The user did not let the runner in".into(),
         ));
     }
-    let _ = remember(app, |list| {
-        list.retain(|p| *p != place);
-        list.insert(0, place);
-    });
+    if program.interpreter {
+        return Ok(());
+    }
+    let _ = remember(app, move |list| {
+        list.retain(|p| p.id != program.id);
+        list.insert(0, program);
+    })
+    .await;
     Ok(())
 }
 
@@ -1698,6 +1794,87 @@ mod tests {
         );
         assert!(!by_name(&versioned, Some(&path(&[&root]))), "no file of the name");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_list_of_runners_written_last_lets_them_in() {
+        let program = |id: &str| Program {
+            shown: "~/bin/mostik-agents".into(),
+            id: id.into(),
+            interpreter: false,
+        };
+        let file = |ids: &[&str]| {
+            let programs = ids.iter().map(|id| program(id)).collect();
+            serde_json::to_vec(&Remembered { programs }).unwrap()
+        };
+        let (before, now) = (file(&["a", "b"]), file(&["a"]));
+        let mark = sha256_hex(&now);
+        assert_eq!(let_in_by(&now, Some(&mark)), [program("a")]);
+        // The one before the user forgot a program, put back; one written by something else; none noted.
+        assert!(let_in_by(&before, Some(&mark)).is_empty());
+        assert!(let_in_by(&file(&["a", "c"]), Some(&mark)).is_empty());
+        assert!(let_in_by(&now, None).is_empty());
+        // Of before programs were told by their whole path.
+        let old = br#"{"programs":["~/bin/mostik-agents"]}"#;
+        assert!(let_in_by(old, Some(&sha256_hex(old))).is_empty());
+    }
+
+    #[test]
+    fn a_runner_forgotten_before_it_is_taken_is_not() {
+        let program = |id: &str| Program {
+            shown: "~/bin/mostik-agents".into(),
+            id: id.into(),
+            interpreter: false,
+        };
+        let runner = |program: Option<Program>| Runner {
+            number: 0,
+            client: "mostik-agents".into(),
+            program,
+            agents: vec![],
+            told: std::collections::VecDeque::new(),
+            later: None,
+            waits: false,
+            out: mpsc::channel(1).0,
+            end: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut inner = Inner {
+            let_in: vec![program("a"), program("b")],
+            ..Inner::default()
+        };
+        // Let in, and forgotten before its connection is taken.
+        inner.let_in.retain(|p| p.id != "a");
+        assert_eq!(inner.admit(runner(Some(program("a")))), Err(NotTaken::Forgotten));
+        assert_eq!(inner.admit(runner(None)), Err(NotTaken::Forgotten));
+        assert!(inner.runner.is_none());
+        let number = inner.admit(runner(Some(program("b")))).unwrap();
+        assert_eq!(inner.runner.as_ref().map(|r| r.number), Some(number));
+        assert_eq!(inner.admit(runner(Some(program("b")))), Err(NotTaken::Another));
+        // An interpreter is asked about each time, also one in the list; then it is taken for that once.
+        inner.runner = None;
+        let script = Program {
+            interpreter: true,
+            ..program("b")
+        };
+        assert!(inner.knows(&program("b")) && !inner.knows(&script));
+        assert!(inner.admit(runner(Some(script))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_runner_that_reads_nothing_is_gone() {
+        use tokio::io::AsyncReadExt;
+        let (ours, mut theirs) = tokio::io::duplex(16);
+        let (out, lines) = mpsc::channel(4);
+        let writer = tokio::spawn(write_lines(ours, lines, Duration::from_millis(200)));
+        out.send(b"short\n".to_vec()).await.unwrap();
+        let mut got = [0; 6];
+        theirs.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"short\n");
+        // Its side stays open and takes no more than the pipe holds.
+        out.send(vec![b'x'; 64]).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), writer).await;
+        assert!(ended.is_ok_and(|w| w.is_ok()));
+        assert!(out.is_closed());
+        drop(theirs);
     }
 
     #[test]

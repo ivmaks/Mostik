@@ -23,6 +23,10 @@ use crate::backend::{AppState, Shared, live, notify};
 /// The most messages kept, of one chat and in all.
 const KEPT_OF_CHAT: usize = 60;
 const KEPT: usize = 400;
+/// And the most they weigh together, in bytes as JSON. One message weighs at most a part of it: a heavier one is
+/// not kept, and a wait is told some may be missing.
+const KEPT_BYTES: usize = 8 * 1024 * 1024;
+const KEPT_BYTES_OF_ONE: usize = KEPT_BYTES / 16;
 /// How long after the first message a wait gives others the time to come: people write a thought in
 /// several.
 const SETTLES: Duration = Duration::from_millis(1500);
@@ -42,12 +46,36 @@ struct One {
     message: Message,
     user: Option<User>,
     to_me: bool,
+    /// Its number for a wait for what is to the user: `n`, or that of the edit that made it so.
+    n_to_me: u64,
+    /// What it weighs (see [`KEPT_BYTES`]).
+    bytes: usize,
 }
 
 impl One {
     fn chat(&self) -> &str {
         &self.message.chat_id.0
     }
+}
+
+/// What `m` by `user` weighs among those kept; none when one may not weigh as much. Counted as it is written, up to
+/// that and no further, and nothing is copied for it: a message may have megabytes.
+fn weight(m: &Message, user: Option<&User>) -> Option<usize> {
+    struct Room(usize);
+    impl std::io::Write for Room {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let left = self.0.checked_sub(bytes.len());
+            self.0 = left.ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut room = Room(KEPT_BYTES_OF_ONE);
+    serde_json::to_writer(&mut room, &(m, user)).ok()?;
+    Some(KEPT_BYTES_OF_ONE - room.0)
 }
 
 #[derive(Debug)]
@@ -57,7 +85,10 @@ struct Inner {
     n: u64,
     began: Instant,
     epoch: u32,
-    list: VecDeque<One>,
+    /// Shared with the waits that look at them.
+    list: VecDeque<Arc<One>>,
+    /// The last edit of one of them.
+    edited: u64,
     /// Where Mostik was not connected.
     gap: u64,
     /// The last message of each chat that is gone from the list.
@@ -71,6 +102,7 @@ impl Default for Inner {
             began: Instant::now(),
             epoch: epoch(),
             list: VecDeque::new(),
+            edited: 0,
             gap: 0,
             dropped: BTreeMap::new(),
         }
@@ -121,12 +153,71 @@ impl Inner {
         } else {
             busiest.filter(|_| self.list.len() >= KEPT)
         };
-        if let Some(at) = goes.and_then(|chat| self.list.iter().position(|o| o.chat() == chat))
-            && let Some(gone) = self.list.remove(at)
-        {
-            self.dropped.insert(gone.message.chat_id.0, gone.n);
+        if let Some(at) = goes.and_then(|chat| self.list.iter().position(|o| o.chat() == chat)) {
+            self.drop_at(at);
         }
-        self.list.push_back(one);
+        self.list.push_back(Arc::new(one));
+        self.fit();
+    }
+
+    /// Message `at` of the list goes: a wait that did not get to it is told.
+    fn drop_at(&mut self, at: usize) {
+        if let Some(gone) = self.list.remove(at) {
+            let n = self.dropped.entry(gone.chat().to_owned()).or_default();
+            *n = gone.n_to_me.max(*n);
+        }
+    }
+
+    /// A message of `chat` came that is too heavy to be kept, or message `at` of the list became one: it takes no
+    /// other's place, and a wait is told.
+    fn too_heavy(&mut self, chat: &str, at: Option<usize>) {
+        let n = self.next();
+        at.and_then(|at| self.list.remove(at));
+        self.dropped.insert(chat.to_owned(), n);
+    }
+
+    /// Message `at` of the list was edited and is `one` now: it is read so, and is to the user, or not, as it is
+    /// now. A wait that looked at it looks again.
+    fn edit(&mut self, at: usize, one: One) {
+        let edited = self.next();
+        let Some(had) = self.list.get_mut(at) else { return };
+        *had = Arc::new(One {
+            n: had.n,
+            n_to_me: if one.to_me && !had.to_me { edited } else { had.n_to_me },
+            user: one.user.or_else(|| had.user.clone()),
+            ..one
+        });
+        self.edited = edited;
+        self.fit();
+    }
+
+    /// The messages a wait since `from`, for what is `to_me` or for all, that looked at those up to `looked` is
+    /// to look at, and the number of each for it, in their order: those since, and after an edit all again.
+    fn since(&self, to_me: bool, from: u64, looked: u64) -> Vec<(u64, Arc<One>)> {
+        let after = if self.edited > looked { from } else { looked };
+        let number = |o: &One| if to_me { o.n_to_me } else { o.n };
+        let mut list: Vec<(u64, Arc<One>)> = self.list.iter().map(|o| (number(o), o.clone())).collect();
+        list.retain(|(n, _)| *n > after);
+        list.sort_by_key(|(n, _)| *n);
+        list
+    }
+
+    /// Lets messages go until the rest weigh no more than they may: the oldest of the chat that weighs the most.
+    fn fit(&mut self) {
+        loop {
+            let mut of: BTreeMap<&str, usize> = BTreeMap::new();
+            for o in &self.list {
+                *of.entry(o.chat()).or_default() += o.bytes;
+            }
+            if of.values().sum::<usize>() <= KEPT_BYTES {
+                return;
+            }
+            let heaviest = of.iter().max_by_key(|(_, bytes)| **bytes).map(|(chat, _)| *chat);
+            let Some(at) = heaviest.and_then(|chat| self.list.iter().position(|o| o.chat() == chat)) else {
+                return;
+            };
+            self.drop_at(at);
+        }
     }
 
     /// What a wait since `from` may have missed of chats `of`.
@@ -210,7 +301,9 @@ pub(in crate::backend) fn note_message(
         return;
     }
     let Ok(sh) = shared.lock() else { return };
-    let Some(me) = sh.me.clone() else { return };
+    let Some(me) = sh.me.clone().filter(|me| m.author != *me) else {
+        return;
+    };
     let follows = m
         .thread_parent
         .is_some_and(|parent| sh.follows(&(m.chat_id.0.clone(), parent)));
@@ -220,27 +313,32 @@ pub(in crate::backend) fn note_message(
         || notify::mentions_me(&sh, m);
     drop(sh);
     let heard = &state.plugins.heard;
+    // Weighed, and copied when it may be kept, before the lock: those who wait take it too.
+    let one = weight(m, author).map(|bytes| One {
+        n: 0,
+        generation,
+        message: m.clone(),
+        user: author.cloned(),
+        to_me,
+        n_to_me: 0,
+        bytes,
+    });
     {
         let mut inner = lock(&heard.inner);
-        let same = |o: &One| {
+        let same = |o: &Arc<One>| {
             let o = &o.message;
             (&o.chat_id, o.ts, o.thread_parent) == (&m.chat_id, m.ts, m.thread_parent)
         };
-        if let Some(at) = inner.list.iter().position(same) {
-            // An edit of one that waits to be read: it is read as it is now.
-            inner.list[at].message = m.clone();
+        // An edit of one that waits to be read.
+        let at = inner.list.iter().position(same);
+        if at.is_none() && m.edited {
             return;
         }
-        if m.edited || m.author == me {
-            return;
+        match (one, at) {
+            (Some(one), Some(at)) => inner.edit(at, one),
+            (Some(one), None) => inner.push(|n| One { n, n_to_me: n, ..one }),
+            (None, at) => inner.too_heavy(&m.chat_id.0, at),
         }
-        inner.push(|n| One {
-            n,
-            generation,
-            message: m.clone(),
-            user: author.cloned(),
-            to_me,
-        });
     }
     heard.news.send_modify(|n| *n += 1);
 }
@@ -368,9 +466,15 @@ struct Fit {
     view: HeardView,
 }
 
-/// What fits `wanted` among the messages heard since `from`, the number of the last of them, and whether
-/// the budget of some chat is spent.
-async fn fits(app: &AppHandle, who: Who<'_>, wanted: &Wanted, from: u64) -> Result<(Vec<Fit>, u64, bool), String> {
+/// What fits `wanted` among the messages heard since `from`, those up to `looked` looked at before (see
+/// [`Inner::since`]), the number of the last of them, and whether the budget of some chat is spent.
+async fn fits(
+    app: &AppHandle,
+    who: Who<'_>,
+    wanted: &Wanted,
+    from: u64,
+    looked: u64,
+) -> Result<(Vec<Fit>, u64, bool), String> {
     let state = app.state::<AppState>();
     let live = live(&state).await?;
     let mut spent = false;
@@ -383,13 +487,10 @@ async fn fits(app: &AppHandle, who: Who<'_>, wanted: &Wanted, from: u64) -> Resu
         let may: Vec<(String, u64)> = may.map(|g| (g.chat.clone(), g.number)).collect();
         let mut inner = lock(&state.plugins.heard.inner);
         let mut list = vec![];
-        for one in inner
-            .list
-            .iter()
-            .filter(|o| o.n > from && o.generation == who.generation)
-        {
+        let since = inner.since(wanted.to_me, from, looked);
+        for (n, one) in since.into_iter().filter(|(_, o)| o.generation == who.generation) {
             let grant = grants.iter_mut().find(|g| holds(g) && g.chat == one.chat());
-            let Some(grant) = grant.filter(|g| !g.seen_as.is_empty() && wanted.may_be(one, &g.seen_as)) else {
+            let Some(grant) = grant.filter(|g| !g.seen_as.is_empty() && wanted.may_be(&one, &g.seen_as)) else {
                 continue;
             };
             grant.begin_budget(now);
@@ -398,12 +499,12 @@ async fn fits(app: &AppHandle, who: Who<'_>, wanted: &Wanted, from: u64) -> Resu
                 spent = true;
                 continue;
             }
-            list.push((one.clone(), grant.seen_as.clone(), grant.number));
+            list.push((n, one, grant.seen_as.clone(), grant.number));
         }
         (may, inner.now(), list)
     };
     let mut fits = vec![];
-    for (one, seen, grant) in list {
+    for (n, one, seen, grant) in list {
         let Some(read) = reads::read(&live, std::slice::from_ref(&one.message), one.user.as_slice()).pop() else {
             continue;
         };
@@ -415,7 +516,7 @@ async fn fits(app: &AppHandle, who: Who<'_>, wanted: &Wanted, from: u64) -> Resu
         });
         if wanted.says(&message) {
             fits.push(Fit {
-                n: one.n,
+                n,
                 grant,
                 inside: inside.into_inner(),
                 view: HeardView {
@@ -459,17 +560,18 @@ pub(super) async fn wait(
         missed.push("restarted".to_owned());
     }
     let seconds = Duration::from_secs(u64::from(wait.seconds.min(limits::MAX_AWAIT)));
-    let mut until = until.min(Instant::now() + seconds);
-    // What was looked at and does not fit is not looked at again.
-    let (mut looked, mut settled) = (from, false);
+    let until = until.min(Instant::now() + seconds);
+    // What was looked at and does not fit is not looked at again, unless it is edited. Once something came, when
+    // it has settled.
+    let (mut looked, mut settles) = (from, None::<Instant>);
     loop {
         if let Some(why) = stopped(app, id, install, generation, Some(agent)) {
             return Err(why.into());
         }
         news.borrow_and_update();
-        if !settled {
+        if settles.is_none() {
             // Not connected: what came is looked at once it is again, or by the next wait.
-            let (fit, last, spent) = match fits(app, who, &wanted, looked).await {
+            let (fit, last, spent) = match fits(app, who, &wanted, from, looked).await {
                 Ok(found) => found,
                 Err(_) => (vec![], looked, false),
             };
@@ -481,14 +583,18 @@ pub(super) async fn wait(
                 missed.push("budget".to_owned());
             }
             if !fit.is_empty() {
-                settled = true;
-                until = until.min(Instant::now() + SETTLES);
+                settles = Some(until.min(Instant::now() + SETTLES));
             }
         }
-        if settled && Instant::now() >= until {
-            break;
+        if settles.is_some_and(|at| Instant::now() >= at) {
+            let got = collect(app, who, &wanted, from, epoch, missed.clone()).await?;
+            if !goes_on(&got.0, Instant::now(), until) {
+                return Ok(got);
+            }
+            settles = None;
+            continue;
         }
-        if Instant::now() >= until {
+        if settles.is_none() && Instant::now() >= until {
             // Nothing came: the next wait goes on from what was looked at.
             missed.extend(missed_of(app, who, &wanted, from));
             let came = Came {
@@ -500,16 +606,22 @@ pub(super) async fn wait(
             return Ok((came, vec![]));
         }
         // News, the end, or a look whether it is still wanted. Once something came, its time to settle.
-        let look = until
+        let look = settles
+            .unwrap_or(until)
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(1));
-        if settled {
+        if settles.is_some() {
             tokio::time::sleep(look).await;
         } else {
             let _ = tokio::time::timeout(look, news.changed()).await;
         }
     }
-    collect(app, who, &wanted, from, epoch, missed).await
+}
+
+/// Whether a wait until `until` goes on though something came and settled: it is gone since, or an edit made it
+/// nothing waited for, and there is time left.
+fn goes_on(came: &Came, now: Instant, until: Instant) -> bool {
+    came.messages.is_empty() && now < until
 }
 
 /// `list` with each once, in order.
@@ -541,7 +653,7 @@ async fn collect(
     mut missed: Vec<String>,
 ) -> Result<(Came, Vec<u64>), String> {
     let state = app.state::<AppState>();
-    let (fits, mut last, spent) = fits(app, who, wanted, from).await?;
+    let (fits, mut last, spent) = fits(app, who, wanted, from, from).await?;
     if spent {
         missed.push("budget".to_owned());
     }
@@ -617,6 +729,25 @@ mod tests {
             },
             user: None,
             to_me: false,
+            n_to_me: n,
+            bytes: 100,
+        }
+    }
+
+    /// `had` edited to say `text`.
+    fn edited(had: &One, text: &str, to_me: bool) -> One {
+        let message = Message {
+            text: text.into(),
+            ..had.message.clone()
+        };
+        One {
+            n: 0,
+            generation: had.generation,
+            bytes: weight(&message, None).unwrap(),
+            message,
+            user: None,
+            to_me,
+            n_to_me: 0,
         }
     }
 
@@ -698,6 +829,137 @@ mod tests {
         assert_eq!(inner.list.len(), KEPT);
         assert_eq!(of(&inner, "quiet"), 1);
         assert!(!inner.dropped.contains_key("quiet"));
+    }
+
+    #[test]
+    fn those_kept_weigh_no_more_than_they_may() {
+        let heavy = |n: u64, chat: &str, bytes: usize| One { bytes, ..one(n, chat) };
+        let of = |inner: &Inner, chat: &str| inner.list.iter().filter(|o| o.chat() == chat).count();
+        let mut inner = Inner::default();
+        inner.push(|n| one(n, "quiet"));
+        for _ in 0..20 {
+            inner.push(|n| heavy(n, "heavy", KEPT_BYTES_OF_ONE));
+        }
+        // The chat that weighs the most gives way, and a wait is told.
+        assert!(inner.list.iter().map(|o| o.bytes).sum::<usize>() <= KEPT_BYTES);
+        assert_eq!((of(&inner, "quiet"), of(&inner, "heavy")), (1, 15));
+        assert_eq!(inner.missed_since(0, |chat| chat == "heavy"), ["expired"]);
+        assert_eq!(inner.missed_since(0, |chat| chat == "quiet"), [""; 0]);
+        // One too heavy by itself is not kept, and takes no other's place.
+        inner.too_heavy("huge", None);
+        assert_eq!((of(&inner, "huge"), of(&inner, "heavy")), (0, 15));
+        assert_eq!(inner.missed_since(0, |chat| chat == "huge"), ["expired"]);
+        // Nor one an edit made so; its number stays when it fits.
+        let had = inner.list[0].clone();
+        inner.edit(0, edited(&had, "x", false));
+        assert_eq!((inner.list[0].n, inner.list[0].message.text.as_str()), (had.n, "x"));
+        inner.too_heavy("quiet", Some(0));
+        assert_eq!(of(&inner, "quiet"), 0);
+        assert_eq!(inner.missed_since(had.n - 1, |chat| chat == "quiet"), ["expired"]);
+        // Nor does one too heavy push another out when there is no more room, in its chat or in all.
+        let mut full = Inner::default();
+        for i in 0..KEPT {
+            full.push(|n| one(n, &format!("chat {}", i / KEPT_OF_CHAT)));
+        }
+        full.too_heavy("chat 0", None);
+        full.too_heavy("huge", None);
+        assert_eq!((full.list.len(), of(&full, "chat 0")), (KEPT, KEPT_OF_CHAT));
+    }
+
+    #[test]
+    fn who_wrote_it_weighs_too() {
+        let m = one(1, "a").message;
+        let user = User::named(m.author.clone(), "x".repeat(10_000));
+        assert!(weight(&m, Some(&user)).unwrap() > weight(&m, None).unwrap() + 10_000);
+        assert_eq!(
+            weight(&m, Some(&user)),
+            Some(serde_json::to_vec(&(&m, Some(&user))).unwrap().len())
+        );
+        // Too heavy, by the text or by who wrote it.
+        let long = "x".repeat(KEPT_BYTES_OF_ONE);
+        let heavy = Message {
+            text: long.clone(),
+            ..m.clone()
+        };
+        assert_eq!(weight(&heavy, None), None);
+        assert_eq!(weight(&m, Some(&User::named(m.author.clone(), long))), None);
+    }
+
+    #[test]
+    fn a_wait_whose_only_message_is_gone_goes_on_to_its_end() {
+        let came = |messages: Vec<HeardView>| Came {
+            messages,
+            cursor: String::new(),
+            more: false,
+            missed: vec![],
+        };
+        let one = HeardView {
+            to_me: true,
+            direct: false,
+            message: MessageView::default(),
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(30);
+        assert!(goes_on(&came(vec![]), now, later));
+        assert!(!goes_on(&came(vec![]), later, later));
+        assert!(!goes_on(&came(vec![one]), now, later));
+    }
+
+    #[test]
+    fn an_edit_changes_whether_it_is_to_the_user() {
+        let to_me = wanted(Await {
+            to_me: true,
+            ..Await::default()
+        });
+        let mut inner = Inner::default();
+        inner.push(|n| one(n, "a"));
+        let had = inner.list[0].clone();
+        assert!(!to_me.may_be(&inner.list[0], "s"));
+        // A mention added before it is read, and taken back.
+        inner.edit(0, edited(&had, "x", true));
+        assert!(to_me.may_be(&inner.list[0], "s"));
+        inner.edit(0, edited(&had, "x", false));
+        assert!(!to_me.may_be(&inner.list[0], "s"));
+    }
+
+    #[test]
+    fn a_wait_looks_again_at_what_is_edited() {
+        let mut inner = Inner::default();
+        let from = inner.now();
+        inner.push(|n| one(n, "a"));
+        inner.push(|n| one(n, "a"));
+        let had = inner.list[0].clone();
+        let texts = |list: Vec<(u64, Arc<One>)>| -> Vec<String> {
+            list.into_iter().map(|(_, o)| o.message.text.clone()).collect()
+        };
+        // As a wait does: it looks, and what did not fit is behind it.
+        let look = |inner: &mut Inner, to_me: bool, from: u64, looked: u64| {
+            let found = inner.since(to_me, from, looked);
+            let found = found.into_iter().filter(|(_, o)| !to_me || o.to_me).collect();
+            (texts(found), inner.now())
+        };
+        let (found, looked) = look(&mut inner, true, from, from);
+        assert_eq!(found, [""; 0]);
+        assert_eq!(look(&mut inner, false, from, looked).0, [""; 0]);
+        // A mention added: that wait finds it, and so does the next one, which goes on from there.
+        inner.edit(0, edited(&had, "to you", true));
+        assert_eq!(look(&mut inner, true, from, looked).0, ["to you"]);
+        assert_eq!(look(&mut inner, true, looked, looked).0, ["to you"]);
+        // It is the last of those to the user now, and once it was given it is not again.
+        let last = inner
+            .since(true, from, from)
+            .pop()
+            .map(|(n, o)| (n, o.message.text.clone()));
+        let (n, text) = last.unwrap();
+        assert_eq!(text, "to you");
+        inner.edit(0, edited(&had, "to you still", true));
+        assert_eq!(look(&mut inner, true, n, n).0, [""; 0]);
+        // A wait for anything looks again at what came in its time, not at what was given before it.
+        assert_eq!(look(&mut inner, false, from, n).0.len(), 2);
+        assert_eq!(look(&mut inner, false, looked, looked).0, [""; 0]);
+        // Taken back: nothing is to the user.
+        inner.edit(0, edited(&had, "no more", false));
+        assert_eq!(look(&mut inner, true, from, looked).0, [""; 0]);
     }
 
     #[test]

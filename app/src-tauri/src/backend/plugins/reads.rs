@@ -1199,21 +1199,51 @@ fn words(s: &str) -> Vec<(std::ops::Range<usize>, String)> {
     out
 }
 
-/// Where `text` has the words of `fragment`, with the signs at them.
+/// The longest text a quote is looked for in, and quote, in bytes: many times what a message may have.
+const MAX_QUOTED: usize = 256 * 1024;
+
+/// Where `text` has the words of `fragment`, with the signs at them; not looked for in what is longer than a
+/// message may be.
 fn part(text: &str, fragment: &str) -> Option<std::ops::Range<usize>> {
+    if text.len().max(fragment.len()) > MAX_QUOTED {
+        return None;
+    }
     let (have, want) = (words(text), words(fragment));
     if want.is_empty() {
         return None;
     }
-    let found = have.windows(want.len()).find(|w| {
-        let same = |(a, b): (&(_, String), &(_, String))| a.1 == b.1;
-        w.iter().zip(&want).all(same)
-    })?;
+    let found = &have[found_at(&have, &want)?..][..want.len()];
     let sign = |c: &char| !c.is_alphanumeric() && !c.is_whitespace();
     let (first, last) = (found.first()?.0.start, found.last()?.0.end);
     let before: usize = text[..first].chars().rev().take_while(sign).map(char::len_utf8).sum();
     let after: usize = text[last..].chars().take_while(sign).map(char::len_utf8).sum();
     Some(first - before..last + after)
+}
+
+/// Where `want` (not empty) first is in `have`, by the words: Knuth-Morris-Pratt, linear in both. They are of
+/// the server's, and words that repeat would cost an ordinary search the product of the two lengths.
+fn found_at<T>(have: &[(T, String)], want: &[(T, String)]) -> Option<usize> {
+    // Of each start of `want`, how many of its words are its end too.
+    let mut back = vec![0; want.len()];
+    let mut n = 0;
+    for i in 1..want.len() {
+        while n > 0 && want[i].1 != want[n].1 {
+            n = back[n - 1];
+        }
+        n += usize::from(want[i].1 == want[n].1);
+        back[i] = n;
+    }
+    n = 0;
+    for (i, (_, word)) in have.iter().enumerate() {
+        while n > 0 && *word != want[n].1 {
+            n = back[n - 1];
+        }
+        n += usize::from(*word == want[n].1);
+        if n == want.len() {
+            return Some(i + 1 - n);
+        }
+    }
+    None
 }
 
 /// What a message is when not a text.
@@ -1549,6 +1579,36 @@ mod tests {
         assert_eq!(quoted(&f("", Some("Аудит не нужен"))), "");
         assert_eq!(quoted(&f("Срок", Some("!?"))), "Срок");
         assert_eq!(quoted(&f("Срок", None)), "Срок");
+    }
+
+    #[test]
+    fn a_quote_is_found_where_its_words_first_are() {
+        let of = |s: &str| words(s);
+        let naive = |have: &str, want: &str| {
+            let (have, want) = (of(have), of(want));
+            have.windows(want.len())
+                .position(|w| w.iter().zip(&want).all(|(a, b)| a.1 == b.1))
+        };
+        for (have, want) in [
+            ("a b a b a c", "a b a c"),
+            ("a a a b", "a a b"),
+            ("a b a b", "b a"),
+            ("a", "a"),
+            ("a b", "a b c"),
+            ("", "a"),
+            ("a a b a a a b", "a a a"),
+            ("x a b", "b a"),
+        ] {
+            assert_eq!(found_at(&of(have), &of(want)), naive(have, want), "{want} in {have}");
+        }
+        // Words that repeat: a search from each place anew would compare billions of them.
+        let (have, want) = ("a ".repeat(100_000), format!("{}b", "a ".repeat(50_000)));
+        assert_eq!(part(&have, &want), None);
+        // Longer than any message: not looked for, so all of it is what is quoted.
+        let long = "a ".repeat(MAX_QUOTED);
+        assert_eq!(part(&long, "a"), None);
+        assert_eq!(part("a", &long), None);
+        assert!(part(&long[..MAX_QUOTED], "a").is_some());
     }
 
     #[test]

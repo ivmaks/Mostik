@@ -369,9 +369,15 @@ impl Inner {
         });
         let mut different = grants.len() != before;
         for s in sections {
-            for chat in &s.chats {
-                let has = grants.iter().any(|g| g.section == Some(s.number) && &g.chat == chat);
-                let Some(title) = title(chat).filter(|_| !has && grants.len() < MAX_GRANTS) else {
+            let has: BTreeSet<String> = grants
+                .iter()
+                .filter(|g| g.section == Some(s.number))
+                .map(|g| g.chat.clone())
+                .collect();
+            for chat in s.chats.iter().filter(|c| !has.contains(*c)) {
+                // All chats are as many as the user has: the limit is of what was given.
+                let room = s.section.is_all_chats() || grants.len() < MAX_GRANTS;
+                let Some(title) = title(chat).filter(|_| room) else {
                     continue;
                 };
                 different = true;
@@ -574,11 +580,46 @@ fn section_off(g: &GrantedSection) -> SectionGrant {
 /// What left sections, by the changes of them heard of: what left one and came back between two looks at
 /// them has left it too.
 #[derive(Default)]
-pub(super) struct Departed(StdMutex<BTreeSet<(SectionRef, String)>>);
+pub(super) struct Departed(StdMutex<Left>);
+
+#[derive(Default)]
+struct Left {
+    /// What plugins have there still (see [`Inner::depart`]).
+    queue: BTreeSet<(SectionRef, String)>,
+    /// What left since the window open now was made (there is one at a time), also chats the user left
+    /// altogether, of no section: what it names of them is of before, though they came back.
+    since: BTreeSet<(Option<SectionRef>, String)>,
+}
 
 impl Departed {
     pub(super) fn clear(&self) {
-        lock(&self.0).clear();
+        *lock(&self.0) = Left::default();
+    }
+
+    fn note(&self, gone: Vec<(SectionRef, String)>) {
+        let mut left = lock(&self.0);
+        for (section, chat) in gone {
+            left.since.insert((Some(section.clone()), chat.clone()));
+            left.queue.insert((section, chat));
+        }
+    }
+
+    /// The user left `chat`.
+    pub(super) fn note_chat(&self, chat: &str) {
+        lock(&self.0).since.insert((None, chat.to_owned()));
+    }
+
+    /// A window is made from here on, by what is known now: but what left and is not taken out yet.
+    fn watch(&self) {
+        let mut left = lock(&self.0);
+        left.since = left.queue.iter().cloned().map(|(s, c)| (Some(s), c)).collect();
+    }
+
+    /// Whether `chat` left `section`, or the user left it, since the window was made.
+    fn since(&self, section: Option<&SectionRef>, chat: &str) -> bool {
+        let since = &lock(&self.0).since;
+        since.contains(&(None, chat.to_owned()))
+            || section.is_some_and(|s| since.contains(&(Some(s.clone()), chat.to_owned())))
     }
 }
 
@@ -590,7 +631,7 @@ pub(in crate::backend) fn note_folders(app: &AppHandle, before: Option<&[ChatFol
         return;
     }
     let state = app.state::<AppState>();
-    lock(&state.plugins.departed.0).extend(gone);
+    state.plugins.departed.note(gone);
     // Not under the lock of the chats' state this is called with.
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -618,10 +659,12 @@ impl Inner {
     /// Takes the chats that left sections out of what plugins have there; the plugins whose records that
     /// changed.
     pub(super) fn depart(&mut self, departed: &Departed) -> Vec<String> {
-        let gone = std::mem::take(&mut *lock(&departed.0));
+        let gone = std::mem::take(&mut lock(&departed.0).queue);
         if gone.is_empty() {
             return vec![];
         }
+        // What was looked up before may have them in the section still: nothing is given by it.
+        self.left += 1;
         let left = |section: &SectionRef, chat: &str| gone.contains(&(section.clone(), chat.to_owned()));
         for s in self.sections.values_mut().flatten() {
             s.chats.retain(|c| !left(&s.section, c));
@@ -958,6 +1001,38 @@ fn lines_of(giving: &[Giving]) -> Vec<(Vec<ChatRight>, &Giving)> {
     lines
 }
 
+/// Leaves in `giving` what did not leave since its window was made.
+fn still_there(giving: &mut Vec<Giving>, departed: &Departed) {
+    for g in giving.iter_mut() {
+        g.chats.retain(|(chat, _)| !departed.since(None, chat));
+        for (section, _, chats) in &mut g.sections {
+            chats.retain(|chat| !departed.since(Some(section), chat));
+        }
+    }
+    giving.retain(|g| !g.is_empty());
+}
+
+/// The chats the answer of a window decides about, by the numbers of `sections` as they are now: of those it was
+/// about, as they were in `of`, the chats it named (`pending`) that wait there still and did not leave since.
+fn decided(
+    sections: &[Section],
+    of: &[Section],
+    pending: &BTreeSet<String>,
+    departed: &Departed,
+) -> BTreeMap<u64, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for s in sections {
+        if let Some(shown) = of.iter().find(|o| o.number == s.number) {
+            let waits = shown
+                .pending
+                .iter()
+                .filter(|c| s.pending.contains(*c) && pending.contains(*c) && !departed.since(Some(&s.section), c));
+            out.insert(s.number, waits.cloned().collect());
+        }
+    }
+    out
+}
+
 /// How long what ends at `until_ms` has yet, in words.
 fn left_text(app: &AppHandle, until_ms: Option<u64>, now_ms: u64) -> String {
     let Some(until) = until_ms else {
@@ -1020,6 +1095,7 @@ pub async fn grant_plugin_chats(
     let rights: BTreeSet<ChatRight> = gives.iter().map(|g| g.right).collect();
     let rights: Vec<ChatRight> = rights.into_iter().collect();
     let _one = one_at_a_time(&app, &state)?;
+    state.plugins.departed.watch();
     let generation = state.session.current();
     account_known(&app, generation).await;
     let (name, install, storage, answers, key) = {
@@ -1151,7 +1227,7 @@ pub async fn grant_plugin_chats(
     };
     // Those of a section the window named: what came to it meanwhile is decided about by itself.
     let folders = known.folders.clone().unwrap_or_default();
-    let giving: Vec<Giving> = giving
+    let mut giving: Vec<Giving> = giving
         .into_iter()
         .map(|g| Giving {
             right: g.right,
@@ -1184,6 +1260,10 @@ pub async fn grant_plugin_chats(
             || inner.left != left
         {
             return Err(changed_meanwhile(&app));
+        }
+        still_there(&mut giving, &state.plugins.departed);
+        if giving.is_empty() {
+            return Err(no_chats_left(&app));
         }
         let now = Instant::now();
         let replaced = |g: &Grant| g.section.is_none() && giving.iter().any(|x| x.in_place_of(g.right, &g.chat));
@@ -1285,6 +1365,7 @@ pub async fn grant_plugin_chats(
                 });
             }
         }
+        super::depart_written(&app, &mut inner);
         inner.spread(&id, &key, |c| known.title(c));
         if let Some(reserved) = reserved {
             let mut chats: Vec<super::asks::GivenChat> = vec![];
@@ -1343,6 +1424,7 @@ async fn answer(
 ) -> Result<PluginsState, String> {
     let state = app.state::<AppState>();
     let _one = one_at_a_time(app, &state)?;
+    state.plugins.departed.watch();
     let generation = state.session.current();
     let found = {
         let inner = lock(&state.plugins.inner);
@@ -1438,22 +1520,27 @@ async fn answer(
             return Err(too_many(app));
         }
         // Those the window named, of the sections it was about, when they are in it yet.
-        // And of each right those it named for that right: more may wait for it since.
-        let decided = |s: &Section| -> BTreeSet<String> {
-            let shown = of.iter().find(|o| o.number == s.number).map(|o| &o.pending);
-            let waits = shown
-                .into_iter()
-                .flatten()
-                .filter(|c| s.pending.contains(*c) && pending.contains(*c));
-            waits.cloned().collect()
-        };
-        let ours = |s: &Section| of.iter().any(|o| o.number == s.number);
+        // And of each right those it named for that right: more may wait for it since. One that left and came
+        // back meanwhile waits anew. Once for all: what is written is what is given.
+        let decided = decided(
+            inner.sections.get(id).map_or(&[][..], Vec::as_slice),
+            &of,
+            &pending,
+            &state.plugins.departed,
+        );
         let mut record = inner.entry(id).map(|e| e.record.clone()).ok_or("the plugin is off")?;
-        let now: Vec<Section> = inner.sections.get(id).into_iter().flatten().cloned().collect();
-        for s in now.iter().filter(|s| ours(s) && s.until.is_none()) {
+        for s in inner
+            .sections
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.until.is_none())
+        {
             let lasting = |g: &&mut GrantedSection| g.section == s.section && g.right == s.right;
-            if let Some(g) = record.sections.iter_mut().find(lasting) {
-                if allow { &mut g.chats } else { &mut g.off }.extend(decided(s));
+            if let Some(chats) = decided.get(&s.number)
+                && let Some(g) = record.sections.iter_mut().find(lasting)
+            {
+                if allow { &mut g.chats } else { &mut g.off }.extend(chats.iter().cloned());
             }
         }
         if inner.entry(id).is_some_and(|e| e.record.sections != record.sections) {
@@ -1465,12 +1552,12 @@ async fn answer(
             }
         }
         for s in inner.sections.get_mut(id).into_iter().flatten() {
-            if ours(s) {
-                let decided = decided(s);
-                s.pending.retain(|c| !decided.contains(c));
-                if allow { &mut s.chats } else { &mut s.off }.extend(decided);
+            if let Some(chats) = decided.get(&s.number) {
+                s.pending.retain(|c| !chats.contains(c));
+                if allow { &mut s.chats } else { &mut s.off }.extend(chats.iter().cloned());
             }
         }
+        super::depart_written(app, &mut inner);
         inner.spread(id, &record.chat_key, |c| known.title(c));
     }
     audit_in(app, generation, id, if allow { "grant" } else { "revoke" }, None, "ok");
@@ -1880,18 +1967,90 @@ mod tests {
         assert!(departed(&[], &folders(&["a"])).is_empty());
         let queue = Departed::default();
         for (before, now) in [(&["a", "b"][..], &["b"][..]), (&["b"], &["a", "b"])] {
-            lock(&queue.0).extend(departed(&folders(before), &folders(now)));
+            queue.note(departed(&folders(before), &folders(now)));
         }
         let mut inner = Inner::default();
         inner
             .sections
             .insert("p".into(), vec![section(ChatRight::Send, &["a", "b"])]);
+        let looked = inner.left;
         inner.depart(&queue);
         assert_eq!(inner.sections["p"][0].chats, set(&["b"]));
+        // A window that looked at the section before gives nothing by it.
+        assert_ne!(inner.left, looked);
         // Once.
+        let looked = inner.left;
         inner.sections.get_mut("p").unwrap()[0].chats = set(&["a", "b"]);
         inner.depart(&queue);
         assert_eq!(inner.sections["p"][0].chats, set(&["a", "b"]));
+        assert_eq!(inner.left, looked);
+    }
+
+    #[test]
+    fn what_left_while_a_window_was_open_is_not_given_by_it() {
+        let queue = Departed::default();
+        let given = |queue: &Departed| {
+            let named = |list: &[&str]| list.iter().map(|c| ((*c).to_owned(), String::new())).collect();
+            let mut left = vec![
+                Giving {
+                    right: ChatRight::Read,
+                    hours: None,
+                    chats: named(&["a", "b"]),
+                    sections: vec![],
+                },
+                Giving {
+                    right: ChatRight::Ask,
+                    hours: None,
+                    chats: vec![],
+                    sections: vec![(section_ref(), String::new(), set(&["a", "b"]))],
+                },
+            ];
+            still_there(&mut left, queue);
+            let chats = left.iter().flat_map(|g| &g.chats).map(|(c, _)| c.clone());
+            let in_section = left.iter().flat_map(|g| &g.sections).flat_map(|(_, _, c)| c.clone());
+            (chats.collect::<BTreeSet<_>>(), in_section.collect::<BTreeSet<_>>())
+        };
+        queue.watch();
+        assert_eq!(given(&queue), (set(&["a", "b"]), set(&["a", "b"])));
+        // It left the section, whether it is back since or not, and whether that was seen to or not.
+        queue.note(vec![(section_ref(), "a".into())]);
+        assert_eq!(given(&queue), (set(&["a", "b"]), set(&["b"])));
+        Inner::default().depart(&queue);
+        assert_eq!(given(&queue), (set(&["a", "b"]), set(&["b"])));
+        // The user left the chat itself.
+        queue.note_chat("b");
+        assert_eq!(given(&queue), (set(&["a"]), set(&[])));
+        // The next window is of what is there now, but for what is still to be taken out.
+        queue.watch();
+        assert_eq!(given(&queue), (set(&["a", "b"]), set(&["a", "b"])));
+        queue.note(vec![(section_ref(), "a".into())]);
+        queue.watch();
+        assert_eq!(given(&queue), (set(&["a", "b"]), set(&["b"])));
+    }
+
+    #[test]
+    fn a_window_decides_about_what_waits_still() {
+        let departed = Departed::default();
+        let shown = Section {
+            pending: set(&["a", "b", "c"]),
+            ..section(ChatRight::Read, &[])
+        };
+        // "c" waits no more, "d" came since.
+        let now = Section {
+            pending: set(&["a", "b", "d"]),
+            ..shown.clone()
+        };
+        let other = section(ChatRight::Ask, &[]);
+        let of = [shown.clone()];
+        let named = set(&["a", "b", "c"]);
+        departed.watch();
+        let sections = [now, other];
+        let all = decided(&sections, &of, &named, &departed);
+        assert_eq!(all, BTreeMap::from([(shown.number, set(&["a", "b"]))]));
+        // It left and came back while the window was open: it waits anew.
+        departed.note(vec![(section_ref(), "a".into())]);
+        let left = decided(&sections, &of, &named, &departed);
+        assert_eq!(left, BTreeMap::from([(shown.number, set(&["b"]))]));
     }
 
     #[test]
@@ -1925,6 +2084,26 @@ mod tests {
         assert_eq!(inner.held("p", 3, 7).count(), 1);
         // Not in another session, nor under another approval.
         assert_eq!(inner.held("p", 4, 7).count() + inner.held("p", 3, 8).count(), 0);
+    }
+
+    #[test]
+    fn all_chats_are_read_however_many_there_are() {
+        let many: Vec<String> = (0..=MAX_GRANTS).map(|i| format!("c{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let count = |s: Section| {
+            let mut inner = Inner::default();
+            inner.sections.insert("p".into(), vec![s]);
+            inner.spread("p", "k", |c| Some(c.to_uppercase()));
+            assert!(!inner.spread("p", "k", |c| Some(c.to_uppercase())));
+            inner.held("p", 3, 7).count()
+        };
+        let all = Section {
+            section: SectionRef::all_chats(),
+            ..section(ChatRight::Read, &many)
+        };
+        assert_eq!(count(all), many.len());
+        // What the user gave is bounded.
+        assert_eq!(count(section(ChatRight::Read, &many)), MAX_GRANTS);
     }
 
     #[test]

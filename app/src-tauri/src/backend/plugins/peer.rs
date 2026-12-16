@@ -13,6 +13,85 @@ const SHOWN: usize = 2;
 const DEPTH: usize = 6;
 const MAX_PATH: usize = 120;
 
+/// A program as it is remembered.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Program {
+    /// Its path as the windows and Preferences show it: cut and cleaned, so another's may read the same.
+    pub shown: String,
+    /// The hash of its whole path, as the system has it: what it is told by.
+    pub id: String,
+    /// It runs programs of others (see [`interpreter`]): which one runs now is not known by it.
+    #[serde(skip)]
+    pub interpreter: bool,
+}
+
+impl Program {
+    fn of(path: &Path) -> Self {
+        Program {
+            shown: shown(path),
+            id: super::sha256_hex(path.as_os_str().as_encoded_bytes()),
+            interpreter: interpreter(path),
+        }
+    }
+}
+
+/// Whether the program at `path` is one that runs scripts or modules of others, by its name: with its version
+/// after it (`python3.12`, `node22`) or not.
+fn interpreter(path: &Path) -> bool {
+    const NAMES: [&str; 37] = [
+        "ash",
+        "bash",
+        "beam.smp",
+        "bun",
+        "busybox",
+        "cmd",
+        "cscript",
+        "csh",
+        "dash",
+        "deno",
+        "dotnet",
+        "electron",
+        "env",
+        "fish",
+        "java",
+        "javaw",
+        "ksh",
+        "lua",
+        "luajit",
+        "mono",
+        "node",
+        "nodejs",
+        "nu",
+        "osascript",
+        "perl",
+        "php",
+        "powershell",
+        "pwsh",
+        "pypy",
+        "python",
+        "pythonw",
+        "ruby",
+        "sh",
+        "tclsh",
+        "wine",
+        "wscript",
+        "zsh",
+    ];
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    // What the system says of one replaced on the disk since it was started.
+    let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || ".-_".contains(c));
+    // The loader of programs too, when it is started with one (`ld-linux-x86-64.so.2 ./program`).
+    let loader = name.starts_with("ld-") || name.starts_with("ld.so") || name.starts_with("qemu-");
+    loader || [name, bare].iter().any(|n| NAMES.contains(n))
+}
+
+/// The program process `pid` itself runs, never one that started it.
+pub(super) fn itself(pid: i32) -> Option<Program> {
+    program(pid).map(|path| Program::of(&path))
+}
+
 /// The programs that started process `pid`, the nearest first, from `pid` itself when it is not
 /// this Mostik's own bridge. The system's shells in between are left out.
 pub(super) fn programs(pid: i32) -> Vec<String> {
@@ -276,6 +355,57 @@ mod tests {
         assert_eq!(shown_from(Path::new("/tmp/~/x"), home), "/tmp/?/x");
         assert_eq!(shown_from(Path::new("/home/u"), home), "/home/u");
         assert_eq!(shown_from(Path::new("/home/u/ x"), home), "~/ x");
+    }
+
+    #[test]
+    fn programs_that_read_the_same_are_told_apart() {
+        let of = |path: String| Program::of(Path::new(&path));
+        let long = |start: &str| of(format!("/{start}/{}/mostik-agents", "d".repeat(300)));
+        for (a, b) in [
+            (long("a"), long("b")),
+            (of("/opt/a\u{202E}/x".into()), of("/opt/a/x".into())),
+            (of("/opt/a  b/x".into()), of("/opt/a b/x".into())),
+        ] {
+            assert_eq!(a.shown, b.shown);
+            assert_ne!(a.id, b.id);
+        }
+        assert_eq!(long("a"), long("a"));
+    }
+
+    #[test]
+    fn what_runs_programs_of_others_is_told() {
+        for path in [
+            "/usr/bin/python3.12",
+            "/usr/bin/python3",
+            "/opt/py/bin/pypy3",
+            "/home/u/.nvm/versions/node/v22.1.0/bin/node",
+            "/usr/bin/node-22",
+            "/usr/bin/bash",
+            "/usr/bin/python3.12 (deleted)",
+            "/usr/lib/jvm/java-21/bin/java",
+            "/usr/lib/ld-linux-x86-64.so.2",
+            "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python",
+            "/c/Python312/pythonw.exe",
+        ] {
+            assert!(Program::of(Path::new(path)).interpreter, "{path}");
+        }
+        for path in [
+            "/home/u/.local/bin/mostik-agents",
+            "/home/u/node/mostik-agents-1.2",
+            "/opt/nodes",
+            "/opt/shell",
+            "/opt/mostik-python",
+        ] {
+            assert!(!Program::of(Path::new(path)).interpreter, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_program_of_a_process_is_its_own() {
+        let own = std::env::current_exe().unwrap();
+        // Not the program that started it, as for an agent's bridge.
+        assert_eq!(itself(std::process::id() as i32).unwrap().shown, shown(&own));
+        assert_eq!(itself(i32::MAX), None);
     }
 
     #[cfg(windows)]

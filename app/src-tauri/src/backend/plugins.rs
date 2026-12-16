@@ -121,7 +121,7 @@ const TOOLS_PER_MINUTE: usize = 30;
 /// [`limits::MAX_READS`] and [`limits::MAX_OWN_READS`]).
 const READS_PER_TOOL: u32 = 14;
 const MESSAGES_PER_GRANT: u32 = 1000;
-/// How many rights in chats a plugin may have at once, over all windows.
+/// How many rights in chats a plugin may have at once, over all windows; those of all chats aside.
 const MAX_GRANTS: usize = 400;
 /// How many chats a window names each on its own line; more go in a few lines, by their kind.
 const GRANT_LINES: usize = 10;
@@ -755,6 +755,57 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// [`write_atomic`], on the disk by the time it returns only with `sync`: without it a power failure
 /// may lose the write, never half of it, and the caller does not wait for the disk.
 fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
+    let tmp = written_beside(path, bytes, sync)?;
+    let placed = match sync {
+        // The name too: what is told of the file elsewhere (its signature) is not to outlive it.
+        true => put_in_place(&tmp, path),
+        false => std::fs::rename(&tmp, path).map_err(|e| e.to_string()),
+    };
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    placed
+}
+
+/// Writes `files`, each as [`write_atomic`] does: all are on the disk before the first takes its place, so what
+/// fails for want of room or rights changes none of them. They take their places in the order given; should one
+/// not, those before it are put back as they were.
+fn write_together(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    let (mut before, mut written) = (vec![], vec![]);
+    let mut place = || {
+        for (path, _) in files.iter().take(files.len().saturating_sub(1)) {
+            before.push(match missing(path) {
+                true => None,
+                false => Some(read_bounded(path, chat::MAX_CHAT_FILE)?),
+            });
+        }
+        for (path, bytes) in files {
+            written.push(written_beside(path, bytes, true)?);
+        }
+        for (n, (tmp, (path, _))) in written.iter().zip(files).enumerate() {
+            if let Err(e) = put_in_place(tmp, path) {
+                for ((path, _), before) in files.iter().zip(&before).take(n) {
+                    let _ = match before {
+                        Some(bytes) => write_atomic(path, bytes),
+                        None => std::fs::remove_file(path).map_err(|e| e.to_string()),
+                    };
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    };
+    let placed = place();
+    if placed.is_err() {
+        for tmp in &written {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+    placed
+}
+
+/// Writes `bytes` to a temporary file beside `path`, to be put in its place: where it is.
+fn written_beside(path: &Path, bytes: &[u8], sync: bool) -> Result<PathBuf, String> {
     use std::io::Write;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -763,23 +814,15 @@ fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            if sync { f.sync_all() } else { Ok(()) }
-        })
-        .and_then(|()| std::fs::rename(&tmp, path));
+    let written = options.open(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        if sync { f.sync_all() } else { Ok(()) }
+    });
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    // The name too: what is told of the file elsewhere (its signature) is not to outlive it.
-    #[cfg(unix)]
-    if sync && let Some(dir) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    Ok(tmp)
 }
 
 /// The largest registry and log read back.
@@ -1283,6 +1326,9 @@ async fn read_plugins(app: &AppHandle) -> bool {
         let place = place(&dir);
         let wait = crate::store::LOAD_WAIT;
         let marks = crate::store::plugins_marks(&place, wait);
+        if marks.is_some() {
+            talk::read_let_in(&handle, &dir, &place);
+        }
         // Still this Mostik's after the wait for the store. The key is asked for here only when there
         // is such a file (then it is needed below anyway).
         let mut key_now = None;
@@ -1630,6 +1676,17 @@ async fn restore_grants_once(app: &AppHandle) -> bool {
         changed(app);
     }
     true
+}
+
+/// What left sections while a grant was written goes out of it at once, on the disk too, before anything is read
+/// by it: what was decided before the write is in both, and so is this.
+fn depart_written(app: &AppHandle, inner: &mut Inner) {
+    let gone = inner.depart(&app.state::<AppState>().plugins.departed);
+    if !gone.is_empty()
+        && let Err(e) = save_ended(app, inner, &gone)
+    {
+        eprintln!("plugins: lasting access that ended was not written: {e}");
+    }
 }
 
 /// [`save_ended`] apart: the password store may take its time.
@@ -2439,30 +2496,7 @@ async fn forget_account_data(app: &AppHandle, generation: Option<u64>) -> bool {
             Err(_) => gone = false,
             Ok(entries) => {
                 for e in entries {
-                    let Ok(e) = e else {
-                        gone = false;
-                        continue;
-                    };
-                    // What leads elsewhere (a link, a junction) is never gone into.
-                    let leads_away = std::fs::symlink_metadata(e.path()).is_ok_and(|m| link_like(&m));
-                    match e.file_type() {
-                        Ok(t) if t.is_dir() && !leads_away => {
-                            gone &= removed(&e.path().join(STORAGE));
-                            gone &= removed(&e.path().join(chat::CHAT));
-                            gone &= removed(&e.path().join(chat::WAKES));
-                            gone &= remove_temporary(&e.path(), false);
-                        }
-                        // A link where a plugin's directory should be leads elsewhere: the link
-                        // goes, not what it leads to. Only such a name: the registry and the other
-                        // files of the plugins stay as they are, links or not.
-                        Ok(t)
-                            if (t.is_symlink() || leads_away) && plugin_dir_name(&e.file_name().to_string_lossy()) =>
-                        {
-                            gone &= removed_link(&e.path());
-                        }
-                        Ok(_) => {}
-                        Err(_) => gone = false,
-                    }
+                    gone &= e.is_ok_and(|e| forget_data_at(&e.path()));
                 }
             }
         }
@@ -2581,6 +2615,25 @@ fn renew_unloaded(app: &AppHandle, dir: &Path, gone: bool) -> bool {
             gone && saved
         }
     }
+}
+
+/// Removes what a plugin keeps in its directory, when `path`, in the plugins' directory, is one: whether it
+/// is gone. What leads elsewhere (a link, a junction), or cannot be told not to, is never gone into.
+fn forget_data_at(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return missing(path);
+    };
+    if link_like(&meta) {
+        // A link where a plugin's directory should be leads elsewhere: the link goes, not what it leads to.
+        // Only such a name: the registry and the other files of the plugins stay as they are, links or not.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return !plugin_dir_name(&name) || removed_link(path);
+    }
+    if !meta.is_dir() {
+        return true;
+    }
+    let kept = [STORAGE, chat::CHAT, chat::WAKES].map(|f| removed(&path.join(f)));
+    remove_temporary(path, false) && kept.iter().all(|gone| *gone)
 }
 
 /// Removes the file at `path`; whether it is gone (or was not there).
@@ -3548,7 +3601,7 @@ pub async fn install_from_catalog(
     }
     let downloading = Downloading;
     // From the catalog as it is now: one read a while ago may still list what was withdrawn since.
-    catalog::refresh(&app).await;
+    catalog::refresh(&app).await?;
     let pick = catalog::pick(&app, &id)?;
     // Downloaded before the other windows are held: it may take a while.
     let wasm = catalog::download(&app, &pick).await?;
@@ -3978,7 +4031,13 @@ async fn install_module(
     };
     approve(&mut record, &plugin);
     let records = records_with(&inner, &m.id, record.clone());
-    if let Err(e) = save_records(app, &mut inner, records, Some(&m.id)) {
+    // Its wake-ups are told to be of the version before while that is the plugin still: should Mostik stop after
+    // the registry is written, or they not be removed, the new one does not get them.
+    let saved = match &installed {
+        Some(old) => chat::bind_wakes(&plugin_dir, old.install),
+        None => Ok(()),
+    };
+    if let Err(e) = saved.and_then(|()| save_records(app, &mut inner, records, Some(&m.id))) {
         module_back();
         put_back();
         not_made();
@@ -4634,6 +4693,7 @@ pub async fn set_plugin_enabled(
             ));
         }
     }
+    chat::bind_wakes(&real_plugin_dir(&dir(&app)?, &id)?, before.install)?;
     let records = records_with(&inner, &id, record.clone());
     save_records(&app, &mut inner, records, Some(&id))?;
     inner.unverified.remove(&id);
@@ -5724,7 +5784,7 @@ async fn run(
     // What it changes in its chat and wake-ups is checked to fit before anything is written, and written
     // with its storage, under its turn: the next run reads them after.
     let (own, effects) = chat::split(effects);
-    if let Err(e) = chat::fits(app, id, generation, &own) {
+    if let Err(e) = chat::fits(app, id, install, generation, &own) {
         audit_in(app, generation, id, event, chat_of, "failed");
         return Err(t(
             app,
@@ -5733,8 +5793,14 @@ async fn run(
         ));
     }
     // The storage a run changed is written only now, after the run answered and its answer
-    // passed: a run that failed or was refused keeps nothing of what it gathered.
-    if let Some(storage) = changed_storage {
+    // passed: a run that failed or was refused keeps nothing of what it gathered. With what it changes in its
+    // chat or wake-ups, when it does, all together (see `chat::commit`): one whose message was not written does
+    // not keep that it was.
+    let (alone, with_own) = match own.is_empty() {
+        true => (changed_storage, None),
+        false => (None, changed_storage),
+    };
+    if let Some(storage) = alone {
         match save_storage(app, id, install, generation, &storage, None) {
             Ok(true) => audit_in(app, generation, id, "storage", None, "ok"),
             Ok(false) => {}
@@ -5749,7 +5815,12 @@ async fn run(
         }
     }
     // Its own chat changed: what a wake-up asked for alone, or a message put again as it was, is no message.
-    let (added, posted) = match chat::commit(app, id, install, generation, own) {
+    let committed = chat::commit(app, id, install, generation, own, with_own.as_ref());
+    if with_own.is_some() {
+        let outcome = if committed.is_ok() { "ok" } else { "failed" };
+        audit_in(app, generation, id, "storage", None, outcome);
+    }
+    let (added, posted) = match committed {
         Ok(done) => done,
         Err(e) => {
             audit_in(app, generation, id, "post", None, "failed");
@@ -6333,6 +6404,15 @@ impl Drop for PluginHost {
     }
 }
 
+/// The storage in the file at `path`: empty when there is none; an error when there is one that does not read,
+/// or is not a plugin's storage.
+fn storage_at(path: &Path) -> Result<PluginStorage, String> {
+    if missing(path) {
+        return Ok(PluginStorage::default());
+    }
+    PluginStorage::from_bytes(&read_bounded(path, MAX_STORAGE_FILE)?)
+}
+
 /// Writes plugin `id`'s storage: still in session `generation` and under approval `install`, under
 /// the lock sign-out and removal take, and of a run for an agent, while it is let in. `Ok(false)`
 /// when they have ended: nothing is written then.
@@ -6375,33 +6455,27 @@ impl PluginHost {
         HostReply::Denied { reason: reason.into() }
     }
 
-    fn storage_path(&self) -> Option<PathBuf> {
-        dir(&self.app)
-            .ok()
-            .and_then(|d| real_plugin_dir(&d, &self.id).ok())
-            .map(|d| d.join(STORAGE))
-    }
-
-    /// The plugin's storage, read once a run (under the lock its writers take, within its quota); `None` when the run's approval or session ended
-    /// meanwhile (checked under the lock removal and sign-out take): a run of an approval gone
-    /// never reads the data of the one installed since.
-    fn storage(&mut self) -> Option<&mut PluginStorage> {
+    /// The plugin's storage, read once a run (under the lock its writers take, within its quota). Why not, when
+    /// the run's approval or session ended meanwhile (checked under the lock removal and sign-out take): a run
+    /// of an approval gone never reads the data of the one installed since. And when it is there but does not
+    /// read: taken for none, the run's next write would be all that is left of it.
+    fn storage(&mut self) -> Result<&mut PluginStorage, &'static str> {
+        const UNREAD: &str = "the plugin's data cannot be read";
         if self.storage.is_none() {
             let state = self.app.state::<AppState>();
-            let bytes = {
-                let _files = lock(&state.plugins.files);
-                if !state.session.is_current(self.generation)
-                    || lock(&state.plugins.inner).current(&self.id, self.install).is_none()
-                {
-                    return None;
-                }
-                self.storage_path()
-                    .and_then(|p| read_bounded(&p, MAX_STORAGE_FILE).ok())
-                    .unwrap_or_default()
-            };
-            self.storage = Some(PluginStorage::from_bytes(&bytes));
+            let _files = lock(&state.plugins.files);
+            if !state.session.is_current(self.generation)
+                || lock(&state.plugins.inner).current(&self.id, self.install).is_none()
+            {
+                return Err("the plugin was turned off, removed or changed");
+            }
+            let storage = dir(&self.app)
+                .and_then(|d| real_plugin_dir(&d, &self.id))
+                .and_then(|d| storage_at(&d.join(STORAGE)))
+                .map_err(|_| UNREAD)?;
+            self.storage = Some(storage);
         }
-        self.storage.as_mut()
+        self.storage.as_mut().ok_or(UNREAD)
     }
 
     /// Why the run may read no more, when it may not.
@@ -6874,10 +6948,10 @@ impl mostik_plugin_host::Host for PluginHost {
                     return self.denied("no storage permission");
                 }
                 match self.storage() {
-                    Some(s) => HostReply::Value {
+                    Ok(s) => HostReply::Value {
                         value: s.get(&key).map(str::to_owned),
                     },
-                    None => self.denied("the plugin was turned off, removed or changed"),
+                    Err(why) => self.denied(why),
                 }
             }
             HostCall::StorageKeys => {
@@ -6885,8 +6959,8 @@ impl mostik_plugin_host::Host for PluginHost {
                     return self.denied("no storage permission");
                 }
                 match self.storage() {
-                    Some(s) => HostReply::Keys { keys: s.keys() },
-                    None => self.denied("the plugin was turned off, removed or changed"),
+                    Ok(s) => HostReply::Keys { keys: s.keys() },
+                    Err(why) => self.denied(why),
                 }
             }
             HostCall::StorageSet { key, value } => {
@@ -6895,8 +6969,9 @@ impl mostik_plugin_host::Host for PluginHost {
                 }
                 // Kept in memory and written once when the run is over (`save_storage`): a run
                 // that sets many values writes the file once, not once a value.
-                let Some(storage) = self.storage() else {
-                    return self.denied("the plugin was turned off, removed or changed");
+                let storage = match self.storage() {
+                    Ok(storage) => storage,
+                    Err(why) => return self.denied(why),
                 };
                 let before = storage.get(&key).map(str::to_owned);
                 if let Err(e) = storage.set(&key, value.as_deref()) {
@@ -7296,6 +7371,7 @@ pub(super) fn may_have_sections(app: &AppHandle) -> bool {
 
 /// The chat the user left or was removed from: no plugin reads it any more.
 pub(super) fn forget_chat(app: &AppHandle, chat: &str) {
+    app.state::<AppState>().plugins.departed.note_chat(chat);
     keep_chats(app, None, |c| c != chat);
 }
 
@@ -7317,7 +7393,13 @@ pub(super) fn keep_chats(app: &AppHandle, generation: Option<u64>, known: impl F
         for s in inner.sections.values_mut().flatten() {
             if generation.is_none_or(|n| s.generation == n) {
                 s.chats.retain(|c| known(c));
-                s.pending.retain(|c| known(c));
+                s.pending.retain(|c| {
+                    let stays = known(c);
+                    if !stays {
+                        state.plugins.departed.note_chat(c);
+                    }
+                    stays
+                });
             }
         }
         // Of a connection, once the account is known to be theirs (see `restore_grants`).
@@ -7815,6 +7897,104 @@ mod tests {
         assert_eq!(left, [true, true, false, false, false]);
         remove_temporary(&dir, false);
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_written_together_change_together() {
+        let dir = std::env::temp_dir().join(format!("mostik-together-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (chat, storage) = (dir.join(chat::CHAT), dir.join(STORAGE));
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        write_together(&[(chat.clone(), b"1".to_vec()), (storage.clone(), b"1".to_vec())]).unwrap();
+        assert_eq!((read(&chat), read(&storage)), ("1".into(), "1".into()));
+        // One that cannot be written (no such directory) leaves the others as they were, and nothing beside them.
+        let nowhere = dir.join("none").join(STORAGE);
+        assert!(write_together(&[(chat.clone(), b"2".to_vec()), (nowhere, b"2".to_vec())]).is_err());
+        assert_eq!(read(&chat), "1");
+        // The last one does not take its place (a directory is there): those before it, in their places by then,
+        // are as they were, one that was not there too.
+        std::fs::remove_file(&storage).unwrap();
+        std::fs::create_dir_all(storage.join("x")).unwrap();
+        let wakes = dir.join(chat::WAKES);
+        let files = [&chat, &wakes, &storage].map(|p| (p.clone(), b"3".to_vec()));
+        assert!(write_together(&files).is_err());
+        assert_eq!(read(&chat), "1");
+        assert!(missing(&wakes));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // One that cannot be read back to be put back (a directory, or larger than any of them) changes none.
+        std::fs::create_dir_all(&wakes).unwrap();
+        assert!(write_together(&files).is_err());
+        std::fs::remove_dir(&wakes).unwrap();
+        std::fs::File::create(&wakes)
+            .unwrap()
+            .set_len(chat::MAX_CHAT_FILE as u64 + 1)
+            .unwrap();
+        std::fs::remove_dir_all(&storage).unwrap();
+        assert!(write_together(&files).is_err());
+        assert_eq!(read(&chat), "1");
+        assert!(missing(&storage));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_storage_that_does_not_read_is_not_taken_for_none() {
+        let dir = std::env::temp_dir().join(format!("mostik-storage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STORAGE);
+        assert_eq!(storage_at(&path), Ok(PluginStorage::default()));
+        let mut kept = PluginStorage::default();
+        kept.set("a", Some("1")).unwrap();
+        std::fs::write(&path, kept.to_bytes()).unwrap();
+        assert_eq!(storage_at(&path), Ok(kept));
+        for bad in [
+            &b"{\"values\":{\"a\":"[..],
+            b"",
+            b"{}",
+            &vec![b' '; MAX_STORAGE_FILE + 1],
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(storage_at(&path).is_err());
+            // Nothing to write over it with: it stays.
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_out_goes_into_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mostik-forget-{}", std::process::id()));
+        let elsewhere = dir.join("elsewhere");
+        let base = dir.join("plugins");
+        let own = base.join("a".repeat(32));
+        let (link, other_link) = (base.join("b".repeat(32)), base.join("registry.json"));
+        for d in [&elsewhere, &own] {
+            std::fs::create_dir_all(d).unwrap();
+            for f in [STORAGE, chat::CHAT, chat::WAKES, MODULE] {
+                std::fs::write(d.join(f), "x").unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join(MODULE), &other_link).unwrap();
+        for path in [&own, &link, &other_link, &base.join("c".repeat(32))] {
+            assert!(forget_data_at(path), "{}", path.display());
+        }
+        // Of a plugin's directory what it kept goes, of a link the link alone.
+        let names = |d: &Path| std::fs::read_dir(d).unwrap().count();
+        assert_eq!((names(&own), names(&elsewhere)), (1, 4));
+        assert!(missing(&link) && !missing(&other_link));
+        // One that cannot be looked at is not gone into, nor taken for gone.
+        std::fs::write(own.join(STORAGE), "x").unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // (An administrator looks at anything.)
+        let hidden = std::fs::symlink_metadata(&own).is_err();
+        let forgotten = hidden && forget_data_at(&own);
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!forgotten);
+        assert_eq!(names(&own), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

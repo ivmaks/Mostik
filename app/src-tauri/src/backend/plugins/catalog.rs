@@ -113,6 +113,7 @@ struct Release {
     api: u32,
     #[serde(default)]
     mostik: Option<String>,
+    #[serde(deserialize_with = "hash")]
     sha256: String,
     size: u64,
     url: String,
@@ -125,7 +126,7 @@ struct Release {
 /// A module or a publisher's key the catalog withdraws.
 #[derive(Debug, Clone, Deserialize)]
 struct Revocation {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "some_hash")]
     sha256: Option<String>,
     /// Read as the fingerprint of the key: the same Ed25519 key under another key ID is the same
     /// publisher.
@@ -133,6 +134,22 @@ struct Revocation {
     publisher: Option<String>,
     #[serde(default)]
     reason: String,
+}
+
+/// A SHA-256 as Mostik writes them, however the catalog has it. One that is none is an error, of the whole
+/// catalog: it would match nothing, so withdraw nothing, and nobody would know.
+fn hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let hash = String::deserialize(d)?.trim().to_ascii_lowercase();
+    match hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        true => Ok(hash),
+        false => Err(serde::de::Error::custom("not a SHA-256")),
+    }
+}
+
+fn some_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct Hash(#[serde(deserialize_with = "hash")] String);
+    Ok(Option::<Hash>::deserialize(d)?.map(|h| h.0))
 }
 
 fn fingerprint<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -159,7 +176,7 @@ pub(super) struct Verified {
 #[derive(Default)]
 struct Known {
     verified: Option<Arc<Verified>>,
-    /// A read from the network goes on: no second one begins.
+    /// A read from the network goes on: the page begins no second one.
     checking: bool,
     checked_ms: Option<u64>,
     problem: Option<String>,
@@ -171,6 +188,8 @@ struct Known {
 #[derive(Default)]
 pub(super) struct Catalog {
     known: StdMutex<Known>,
+    /// Held by a read from the network: one at a time.
+    reading: tokio::sync::Mutex<()>,
 }
 
 /// The version of the catalog to install, as the catalog names it.
@@ -697,13 +716,17 @@ fn begin(app: &AppHandle) -> bool {
     !std::mem::replace(&mut known.checking, true)
 }
 
-/// Reads the catalog from the network, keeps it if it verifies and is not older than the one
-/// known, and turns off what it withdraws; then the pictures, in a task of their own (an install
-/// that reads the catalog first does not wait for them).
-async fn read_begun(app: &AppHandle) {
+/// Reads the catalog from the network, once the read that goes on is over, keeps it if it verifies and is not
+/// older than the one known, and turns off what it withdraws; then the pictures, in a task of their own (an
+/// install that reads the catalog first does not wait for them). Why not, when it could not be read: the one
+/// known may miss what was withdrawn since.
+pub(super) async fn refresh(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _one = state.plugins.catalog.reading.lock().await;
+    begin(app);
+    changed(app);
     let got = fetch(app).await;
     {
-        let state = app.state::<AppState>();
         let mut known = lock(&state.plugins.catalog.known);
         known.checking = false;
         known.checked_ms = Some(clock::now_ms());
@@ -719,14 +742,7 @@ async fn read_begun(app: &AppHandle) {
             }
         });
     }
-}
-
-/// Reads the catalog from the network now, unless a read goes on.
-pub(super) async fn refresh(app: &AppHandle) {
-    if begin(app) {
-        changed(app);
-        read_begun(app).await;
-    }
+    got
 }
 
 async fn fetch(app: &AppHandle) -> Result<(), String> {
@@ -815,7 +831,7 @@ pub(super) fn on_page(app: &AppHandle, refresh: bool) {
     let safe_mode = app.state::<AppState>().plugins.safe_mode;
     if (refresh || (stale && !safe_mode && crate::update::auto_checks(app))) && begin(app) {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { read_begun(&app).await });
+        tauri::async_runtime::spawn(async move { self::refresh(&app).await });
     }
 }
 
@@ -946,7 +962,8 @@ pub fn start(app: &AppHandle) {
                 continue;
             }
             if any && !safe && crate::update::auto_checks(&app) {
-                refresh(&app).await;
+                // Why not shows on the plugins' page.
+                let _ = refresh(&app).await;
             }
             tokio::time::sleep(CHECK_EVERY).await;
         }
@@ -1036,6 +1053,11 @@ mod tests {
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bin)
     }
 
+    /// A hash of `pair` of digits, repeated.
+    fn sha(pair: &str) -> String {
+        pair.repeat(32)
+    }
+
     fn sample() -> serde_json::Value {
         serde_json::json!({
             "format": 1,
@@ -1043,13 +1065,13 @@ mod tests {
             "expires": "2027-01-02T00:00:00Z",
             "plugins": [
                 { "id": "org.example.hello", "publisher": key(1, 0), "official": true,
-                  "icon": { "path": "icons/aa.png", "sha256": "cc" },
+                  "icon": { "path": "icons/aa.png", "sha256": sha("cc") },
                   "releases": [
-                    { "version": "1.0.1", "api": API_VERSION, "sha256": "bb", "size": 3, "url": "https://x/m.wasm",
+                    { "version": "1.0.1", "api": API_VERSION, "sha256": sha("bb"), "size": 3, "url": "https://x/m.wasm",
                       "minisig": "s", "permissions": ["commands"] },
-                    { "version": "1.1.0", "api": API_VERSION, "sha256": "aa", "size": 3, "url": "https://x/m.wasm",
+                    { "version": "1.1.0", "api": API_VERSION, "sha256": sha("aa"), "size": 3, "url": "https://x/m.wasm",
                       "minisig": "s", "permissions": ["commands", "drafts"], "unknown": true },
-                    { "version": "not one", "api": API_VERSION, "sha256": "dd", "size": 3, "url": "https://x/m.wasm",
+                    { "version": "not one", "api": API_VERSION, "sha256": sha("dd"), "size": 3, "url": "https://x/m.wasm",
                       "minisig": "s", "permissions": [] }
                 ] },
                 { "id": "org.example.hello", "publisher": key(2, 0), "releases": [] },
@@ -1057,7 +1079,7 @@ mod tests {
                 { "id": "org.example.leaked", "publisher": key(3, 0), "releases": [] }
             ],
             // The leaked key revoked under another key ID: the same Ed25519 key.
-            "revoked": [{ "sha256": "bb", "reason": "Reads too much" }, { "publisher": key(3, 9), "reason": "Leaked" }],
+            "revoked": [{ "sha256": sha("bb"), "reason": "Reads too much" }, { "publisher": key(3, 9), "reason": "Leaked" }],
             "later": "fields"
         })
     }
@@ -1078,15 +1100,31 @@ mod tests {
         // Versions that compare, the newest first.
         let versions: Vec<&str> = c.plugins[0].releases.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, ["1.1.0"]);
-        assert!(c.has_module("aa") && !c.has_module("bb") && !c.has_module("dd"));
+        assert!(c.has_module(&sha("aa")) && !c.has_module(&sha("bb")) && !c.has_module(&sha("dd")));
         // Withdrawn by the hash of a module and by a publisher's key; no publisher matches none.
-        assert_eq!(c.withdrawn("bb", None).as_deref(), Some("Reads too much"));
-        assert_eq!(c.withdrawn("cc", Some(&key(3, 0))).as_deref(), Some("Leaked"));
-        assert_eq!(c.withdrawn("cc", Some(&key(3, 7))).as_deref(), Some("Leaked"));
-        assert_eq!(c.withdrawn("cc", Some(&key(1, 0))), None);
-        assert_eq!(c.withdrawn("cc", None), None);
+        assert_eq!(c.withdrawn(&sha("bb"), None).as_deref(), Some("Reads too much"));
+        assert_eq!(c.withdrawn(&sha("cc"), Some(&key(3, 0))).as_deref(), Some("Leaked"));
+        assert_eq!(c.withdrawn(&sha("cc"), Some(&key(3, 7))).as_deref(), Some("Leaked"));
+        assert_eq!(c.withdrawn(&sha("cc"), Some(&key(1, 0))), None);
+        assert_eq!(c.withdrawn(&sha("cc"), None), None);
         assert!(!c.expired(1_000));
         assert!(c.expired((c.expires as u64) * 1000));
+
+        // However the hashes are written.
+        let mut upper = sample();
+        upper["revoked"][0]["sha256"] = serde_json::json!(format!(" {}", sha("BB")));
+        upper["plugins"][0]["releases"][1]["sha256"] = serde_json::json!(sha("AA"));
+        let upper = catalog(upper).unwrap();
+        assert_eq!(upper.withdrawn(&sha("bb"), None).as_deref(), Some("Reads too much"));
+        assert!(upper.has_module(&sha("aa")) && !upper.has_module(&sha("bb")));
+        // One that is none withdraws nothing: the catalog is not taken, rather than that kept quiet.
+        for bad in ["bb", "", &sha("gg"), &sha("bb")[1..], &format!("{}0", sha("bb"))] {
+            let (mut revoked, mut release) = (sample(), sample());
+            revoked["revoked"][0]["sha256"] = serde_json::json!(bad);
+            release["plugins"][0]["releases"][0]["sha256"] = serde_json::json!(bad);
+            assert!(matches!(catalog(revoked), Err(Refused::Unreadable(_))), "{bad}");
+            assert!(matches!(catalog(release), Err(Refused::Unreadable(_))), "{bad}");
+        }
 
         // A newer format is not read further, whatever the rest is; an older one is no catalog.
         assert_eq!(
@@ -1244,7 +1282,7 @@ mod tests {
             }
         );
         assert_eq!(
-            of_record(Some(&c), &record("1.1.0", "aa", Some(&*key(1, 0))), now),
+            of_record(Some(&c), &record("1.1.0", &sha("aa"), Some(&*key(1, 0))), now),
             Standing {
                 reviewed: true,
                 official: true,

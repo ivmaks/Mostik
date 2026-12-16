@@ -1304,8 +1304,8 @@ mod socket {
             .ok()
             .and_then(|v| v["role"].as_str().map(str::to_owned));
         if role.as_deref() == Some(mostik_plugin_api::runner::ROLE) {
-            let programs = pid.map(crate::backend::plugins::peer::programs).unwrap_or_default();
-            super::super::talk::serve(app, read, write, programs, &line).await;
+            let program = pid.and_then(crate::backend::plugins::peer::itself);
+            super::super::talk::serve(app, read, write, program, &line).await;
             return;
         }
         if line.len() > wire::MAX_HELLO {

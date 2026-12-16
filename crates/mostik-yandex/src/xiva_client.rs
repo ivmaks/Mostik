@@ -427,10 +427,14 @@ impl XivaClient {
         if let Ok(mut m) = self.pending.lock() {
             m.insert(seq, tx);
         }
+        // Forgotten however the call ends, also dropped by a caller that gave up on it sooner.
+        let _waits = Waits {
+            pending: &self.pending,
+            seq,
+        };
         // Checked after registering: the reader marks the socket closed before it drops the waiters,
         // so either the check sees the close or the waiter is dropped and `rx` fails at once.
         if self.is_closed() {
-            self.forget(seq);
             return Err(XivaError::Closed);
         }
         if crate::diag::traffic_logging() {
@@ -462,10 +466,7 @@ impl XivaClient {
             }
             Err(e) => Err(e.into()),
         };
-        if let Err(e) = sent {
-            self.forget(seq);
-            return Err(e);
-        }
+        sent?;
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(XivaError::BadResponse(method.to_owned(), e)),
@@ -474,7 +475,6 @@ impl XivaClient {
                 crate::diag::traffic_log(
                     serde_json::json!({ "dir": "in", "via": "ws", "seq": seq, "timeout": method }),
                 );
-                self.forget(seq);
                 // Maybe the connection is dead: then it is dropped and made again.
                 self.liveness
                     .check_unanswered(timeout_s.saturating_mul(1000), timeouts_at_send);
@@ -482,10 +482,18 @@ impl XivaClient {
             }
         }
     }
+}
 
-    fn forget(&self, seq: u64) {
+/// A request waits for its answer, until this goes.
+struct Waits<'a> {
+    pending: &'a Pending,
+    seq: u64,
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
         if let Ok(mut m) = self.pending.lock() {
-            m.remove(&seq);
+            m.remove(&self.seq);
         }
     }
 }
@@ -701,6 +709,21 @@ mod tests {
         let (answer, ()) = tokio::join!(xiva.call("whoami", &request, 5), serve);
         assert!(matches!(answer, Err(XivaError::BadResponse(m, _)) if m == "whoami"));
         assert!(!xiva.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_on_waits_no_more() {
+        let (_, handler) = recorder();
+        let (xiva, _server) = pair(handler).await;
+        let request = serde_json::json!({});
+        {
+            let call = xiva.call("history", &request, 60);
+            let gave_up = tokio::time::timeout(Duration::from_millis(50), call).await;
+            assert!(gave_up.is_err());
+        }
+        // The socket stays open and the server says nothing: nothing of the call is left.
+        assert!(!xiva.is_closed());
+        assert!(xiva.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -86,7 +86,9 @@ chats.
 A plugin with `agents` asks AI agents installed on your computer (Claude Code for now). Mostik does not start
 them: the runner `mostik-agents` does, a program of yours that connects to Mostik's socket. The first time it
 connects, a window of the system asks whether to let it in, with its path; once let in, its program needs no
-window again until you *Forget* it on the plugin's page. While it is not running, that page shows the command
+window again until you *Forget* it on the plugin's page. A runner that is a script is asked about each time it
+connects: Mostik sees only the interpreter (Python, Node), which may run another one next. While it is not
+running, that page shows the command
 that starts it, and the one that starts it when you log in (`--autostart on`): by its name when `PATH` finds that
 program, else by its path.
 
