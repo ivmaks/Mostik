@@ -303,6 +303,13 @@ pub const MESSAGE_TOO_LONG: &str = "the message is too long";
 /// A call refused to open while another call is open: the user is to leave that one first.
 pub const CALL_BUSY: &str = "another call is already open, leave it first";
 
+/// Joining a call refused: it has ended, or Telemost told of no such call in the chat. The UI says
+/// so in its own words, as with [`CALL_NOT_MEMBER`].
+pub const CALL_UNKNOWN: &str = "there is no such call in this chat now";
+
+/// A call refused in a chat the user is not in.
+pub const CALL_NOT_MEMBER: &str = "you are not in this chat";
+
 /// [`SaveFile`] refused: [`crate::SAVES_AT_ONCE`] downloads are going on. The UI says to wait,
 /// rather than show a failed download.
 pub const DOWNLOADS_BUSY: &str = "several files are downloading already";

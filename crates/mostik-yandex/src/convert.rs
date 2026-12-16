@@ -620,6 +620,14 @@ pub fn meeting_url(id: &str) -> String {
     }
 }
 
+/// The bare meeting number of a `MeetingId` or a meeting link: the inverse of [`meeting_url`].
+pub fn meeting_id(meeting: &str) -> String {
+    reqwest::Url::parse(meeting)
+        .ok()
+        .and_then(|u| u.path_segments()?.rfind(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_else(|| meeting.to_owned())
+}
+
 /// Forwarded messages: `ForwardedMessages[]{Payload (like Plain), ServerMessageInfo{From, Timestamp}}`.
 /// The quoted fragment of the `i`-th one is `Plain.ForwardedMessageStyles[i].Quote`. As in the web
 /// client, a reply is the only forwarded message from the message's own chat (the thread chat for a
@@ -1755,6 +1763,20 @@ mod tests {
             chat_from_info(&group_call, Some(&me)).unwrap().home_section(),
             "meetings"
         );
+    }
+
+    #[test]
+    fn a_meeting_has_one_bare_id_whichever_way_it_is_named() {
+        for meeting in [
+            "123",
+            "https://telemost.360.yandex.ru/j/123",
+            "https://telemost.yandex.ru/j/123/",
+            "https://telemost.360.yandex.ru/private-join/123?theme=dark#x",
+        ] {
+            assert_eq!(meeting_id(meeting), "123", "{meeting}");
+        }
+        assert_eq!(meeting_id(&meeting_url("123")), "123");
+        assert_eq!(meeting_id(""), "");
     }
 
     #[test]

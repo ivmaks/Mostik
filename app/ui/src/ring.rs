@@ -27,8 +27,8 @@ pub fn RingDialog(
         spawn_local(async move {
             if let Err(e) = bridge::answer_ring(accept).await {
                 leptos::logging::warn!("answer_ring: {e}");
-                // The call window failed to start after the ringing stopped: the dialog is gone,
-                // the reason goes to a toast.
+                // The ringing stopped while the call was opening: the dialog is gone, the reason
+                // goes to a toast.
                 if failed.try_set(Some(crate::ops::in_own_words(&e))).is_some() && accept {
                     crate::ops::failed(c, tr().err_call, e);
                 }

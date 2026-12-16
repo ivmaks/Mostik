@@ -12,7 +12,7 @@ use reqwest::header::{
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::endpoints::{API_URL, CSRF_URL, FILES_HOST, WEB_ORIGIN};
+use crate::endpoints::{API_URL, CSRF_URL, FILES_HOST, WEB_ORIGIN, is_yandex_host};
 use crate::rpc::{FORM_FIELD, RpcRequest};
 use crate::session::CookieJar;
 
@@ -65,6 +65,9 @@ pub enum WebError {
     /// Not a file id that [`valid_file_id`] lets into an address.
     #[error("bad file identifier")]
     BadFileId,
+    /// Not a chat or message id that may be in the address of an upload.
+    #[error("bad chat identifier")]
+    BadChatId,
 }
 
 // Upload addresses can contain chat ids or grant access to the user's Disk.
@@ -244,8 +247,9 @@ fn parse_csrf(body: &str) -> Option<String> {
 /// HTTP client with the session cookies, CSRF token and page parameters.
 pub struct WebClient {
     http: reqwest::Client,
-    /// For the page only: it follows redirects itself to take the cookies they set.
-    page_http: reqwest::Client,
+    /// Follows no redirects. The page follows them itself, to take the cookies they set; an upload to
+    /// Yandex Disk goes to the address Telemost gave and nowhere else.
+    direct_http: reqwest::Client,
     jar: CookieJar,
     user_agent: String,
     /// Shared by all `clone_light` copies, so a refreshed token reaches every one of them.
@@ -271,7 +275,7 @@ impl WebClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(RPC_TIMEOUT)
             .build()?;
-        let page_http = reqwest::Client::builder()
+        let direct_http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
@@ -279,7 +283,7 @@ impl WebClient {
             .build()?;
         Ok(Self {
             http,
-            page_http,
+            direct_http,
             jar,
             user_agent,
             csrf: Arc::default(),
@@ -292,7 +296,7 @@ impl WebClient {
     pub fn clone_light(&self) -> Self {
         Self {
             http: self.http.clone(),
-            page_http: self.page_http.clone(),
+            direct_http: self.direct_http.clone(),
             jar: self.jar.clone(),
             user_agent: self.user_agent.clone(),
             csrf: self.csrf.clone(),
@@ -329,7 +333,7 @@ impl WebClient {
         for _ in 0..=PAGE_REDIRECTS {
             let host = url.host_str().unwrap_or_default().to_owned();
             let resp = self
-                .page_http
+                .direct_http
                 .get(url.clone())
                 .headers(self.headers(&host))
                 .send()
@@ -542,13 +546,7 @@ impl WebClient {
         bytes: bytes::Bytes,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Result<String, WebError> {
-        // Like `encodeURI` in the web client: the chat ID goes in with its slashes as is,
-        // only the file name is encoded (and a `/` in it is escaped so it cannot break the path).
-        let url = format!(
-            "https://{}/media_upload/{chat_id}/{message_id}/{}",
-            FILES_HOST,
-            encode_uri_component(filename)
-        );
+        let url = media_upload_url(chat_id, message_id, filename)?;
         let mut retried = false;
         let (status, body) = loop {
             let csrf = self.csrf_token().await?;
@@ -566,7 +564,7 @@ impl WebClient {
             };
             let resp = self
                 .http
-                .post(&url)
+                .post(url.clone())
                 .headers(headers)
                 .body(reqwest::Body::wrap(body))
                 .timeout(transfer_timeout(bytes.len() as u64))
@@ -577,7 +575,7 @@ impl WebClient {
             if crate::diag::traffic_logging() {
                 let logged = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| Value::String(body.clone()));
                 crate::diag::traffic_log(serde_json::json!({
-                    "dir": "in", "via": "http", "upload": url, "status": status.as_u16(), "body": logged
+                    "dir": "in", "via": "http", "upload": url.as_str(), "status": status.as_u16(), "body": logged
                 }));
             }
             // A 403 usually means a stale CSRF token: retry once with a fresh one.
@@ -625,17 +623,20 @@ impl WebClient {
         if video {
             file["preview_timecode"] = 0.into();
         }
-        let v = self
-            .rpc("upload_to_disk", serde_json::json!({ "files": [file] }))
-            .await?;
+        let v = self.rpc(UPLOAD_TO_DISK, serde_json::json!({ "files": [file] })).await?;
         if let Some(refused) = disk_refusal(&v) {
             return Err(refused);
         }
-        v.pointer("/data/files/0/upload_url")
+        let url = v
+            .pointer("/data/files/0/upload_url")
             .and_then(Value::as_str)
-            .filter(|url| url.starts_with("https://"))
-            .map(str::to_owned)
-            .ok_or_else(|| WebError::BadResponse(format!("upload_to_disk: no upload address {}", error_code(&v))))
+            .ok_or_else(|| WebError::BadResponse(format!("upload_to_disk: no upload address {}", error_code(&v))))?;
+        if !is_disk_address(url) {
+            return Err(WebError::BadResponse(
+                "upload_to_disk: the upload address is not one of Yandex".into(),
+            ));
+        }
+        Ok(url.to_owned())
     }
 
     /// Puts a file of `size` bytes to `url` from [`WebClient::disk_upload_url`], telling
@@ -775,13 +776,14 @@ impl WebClient {
             headers.insert(CONTENT_RANGE, range);
         }
         let resp = self
-            .http
+            .direct_http
             .put(url)
             .headers(headers)
             .body(body)
             .timeout(transfer_timeout(size - from))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         disk_logged(resp.status(), "put");
         disk_answer(resp.status(), resp.headers())
     }
@@ -789,7 +791,14 @@ impl WebClient {
     /// How many bytes of the file Yandex Disk has got at `url`: `Content-Length` of a `HEAD`.
     /// Asked once, with no tries again: also tells whether an old address still answers.
     pub async fn disk_offset(&self, url: &str) -> Result<u64, WebError> {
-        let resp = self.http.head(url).headers(self.disk_headers()).send().await?;
+        let resp = self
+            .direct_http
+            .head(url)
+            .headers(self.disk_headers())
+            .timeout(RPC_TIMEOUT)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         disk_logged(status, "head");
         if !status.is_success() {
@@ -822,14 +831,14 @@ impl WebClient {
                 ));
             }
             let asked = self
-                .http
+                .direct_http
                 .put(url)
                 .headers(self.disk_headers())
                 .body(Vec::new())
                 .timeout(left.min(RPC_TIMEOUT))
                 .send()
                 .await
-                .map_err(WebError::from)
+                .map_err(|e| WebError::from(e.without_url()))
                 .and_then(|resp| {
                     disk_logged(resp.status(), "wait");
                     disk_answer(resp.status(), resp.headers())
@@ -947,9 +956,9 @@ impl WebClient {
             let wait = retry_after(resp.headers());
             let body = resp.text().await?;
             if crate::diag::traffic_logging() {
-                let logged = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| Value::String(body.clone()));
                 crate::diag::traffic_log(serde_json::json!({
-                    "dir": "in", "via": "http", "method": method, "status": status.as_u16(), "body": logged
+                    "dir": "in", "via": "http", "method": method, "status": status.as_u16(),
+                    "body": logged_answer(method, &body)
                 }));
             }
             if status == StatusCode::UNAUTHORIZED {
@@ -1010,7 +1019,8 @@ pub fn percent_decode(s: &str) -> String {
 /// Whether `id` may be the `Id2` of a file of the Messenger storage in an address of the files
 /// host: path segments (`disk/…`), none of them empty, `.` or `..`, without whitespace, control
 /// characters, `\`, `?`, `#` or `%`. Every address of a file takes its id through here, so an id
-/// from a message (or from a script in the window) cannot reach another path of the host.
+/// from a message (or from a script in the window) cannot reach another path of the host. The chat
+/// in the address of an upload, `0/0/<uuid>`, has the same rules.
 pub fn valid_file_id(id: &str) -> bool {
     let bad = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#' | '%');
     !id.is_empty()
@@ -1036,6 +1046,49 @@ fn file_url(file_id: &str, size: Option<&str>) -> Result<reqwest::Url, WebError>
         url.query_pairs_mut().append_pair("size", size);
     }
     Ok(url)
+}
+
+/// Address a file goes to for message `message_id` of chat `chat_id`:
+/// `media_upload/<chat>/<message>/<name>`. As with `encodeURI` in the web client, the chat goes in
+/// with its slashes, only the file name is encoded, so a `/` in it cannot break the path.
+fn media_upload_url(chat_id: &str, message_id: &str, filename: &str) -> Result<reqwest::Url, WebError> {
+    if !valid_file_id(chat_id) || !valid_file_id(message_id) || message_id.contains('/') {
+        return Err(WebError::BadChatId);
+    }
+    // These would be steps in the path, not a name in it.
+    let name = match filename {
+        "" | "." | ".." => "file",
+        name => name,
+    };
+    reqwest::Url::parse(&format!(
+        "https://{FILES_HOST}/media_upload/{chat_id}/{message_id}/{}",
+        encode_uri_component(name)
+    ))
+    .map_err(|e| WebError::BadResponse(e.to_string()))
+}
+
+/// Whether the user's file may go to `url`, an upload address Telemost gave: only to Yandex, over TLS.
+fn is_disk_address(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(is_yandex_host))
+}
+
+/// The RPC that gives an address to upload a file to Yandex Disk.
+const UPLOAD_TO_DISK: &str = "upload_to_disk";
+
+/// Answer `body` of RPC `method` for the traffic log. Of [`UPLOAD_TO_DISK`] only how it went and how
+/// long it is, whatever came: the upload address lets anyone in, wherever in the answer it is (#108).
+fn logged_answer(method: &str, body: &str) -> Value {
+    let answer = serde_json::from_str::<Value>(body).ok();
+    if method != UPLOAD_TO_DISK {
+        return answer.unwrap_or_else(|| body.into());
+    }
+    // A code, not some text with an address in it.
+    let word = |at: &str| {
+        let s = answer.as_ref()?.pointer(at)?.as_str()?;
+        let code = s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        code.then(|| s.to_owned())
+    };
+    serde_json::json!({ "status": word("/status"), "code": word("/data/code"), "hidden_bytes": body.len() })
 }
 
 /// A file download in progress, read piece by piece so that a file over its limit is dropped
@@ -1439,6 +1492,97 @@ mod tests {
         );
     }
 
+    /// An upload stays in `media_upload/<chat>/<message>/<name>`, whatever the chat and the file
+    /// are called (#108).
+    #[test]
+    fn an_upload_stays_in_its_path() {
+        let path = |chat, message, name| media_upload_url(chat, message, name).map(|u| u.path().to_owned());
+        for chat in ["0/0/abc-1", "1/0/abc", "aa_bb", "100/0/abc_17", "110/0/aa_bb_17"] {
+            assert_eq!(
+                path(chat, "m1", "a b.txt").unwrap(),
+                format!("/media_upload/{chat}/m1/a%20b.txt")
+            );
+        }
+        for bad in [
+            "", "../../x", "0/../x", "0//x", "/x", "x/", "a?b", "a#b", "a%2e", "a\\b", "a\nb",
+        ] {
+            assert!(matches!(path(bad, "m1", "a"), Err(WebError::BadChatId)), "{bad:?}");
+            assert!(matches!(path("c", bad, "a"), Err(WebError::BadChatId)), "{bad:?}");
+        }
+        assert!(matches!(path("c", "m/1", "a"), Err(WebError::BadChatId)));
+        // A hostile name is still one segment of the path.
+        for (name, sent) in [
+            ("../../x", "..%2F..%2Fx"),
+            ("..", "file"),
+            (".", "file"),
+            ("", "file"),
+            ("%2e%2e", "%252e%252e"),
+            ("..\\x", "..%5Cx"),
+            ("a?b#c", "a%3Fb%23c"),
+        ] {
+            assert_eq!(
+                path("c", "m1", name).unwrap(),
+                format!("/media_upload/c/m1/{sent}"),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// Only an address of Yandex gets the user's file, and the traffic log gets none (#108).
+    #[test]
+    fn an_upload_address_is_of_yandex_and_stays_out_of_the_log() {
+        assert!(is_disk_address("https://uploader1.disk.yandex.net:443/upload-target/x"));
+        for bad in [
+            "http://uploader1.disk.yandex.net/x",
+            "https://disk.example/x",
+            "https://yandex.net.evil.example/x",
+            "https://yandex.net@evil.example/x",
+            "https://notyandex.net/x",
+            "https://127.0.0.1/x",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(!is_disk_address(bad), "{bad}");
+        }
+        use serde_json::json;
+        // As it should be, in another place, in an error, cut short or not JSON at all.
+        let url = "https://uploader1.disk.yandex.net/upload-target/secret";
+        for (body, status, code) in [
+            (
+                json!({"status": "ok", "data": {"files": [{"upload_url": url}]}}).to_string(),
+                Some("ok"),
+                None,
+            ),
+            (
+                json!({"status": "ok", "data": {"url": url}, "upload_url": url}).to_string(),
+                Some("ok"),
+                None,
+            ),
+            (
+                json!({"status": "error", "data": {"code": "no_space", "text": url}}).to_string(),
+                Some("error"),
+                Some("no_space"),
+            ),
+            (json!({"status": url, "data": {"code": url}}).to_string(), None, None),
+            (
+                format!(r#"{{"status": "ok", "data": {{"files": [{{"upload_url": "{url}""#),
+                None,
+                None,
+            ),
+            (format!("<html>{url}</html>"), None, None),
+        ] {
+            let logged = logged_answer(UPLOAD_TO_DISK, &body);
+            assert_eq!(
+                logged,
+                json!({"status": status, "code": code, "hidden_bytes": body.len()})
+            );
+            assert!(!logged.to_string().contains("secret"), "{body}");
+        }
+        // The answers of other requests are logged as they are.
+        assert_eq!(logged_answer("get_chat", r#"{"a": 1}"#), json!({"a": 1}));
+        assert_eq!(logged_answer("get_chat", "oops"), json!("oops"));
+    }
+
     #[tokio::test]
     async fn a_file_over_its_limit_is_refused() {
         let second = Duration::from_secs(1);
@@ -1768,6 +1912,34 @@ mod tests {
             .await;
         assert!(matches!(result, Err(WebError::DiskFull)));
         assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    /// A redirect from the Disk is refused, not followed: neither the file nor the question how much
+    /// of it is there goes to another address (#108). The error does not name the address either.
+    #[tokio::test]
+    async fn an_upload_to_yandex_disk_follows_no_redirect() {
+        let (elsewhere, followed) = fake_disk(vec![DiskStep::Reply(CREATED), DiskStep::Reply(CREATED)]).await;
+        let redirect: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (url, _) = fake_disk(vec![DiskStep::Reply(redirect), DiskStep::Reply(redirect)]).await;
+        let file = DiskFile::Memory(vec![1; 10].into());
+        let put = client()
+            .disk_put_timed(&url, &file, 10, false, Arc::new(|_| {}), FAST_DISK)
+            .await;
+        assert!(matches!(put, Err(WebError::BadResponse(_))), "{put:?}");
+        let asked = client().disk_offset(&url).await;
+        assert!(matches!(asked, Err(WebError::BadResponse(_))), "{asked:?}");
+        assert!(followed.lock().unwrap().is_empty());
+        // Nothing listens there any more: the error is of the connection.
+        let gone = client()
+            .disk_offset("http://127.0.0.1:1/upload-target/x")
+            .await
+            .unwrap_err();
+        assert!(!gone.to_string().contains("upload-target"), "{gone}");
     }
 
     #[test]

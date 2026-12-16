@@ -17,6 +17,7 @@ use mostik_yandex::xiva_client::XivaError;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
 
+use super::calls::note_calls;
 use super::events::unnamed_mentions;
 use super::files::prefetch_previews;
 use super::{AppState, EVENT, Live, fill_profiles, live, note_files, push, sending_options, target_chat};
@@ -45,6 +46,7 @@ pub async fn history(
         thread,
         limit,
     } = args;
+    let session = state.session.current();
     let live = live(&state).await?;
     let target = target_chat(&chat_id, thread)?;
     let span = after.map_or(Span::Before(before), Span::After);
@@ -97,6 +99,7 @@ pub async fn history(
     }
     prefetch_previews(live.clone(), &data.messages);
     note_files(&state, &live.me, &data.messages);
+    note_calls(&state, session, &live.me, &data.messages, false);
     let peer_seen = match thread {
         None => data.chats.first().map_or(0, |c| c.peer_seen_ts),
         Some(_) => 0,

@@ -730,6 +730,7 @@ pub async fn open_url(
     if !mostik_core::markup::safe_url(&url) {
         return Err("this link cannot be opened".into());
     }
+    let session = state.session.current();
     if call::is_meeting_url(&url)
         && let Ok(live) = live(&state).await
     {
@@ -737,7 +738,7 @@ pub async fn open_url(
             chat_id: None,
             label: text(&app, "Встреча в Телемосте", "Telemost meeting").to_owned(),
         };
-        let opened = call::open(&app, &url, info, live.web.jar()).await;
+        let opened = call::open(&app, &url, info, live.web.jar(), session).await;
         // The meeting rings for the user: joining it by its link answers it.
         if opened.is_ok() {
             crate::ring::accept(&app, &url);

@@ -30,6 +30,17 @@ const CHILD_FLAG: &str = "--decode-voice";
 pub const FILE_LIMIT: u64 = 32 * 1024 * 1024;
 /// How long the decoder may take: a ten-minute message decodes in a second or two.
 const DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much memory of its own the decoder may take, on Linux and Windows: it needs a few tens of MB.
+#[cfg(any(target_os = "linux", windows))]
+const DECODER_MEMORY: usize = 512 * 1024 * 1024;
+/// What of the app's environment the decoder gets: only what the system needs to load the binary, the
+/// libraries of the AppImage or a distribution's wrapper on Linux. The rest (keys and tokens the
+/// user's shell may hold) is no business of a process that reads a stranger's file (#109).
+const DECODER_ENV: &[&str] = if cfg!(windows) {
+    &["SystemRoot"]
+} else {
+    &["LD_LIBRARY_PATH"]
+};
 
 /// A decoded voice message: mono samples at [`RATE`].
 #[derive(Debug)]
@@ -130,8 +141,9 @@ pub fn child_main() -> Option<i32> {
     }
 }
 
-/// Bounds what the decoder process may take, in case a crafted file sends it astray: CPU time,
-/// and on Linux its memory. The parent also stops it after [`DECODE_TIMEOUT`].
+/// Bounds what the decoder process may take, in case a crafted file sends it astray: on Linux its CPU
+/// time and memory; on Windows the parent bounds its memory (see `confine`). The parent also
+/// stops it after [`DECODE_TIMEOUT`].
 fn limit_resources() {
     #[cfg(target_os = "linux")]
     {
@@ -144,8 +156,40 @@ fn limit_resources() {
             unsafe { libc::setrlimit(resource, &rl) };
         };
         limit(libc::RLIMIT_CPU, DECODE_TIMEOUT.as_secs());
-        // The decoder needs a few tens of MB; the binary's libraries are mapped, not counted.
-        limit(libc::RLIMIT_DATA, 512 * 1024 * 1024);
+        // The binary's libraries are mapped, not counted.
+        limit(libc::RLIMIT_DATA, DECODER_MEMORY as libc::rlim_t);
+    }
+}
+
+/// Puts the decoder in a job object that bounds its memory and takes it down when the job is closed,
+/// with the app too, should that go first. The job lasts as long as what is returned.
+#[cfg(windows)]
+fn confine(
+    child: &std::process::Child,
+) -> windows::core::Result<windows::core::Owned<windows::Win32::Foundation::HANDLE>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = DECODER_MEMORY;
+    // SAFETY: the job is owned here and closed once; `limits` has the type and size the call asks for;
+    // the process handle is the child's, open while `child` lives.
+    unsafe {
+        let job = windows::core::Owned::new(CreateJobObjectW(None, None)?);
+        SetInformationJobObject(
+            *job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of_val(&limits) as u32,
+        )?;
+        AssignProcessToJobObject(*job, HANDLE(child.as_raw_handle()))?;
+        Ok(job)
     }
 }
 
@@ -160,6 +204,8 @@ pub fn decode_apart(ogg: Vec<u8>, max_ms: u64) -> Result<Audio, String> {
 /// it failed; one that has not finished in `timeout` is killed.
 fn run_decoder(mut command: Command, ogg: Vec<u8>, max_ms: u64, timeout: Duration) -> Result<Audio, String> {
     command
+        .env_clear()
+        .envs(DECODER_ENV.iter().filter_map(|k| Some((k, std::env::var_os(k)?))))
         .arg(CHILD_FLAG)
         .arg(max_ms.to_string())
         .stdin(Stdio::piped())
@@ -172,6 +218,16 @@ fn run_decoder(mut command: Command, ogg: Vec<u8>, max_ms: u64, timeout: Duratio
         command.creation_flags(0x0800_0000);
     }
     let mut child = command.spawn().map_err(|e| format!("voice decoder: {e}"))?;
+    // Before it gets a byte of the file, which it waits for on its stdin.
+    #[cfg(windows)]
+    let _job = match confine(&child) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("voice decoder: {e}"));
+        }
+    };
     let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         let _ = child.kill();
@@ -425,10 +481,59 @@ mod tests {
         // More than 10 ms of sound (240 samples, 480 bytes) when 10 ms were asked for.
         let long = run_decoder(fake("head -c 1000 /dev/zero"), vec![], 10, ms(5000));
         assert!(long.is_err());
+        // Nothing of the app's environment reaches it: cargo sets this variable for the tests.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let env = run_decoder(
+            fake("cat > /dev/null; echo \"[$CARGO_MANIFEST_DIR]\" >&2; exit 1"),
+            vec![],
+            1000,
+            ms(5000),
+        );
+        assert_eq!(env.unwrap_err(), "[]");
         let started = std::time::Instant::now();
         let stuck = run_decoder(fake("sleep 30"), vec![], 1000, ms(300));
         assert_eq!(stuck.unwrap_err(), "voice decoder: took too long");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The job object of the decoder holds its memory down and takes it along when it is closed, as
+    /// when the app goes (#109).
+    #[cfg(windows)]
+    #[test]
+    fn the_decoder_goes_with_its_job() {
+        use windows::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+        // A stand-in that would stay for half a minute.
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = confine(&child).unwrap();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: `limits` has the type and size the call asks for; the job is open.
+        unsafe {
+            QueryInformationJobObject(
+                Some(*job),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut limits).cast(),
+                size_of_val(&limits) as u32,
+                None,
+            )
+        }
+        .unwrap();
+        let set = limits.BasicLimitInformation.LimitFlags;
+        assert!(set.contains(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY));
+        assert_eq!(limits.ProcessMemoryLimit, DECODER_MEMORY);
+        assert!(child.try_wait().unwrap().is_none(), "it runs while the job is open");
+        drop(job);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "it outlived its job");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Plays through the default output: run it with ALSA sent to a null device, so nothing is

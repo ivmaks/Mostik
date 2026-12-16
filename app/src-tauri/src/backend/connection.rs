@@ -238,6 +238,9 @@ async fn end_session(app: &AppHandle, state: &AppState) -> Option<Arc<Live>> {
     if let Ok(mut known) = state.known_files.lock() {
         known.clear();
     }
+    if let Ok(mut known) = state.known_calls.lock() {
+        known.clear();
+    }
     if let Ok(mut profiles) = state.profiles.lock() {
         *profiles = super::ProfileCache::default();
     }
@@ -504,6 +507,10 @@ async fn connect_probed(
         && state.session.is_current(generation)
     {
         known.note(&snapshot.me, &snapshot.messages);
+    }
+    if let Ok((snapshot, _)) = &result {
+        super::calls::with_calls(state, generation, |known| known.adopt(&snapshot.me));
+        super::calls::note_calls(state, generation, &snapshot.me, &snapshot.messages, false);
     }
     result
 }

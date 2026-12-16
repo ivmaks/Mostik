@@ -317,9 +317,23 @@ pub fn end_ringing(ringing_id: &str, reason: EndRinging) -> Value {
         "EndRinging": { "Reason": reason as u8, "SupportedFeatures": [0] } } })
 }
 
+/// Parameters of `end_personal_meeting`: the user hangs up a call with a person, which ends it for
+/// everyone in it. `meeting` is the meeting's number or link; the number goes out either way (#89).
+pub fn end_personal_meeting(meeting: &str) -> Value {
+    json!({ "meeting_id": crate::convert::meeting_id(meeting), "action": "user" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The request names the meeting the same way whether Telemost gave its number or its link.
+    #[test]
+    fn hanging_up_names_the_meeting_by_its_number() {
+        let ended = json!({ "meeting_id": "42", "action": "user" });
+        assert_eq!(end_personal_meeting("42"), ended);
+        assert_eq!(end_personal_meeting("https://telemost.360.yandex.ru/j/42"), ended);
+    }
 
     #[test]
     fn list_reactions_pages_back_from_the_last_one() {

@@ -290,6 +290,8 @@ pub struct AppState {
     /// The attachments the UI may save (see [`files::KnownFiles`]): kept across reconnections, as
     /// the UI keeps the messages it has loaded.
     known_files: StdMutex<files::KnownFiles>,
+    /// The calls the UI may join (see [`calls::KnownCalls`]), kept across reconnections as well.
+    known_calls: StdMutex<calls::KnownCalls>,
     /// How many attachments are being saved now.
     saving: AtomicUsize,
     /// The saves going on, to stop them.
@@ -308,6 +310,11 @@ pub struct AppState {
     profiles: StdMutex<ProfileCache>,
     /// Installed plugins, their grants and limits (see [`plugins`]).
     pub plugins: plugins::State,
+}
+
+/// The number of the session the backend works for (see [`connection::Session`]) is still `session`.
+pub(crate) fn session_goes_on(app: &AppHandle, session: u64) -> bool {
+    app.state::<AppState>().session.is_current(session)
 }
 
 async fn live(state: &AppState) -> Result<Arc<Live>, String> {
