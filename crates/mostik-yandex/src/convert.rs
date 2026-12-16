@@ -608,7 +608,7 @@ fn chat_note(sm: &Value) -> Option<Message> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ringing {
     /// The call rings; it repeats every 5 s.
-    Incoming { id: String },
+    Incoming { id: String, meeting_id: String },
     /// It stopped ringing: the caller hung up, someone answered (maybe on another device), or
     /// nobody did in time.
     Ended { id: String },
@@ -619,7 +619,10 @@ pub fn ringing(body: &Value) -> Option<Ringing> {
     let calling = sm.pointer("/ClientMessage/MeetingCallingMessage")?;
     let id = s(calling, &["RingingId"])?.to_owned();
     if calling.get("IncomingCall").is_some() {
-        Some(Ringing::Incoming { id })
+        Some(Ringing::Incoming {
+            id,
+            meeting_id: s(calling, &["IncomingCall", "MeetingInfo", "MeetingId"])?.to_owned(),
+        })
     } else if calling.get("RingingEnded").is_some() {
         Some(Ringing::Ended { id })
     } else {
@@ -636,7 +639,7 @@ pub fn meeting_url(id: &str) -> String {
     }
 }
 
-/// The bare meeting number of a `MeetingId` or a meeting link: the inverse of [`meeting_url`].
+/// The meeting number for comparing identifiers and links that refer to the same room.
 pub fn meeting_id(meeting: &str) -> String {
     reqwest::Url::parse(meeting)
         .ok()
@@ -1047,12 +1050,14 @@ fn state_sync(sync: &Value) -> Option<LiveEvent> {
         }),
         // `{meeting_id, chat_id, create_timestamp, participants_count, max_participants_count,
         // status, version}`, for every chat the user is in, whether or not they are in the call.
+        // The version is an ordering value. Keep the whole integer without assuming a time unit.
         "meeting_updated" => Some(LiveEvent::Meeting(Meeting {
             chat_id: chat_id()?,
             url: meeting_url(s(d, &["meeting_id"])?),
             started: n(d, &["create_timestamp"])?,
             participants: count32(n(d, &["participants_count"]).unwrap_or(0)),
             ended: n(d, &["status"]) == Some(2),
+            version: d["version"].as_u64(),
         })),
         "user_bucket" => {
             let value = &d["bucket_value"];
@@ -1782,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn a_meeting_has_one_bare_id_whichever_way_it_is_named() {
+    fn links_and_numbers_of_one_meeting_compare_equal() {
         for meeting in [
             "123",
             "https://telemost.360.yandex.ru/j/123",
@@ -1973,7 +1978,10 @@ mod tests {
         for (silent, sent) in [(false, 150), (true, 5_000_150)] {
             assert_eq!(
                 ringing(&ring(silent, sent)),
-                Some(Ringing::Incoming { id: "r1".into() })
+                Some(Ringing::Incoming {
+                    id: "r1".into(),
+                    meeting_id: url.into(),
+                })
             );
             match from_push(&ring(silent, sent), Some(&UserId("aa".into()))) {
                 Some(LiveEvent::Upsert { message, author, .. }) => {
@@ -1986,6 +1994,15 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        let mut incoming = ring(false, 150);
+        incoming["ClientMessage"]["MeetingCallingMessage"]["IncomingCall"]["MeetingInfo"]["MeetingId"] = json!("42");
+        assert_eq!(
+            ringing(&incoming),
+            Some(Ringing::Incoming {
+                id: "r1".into(),
+                meeting_id: "42".into(),
+            })
+        );
         let ended = json!({"ClientMessage": {"NotificationBehaviour": 2, "SystemMessage": {"ChatId": chat,
                 "IncrementUnreadCounter": true, "PayloadId": "p",
                 "PersonalMeetingEndedMessage": {"CallType": 1, "MeetingId": url, "Reason": 3}}},
@@ -3022,30 +3039,39 @@ mod tests {
                 chats: vec![ChatId("0/0/b".into())]
             })
         );
-        let meeting = |status: u64, count: u64| {
-            sync_push(json!({"type": "meeting_updated", "data": {
+        let meeting = |status: u64, count: u64, version: u64| {
+            json!({"type": "meeting_updated", "data": {
                 "meeting_id": "https://telemost.360.yandex.ru/j/555", "chat_id": "0/58/g1",
                 "create_timestamp": 1_000, "participants_count": count, "max_participants_count": 300,
-                "status": status, "version": 2_000}}))
+                "status": status, "version": version}})
         };
+        let version = MAX_SAFE_INTEGER + 1;
         let going = Meeting {
             chat_id: ChatId("0/58/g1".into()),
             url: "https://telemost.360.yandex.ru/j/555".into(),
             started: 1_000,
             participants: 3,
             ended: false,
+            version: Some(version),
         };
         assert_eq!(
-            from_push(&meeting(1, 3), Some(&me)),
+            from_push(&sync_push(meeting(1, 3, version)), Some(&me)),
             Some(LiveEvent::Meeting(going.clone()))
         );
         assert_eq!(
-            from_push(&meeting(2, 0), Some(&me)),
+            from_push(&sync_push(meeting(2, 0, version + 1)), Some(&me)),
             Some(LiveEvent::Meeting(Meeting {
                 participants: 0,
                 ended: true,
-                ..going
+                version: Some(version + 1),
+                ..going.clone()
             }))
+        );
+        let mut unversioned = meeting(1, 3, version);
+        unversioned["data"].as_object_mut().unwrap().remove("version");
+        assert_eq!(
+            from_push(&sync_push(unversioned), Some(&me)),
+            Some(LiveEvent::Meeting(Meeting { version: None, ..going }))
         );
         // Values as Telemost wrote them for a one-minute "Do not disturb" and after it.
         let paused = sync_push(json!({"type": "user_bucket", "data": {"bucket_name": "status",

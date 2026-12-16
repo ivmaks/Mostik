@@ -547,6 +547,39 @@ pub struct Meeting {
     pub participants: u32,
     /// The call is over: `status` 2 (0 is "nobody joined yet", 1 "going on").
     pub ended: bool,
+    /// Telemost's ordering of updates for this meeting link. Values above JavaScript's safe
+    /// integer range cross the UI bridge as decimal strings.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "meeting_version")]
+    pub version: Option<u64>,
+}
+
+mod meeting_version {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    pub(super) fn serialize<S: Serializer>(version: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match version {
+            Some(version) if *version <= MAX_SAFE_INTEGER => serializer.serialize_u64(*version),
+            Some(version) => serializer.collect_str(version),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Version {
+            Decimal(String),
+            Number(u64),
+        }
+
+        match Option::<Version>::deserialize(deserializer)? {
+            Some(Version::Decimal(version)) => version.parse().map(Some).map_err(de::Error::custom),
+            Some(Version::Number(version)) => Ok(Some(version)),
+            None => Ok(None),
+        }
+    }
 }
 
 /// A change of the chat, as Telemost notes it in the chat; the message author is who made it.

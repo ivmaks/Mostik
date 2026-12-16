@@ -20,6 +20,8 @@ const MAX_HISTORY_PAGES: usize = 10;
 #[derive(Default)]
 pub(crate) struct CallActivity {
     call: Option<Call>,
+    /// Latest socket versions by link, even when a note or update replaces the current call.
+    meeting_versions: HashMap<String, u64>,
     /// Keep scanning a partial check even if it ended the call we knew about.
     pending_after: Option<Timestamp>,
 }
@@ -166,6 +168,13 @@ impl CallActivity {
     }
 
     fn update_meeting(&mut self, at: Timestamp, latest_record: Option<Timestamp>, mut meeting: Meeting) {
+        let known_version = self.meeting_versions.get(&meeting.url).copied();
+        if known_version.is_some() && meeting.version <= known_version {
+            return;
+        }
+        if let Some(version) = meeting.version {
+            self.meeting_versions.insert(meeting.url.clone(), version);
+        }
         let server_at = latest_record
             .max(self.pending_after)
             .max(self.call.as_ref().and_then(|call| call.checked_through))
@@ -432,13 +441,14 @@ mod tests {
         }
     }
 
-    fn meeting(url: &str, started: Timestamp, ended: bool) -> Meeting {
+    fn meeting(url: &str, started: Timestamp, ended: bool, version: u64) -> Meeting {
         Meeting {
             chat_id: ChatId("chat".into()),
             url: url.into(),
             started,
             participants: u32::from(!ended),
             ended,
+            version: Some(version),
         }
     }
 
@@ -472,10 +482,10 @@ mod tests {
     fn meeting_end_clears_a_start_without_an_end_note() {
         let mut call = CallActivity::default();
         live_note(&mut call, 11, start("first"));
-        call.update_meeting(12, Some(12), meeting("first", 10, false));
+        call.update_meeting(12, Some(12), meeting("first", 10, false, 1));
         assert_eq!(call.active(), Some("first"));
-        call.update_meeting(13, Some(13), meeting("first", 10, true));
-        call.update_meeting(14, Some(14), meeting("first", 10, false));
+        call.update_meeting(13, Some(13), meeting("first", 10, true, 2));
+        call.update_meeting(14, Some(14), meeting("first", 10, false, 3));
         live_note(&mut call, 11, start("first"));
         assert_eq!(call.active(), None);
         live_note(&mut call, 15, start("second"));
@@ -483,19 +493,67 @@ mod tests {
     }
 
     #[test]
+    fn stale_meeting_updates_leave_participants_and_visibility_alone() {
+        let mut call = CallActivity::default();
+        let going = Meeting {
+            participants: 2,
+            ..meeting("room", 10, false, 10)
+        };
+        call.update_meeting(11, Some(11), going.clone());
+        for version in [Some(9), Some(10), None] {
+            call.update_meeting(
+                12,
+                Some(12),
+                Meeting {
+                    version,
+                    ..meeting("room", 10, false, 10)
+                },
+            );
+            call.update_meeting(
+                13,
+                Some(13),
+                Meeting {
+                    version,
+                    ..meeting("room", 10, true, 10)
+                },
+            );
+            assert_eq!(call.meeting(), Some(&going));
+            assert_eq!(call.active(), Some("room"));
+        }
+        call.update_meeting(14, Some(14), meeting("room", 10, true, 11));
+        assert_eq!(call.active(), None);
+        call.update_meeting(15, Some(15), going);
+        assert_eq!(call.check_page(), None, "a stale update cannot trigger a history check");
+    }
+
+    #[test]
+    fn meeting_versions_are_kept_when_the_active_call_changes() {
+        let mut call = CallActivity::default();
+        call.update_meeting(11, Some(11), meeting("first", 10, false, 10));
+        call.update_meeting(12, Some(12), meeting("second", 12, false, 1));
+        assert_eq!(call.active(), Some("second"));
+
+        live_note(&mut call, 13, start("first"));
+        call.update_meeting(14, Some(14), meeting("first", 10, true, 10));
+        assert_eq!(call.active(), Some("first"));
+        call.update_meeting(15, Some(15), meeting("first", 10, true, 11));
+        assert_eq!(call.active(), None);
+    }
+
+    #[test]
     fn a_reused_link_accepts_a_later_start_and_the_original_creation_time() {
         let mut call = CallActivity::default();
         live_note(&mut call, 11, start("room"));
-        call.update_meeting(12, Some(12), meeting("room", 10, false));
-        call.update_meeting(50, Some(50), meeting("room", 10, true));
+        call.update_meeting(12, Some(12), meeting("room", 10, false, 1));
+        call.update_meeting(50, Some(50), meeting("room", 10, true, 2));
         // The end note carries the server's event time, even if the update arrived later.
         live_note(&mut call, 25, end("room"));
         live_note(&mut call, 30, start("room"));
         live_note(&mut call, 25, end("room"));
         assert_eq!(call.active(), Some("room"));
-        call.update_meeting(51, Some(51), meeting("room", 10, false));
+        call.update_meeting(51, Some(51), meeting("room", 10, false, 3));
         assert_eq!(call.meeting().unwrap().started, 30);
-        call.update_meeting(52, Some(52), meeting("room", 10, true));
+        call.update_meeting(52, Some(52), meeting("room", 10, true, 4));
         assert_eq!(call.active(), None);
         live_note(&mut call, 53, start("room"));
         assert_eq!(call.active(), Some("room"));
@@ -509,7 +567,7 @@ mod tests {
             Some(115),
             Meeting {
                 participants: 3,
-                ..meeting("room", 10, false)
+                ..meeting("room", 10, false, 1)
             },
         );
         assert_eq!(call.check_page(), Some(Page::Latest));
@@ -525,7 +583,7 @@ mod tests {
             Some(125),
             Meeting {
                 participants: 2,
-                ..meeting("room", 10, false)
+                ..meeting("room", 10, false, 2)
             },
         );
         call.history(Page::After(115), Some(&page(vec![(124, end("room"))], 124, false)), 128);
@@ -540,7 +598,7 @@ mod tests {
         let mut call = CallActivity::default();
         let second = 1_000_000;
         let seen = 100 * second;
-        call.update_meeting(105 * second, Some(seen), meeting("room", 90 * second, false));
+        call.update_meeting(105 * second, Some(seen), meeting("room", 90 * second, false, 1));
         call.history(Page::Latest, Some(&page(vec![], seen, false)), 106 * second);
         assert_eq!(call.active(), Some("room"));
         let ended = 103 * second;
@@ -557,7 +615,7 @@ mod tests {
         let ended = 130 * second;
         for from_history in [false, true] {
             let mut call = CallActivity::default();
-            call.update_meeting(120 * second, Some(115 * second), meeting("room", second, false));
+            call.update_meeting(120 * second, Some(115 * second), meeting("room", second, false, 1));
             if from_history {
                 let latest = page(
                     vec![
@@ -576,7 +634,7 @@ mod tests {
             assert_eq!(call.meeting().unwrap().started, started);
             assert!(call.call.as_ref().unwrap().has_start_note);
 
-            call.update_meeting(135 * second, Some(128 * second), meeting("room", second, true));
+            call.update_meeting(135 * second, Some(128 * second), meeting("room", second, true, 2));
             let end_page = page(vec![(ended, end("room"))], ended, false);
             let message = end_page.messages.into_iter().next().unwrap();
             let message = super::super::snapshot::with_call_length(message, call.meeting());
@@ -590,7 +648,7 @@ mod tests {
         live_note(&mut call, 11, start("room"));
         live_note(&mut call, 25, end("room"));
         assert_eq!(call.check_page(), None);
-        call.update_meeting(100, Some(100), meeting("room", 10, false));
+        call.update_meeting(100, Some(100), meeting("room", 10, false, 1));
         assert_eq!(call.active(), None);
         assert_eq!(call.check_page(), Some(Page::After(25)));
 
@@ -599,7 +657,7 @@ mod tests {
             call.history(Page::After(25), Some(&partial), 101),
             Some(Page::After(65))
         );
-        call.update_meeting(102, Some(102), meeting("room", 10, false));
+        call.update_meeting(102, Some(102), meeting("room", 10, false, 2));
         assert_eq!(call.check_page(), Some(Page::After(65)));
         let latest = page(vec![(70, start("room"))], 95, false);
         assert_eq!(call.history(Page::After(65), Some(&latest), 103), None);
@@ -609,12 +667,12 @@ mod tests {
     #[test]
     fn end_note_clears_a_meeting_and_wins_over_a_delayed_start() {
         let mut call = CallActivity::default();
-        call.update_meeting(11, Some(11), meeting("first", 10, false));
+        call.update_meeting(11, Some(11), meeting("first", 10, false, 1));
         assert_eq!(call.active(), Some("first"));
         live_note(&mut call, 20, end("first"));
         live_note(&mut call, 20, start("first"));
         assert_eq!(call.active(), None);
-        call.update_meeting(22, Some(22), meeting("second", 22, false));
+        call.update_meeting(22, Some(22), meeting("second", 22, false, 1));
         assert_eq!(call.active(), Some("second"));
     }
 
@@ -696,19 +754,19 @@ mod tests {
     #[test]
     fn an_empty_room_needs_a_start_note_to_show_as_live() {
         let mut call = CallActivity::default();
-        let empty = Meeting {
+        let empty = |version| Meeting {
             participants: 0,
-            ..meeting("room", 10, false)
+            ..meeting("room", 10, false, version)
         };
-        call.update_meeting(11, Some(11), empty.clone());
+        call.update_meeting(11, Some(11), empty(1));
         assert_eq!(call.active(), None);
-        call.update_meeting(12, Some(12), meeting("room", 10, false));
+        call.update_meeting(12, Some(12), meeting("room", 10, false, 2));
         assert_eq!(call.active(), Some("room"));
-        call.update_meeting(13, Some(13), empty.clone());
+        call.update_meeting(13, Some(13), empty(3));
         call.history(Page::Latest, Some(&page(vec![], 13, false)), 14);
         assert_eq!(call.active(), None);
         live_note(&mut call, 15, start(""));
-        call.update_meeting(16, Some(16), empty);
+        call.update_meeting(16, Some(16), empty(4));
         assert_eq!(call.active(), Some("room"));
     }
 

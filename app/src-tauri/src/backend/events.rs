@@ -78,18 +78,19 @@ pub(super) fn handle_incoming(
             if service::swallows(app, shared, &ev) {
                 return;
             }
-            match (&ev, &me) {
+            let forward = match (&ev, &me) {
                 (LiveEvent::Upsert { message, .. }, Some(me)) => {
                     let state = app.state::<AppState>();
                     note_files(&state, me, [message.as_ref()]);
                     note_calls(&state, generation, me, [message.as_ref()], true);
+                    true
                 }
                 (LiveEvent::Meeting(meeting), Some(me)) => {
-                    note_meeting(&app.state::<AppState>(), generation, me, meeting);
+                    note_meeting(&app.state::<AppState>(), generation, me, meeting)
                 }
-                _ => {}
-            }
-            if !sync_shared(app, shared, &ev) {
+                _ => true,
+            };
+            if !forward || !sync_shared(app, shared, &ev) {
                 return;
             }
             if let LiveEvent::ChatRemoved { chat_id } = &ev {
@@ -108,7 +109,7 @@ pub(super) fn handle_incoming(
             // A call rings with a dialog in the main window and a ringtone instead of a notification.
             if let LiveEvent::Upsert { message, author, .. } = &ev {
                 match (&message.call, &ringing) {
-                    (Some(CallNote::Ringing { url }), Some(convert::Ringing::Incoming { id }))
+                    (Some(CallNote::Ringing { url }), Some(convert::Ringing::Incoming { id, meeting_id }))
                         if may_ring(app, shared, message) =>
                     {
                         // The dialog gets a name the push did not bring from the directory.
@@ -117,6 +118,7 @@ pub(super) fn handle_incoming(
                             id: id.clone(),
                             chat_id: message.chat_id.0.clone(),
                             url: url.clone(),
+                            meeting_id: meeting_id.clone(),
                             caller,
                         };
                         crate::ring::incoming(app, ring);
