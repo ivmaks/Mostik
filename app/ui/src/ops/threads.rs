@@ -21,6 +21,10 @@ use super::unread::{self, First, Mark};
 pub type Thread = (ChatId, Timestamp);
 
 thread_local! {
+    /// Replies seen as they came in a thread open with "Mark as read on open" off, by number, past its read
+    /// position: not counted unread, as [`Chat::uncounted`] in a chat. Forgotten as the thread is read or
+    /// the followed-thread list comes again with Telemost's counts.
+    static UNCOUNTED: std::cell::RefCell<std::collections::HashMap<Thread, Vec<u64>>> = Default::default();
     /// Threads Telemost said the user stopped following ([`LiveEvent::ThreadLeft`]), each with
     /// the number of list loads ([`LOADS`]) started by then. A reply there does not bring one
     /// back, though the parent is the user's; Telemost's word does: the user's own reply or a
@@ -596,7 +600,8 @@ async fn reach(
                 failed(c, tr().err_thread, e);
                 return false;
             }
-            (Ok(_), Answer::AskAgain) => {}
+            // Asked again over the new connection: the same page is no page that brought nothing.
+            (Ok(_), Answer::AskAgain) => asked_last = None,
             (Ok(page), Answer::Counts) => take_page(c, thread, &asked, page),
         }
     }
@@ -1119,7 +1124,9 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, opened:
         Some(_) => not_to_read(&thread),
         None => {}
     }
-    if !(unread && latest && shows(c, &id, parent)) {
+    // Not while the pane is on its way to a place (the first new reply, after a failed page): where it
+    // was says nothing of what the user will see; it is read once it is there and at the bottom.
+    if !(unread && latest && shows(c, &id, parent)) || awaited(&thread).is_some() {
         return;
     }
     if read {
@@ -1258,6 +1265,8 @@ pub fn load_threads(c: Ctx) {
                 c.snap.try_maybe_update(|s| (s.learn_users(t.users), ()));
                 settle_left(&mut t.threads, load);
                 apply_thread_settings(c, &mut t.threads);
+                // Telemost's counts take in what was seen here and not counted.
+                UNCOUNTED.with_borrow_mut(std::collections::HashMap::clear);
                 c.threads.set(t.threads);
                 LIST.set(Listed::Known);
             }
@@ -1392,6 +1401,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
         if open && !mine && !read_on_open && t.unread > 0 {
             // Seen, so not counted; but the replies before it the user has not seen stay unread.
             (t.last_ts, t.last_seq) = (t.last_ts.max(m.ts), t.last_seq.max(m.seq_no));
+            note_uncounted(&key, m.seq_no);
         } else {
             t.receive_reply(m, mine || open);
         }
@@ -1402,9 +1412,36 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
     }
 }
 
+/// Reply number `seq` of thread `thread` came in sight and was not counted unread ([`UNCOUNTED`]).
+fn note_uncounted(thread: &Thread, seq: u64) {
+    if seq > 0 {
+        UNCOUNTED.with_borrow_mut(|u| {
+            let list = u.entry(thread.clone()).or_default();
+            if !list.contains(&seq) {
+                list.push(seq);
+            }
+        });
+    }
+}
+
+/// The numbers of the replies of thread `thread` not counted unread ([`UNCOUNTED`]).
+pub(super) fn uncounted(thread: &Thread) -> Vec<u64> {
+    UNCOUNTED.with_borrow(|u| u.get(thread).cloned().unwrap_or_default())
+}
+
+/// Reply number `seq` of thread `thread` is deleted: it is no reply not counted any more.
+pub(super) fn forget_uncounted(thread: &Thread, seq: u64) {
+    UNCOUNTED.with_borrow_mut(|u| {
+        if let Some(list) = u.get_mut(thread) {
+            list.retain(|n| *n != seq);
+        }
+    });
+}
+
 /// Marks a followed thread read up to its last known reply.
 pub fn read_thread(c: Ctx, chat: ChatId, parent: Timestamp) {
     let mut last = None;
+    UNCOUNTED.with_borrow_mut(|u| u.remove(&(chat.clone(), parent)));
     not_to_read(&(chat.clone(), parent));
     unread::keep(c, (chat.clone(), Some(parent)));
     c.threads.update(|list| {
@@ -1683,6 +1720,48 @@ mod tests {
         super::super::nav::keep_thread_spot(&key.0, 10, Spot::At(600, 0.0));
         track_thread(c, &reply(800, 8), 10);
         assert_eq!(unread(), (2, None));
+    }
+
+    /// A reply seen as it came with "Mark as read on open" off is not counted: deleted later, it takes
+    /// nothing off the count of another one unread.
+    #[test]
+    fn deleting_a_reply_seen_as_it_came_leaves_the_unread_ones_counted() {
+        let c = crate::ops::test_ctx();
+        let key: Thread = (ChatId("c".into()), 10);
+        c.settings.update(|s| s.mark_read_on_open = false);
+        c.snap.update(|s| {
+            s.me = UserId("me".into());
+            s.chats
+                .push(Chat::new(key.0.clone(), ChatKind::Group { public: false }));
+            s.messages.push(thread(10).parent);
+        });
+        c.threads.set(vec![FollowedThread {
+            seen_seq: Some(5),
+            ..thread(10)
+        }]);
+        c.current.set(key.0.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(10)]);
+        let reply = |ts, seq_no| Message {
+            author: UserId("anna".into()),
+            thread_parent: Some(10),
+            seq_no,
+            ..thread(ts).parent
+        };
+        let unread = || c.threads.with_untracked(|l| l[0].unread);
+        // Up the thread: counted; at its bottom: seen, not counted.
+        super::super::nav::keep_thread_spot(&key.0, 10, Spot::At(10, 0.0));
+        super::super::snapshot::upsert(c, reply(600, 6), None);
+        super::super::nav::keep_thread_spot(&key.0, 10, Spot::Bottom);
+        super::super::snapshot::upsert(c, reply(700, 7), None);
+        assert_eq!(unread(), 1);
+        super::super::snapshot::remove(c, &key.0, 600, Some(10));
+        assert_eq!(unread(), 0);
+        // The pane closed, one more comes unread; the one seen goes.
+        c.panes.set(vec![]);
+        super::super::snapshot::upsert(c, reply(800, 8), None);
+        assert_eq!(unread(), 1);
+        super::super::snapshot::remove(c, &key.0, 700, Some(10));
+        assert_eq!(unread(), 1);
     }
 
     /// The replies of a thread evicted go, those of others and the parent with its count stay.

@@ -33,12 +33,14 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
         if m.edited && m.author != s.me {
             if let Some(parent) = m.thread_parent {
                 let seq = known.map_or(m.seq_no, |i| s.messages[i].seq_no.max(m.seq_no));
+                // One seen as it came is not counted, nor is its mention.
+                let counted = !super::threads::uncounted(&(m.chat_id.clone(), parent)).contains(&seq);
                 c.threads.update(|list| {
                     if let Some(t) = list
                         .iter_mut()
                         .find(|t| t.parent.chat_id == m.chat_id && t.parent.ts == parent)
                     {
-                        t.edit_mention(m.ts, seq, m.personal_mention);
+                        t.edit_mention(m.ts, seq, m.personal_mention && counted);
                     }
                 });
             } else {
@@ -417,7 +419,10 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
                             .find(|t| &t.parent.chat_id == chat && t.parent.ts == p)
                             .map_or((0, None), |t| (t.unread, t.seen_seq))
                     });
-                    unread_reply = s.among_unread(chat, Some(p), ts, unread, seen, &[]);
+                    let thread = (chat.clone(), p);
+                    let uncounted = super::threads::uncounted(&thread);
+                    unread_reply = s.among_unread(chat, Some(p), ts, unread, seen, &uncounted);
+                    super::threads::forget_uncounted(&thread, m.seq_no);
                 }
             }
         }
