@@ -33,6 +33,7 @@ mod text;
 mod timers;
 mod topbar;
 mod typing;
+mod unread;
 mod viewer;
 mod views;
 mod voice;
@@ -136,6 +137,8 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         exhausted: RwSignal::new(HashSet::new()),
         loading_older: RwSignal::new(Default::default()),
         thread_pages: RwSignal::new(Default::default()),
+        thread_place: RwSignal::new(None),
+        fresh: RwSignal::new(Default::default()),
         detached: RwSignal::new(None),
         loading_newer: RwSignal::new(false),
         jumping: RwSignal::new(None),
@@ -286,6 +289,7 @@ pub fn App() -> impl IntoView {
     );
     set_interval(move || ops::expire_presence(c), Duration::from_secs(60));
     ops::watch_new_people(c);
+    ops::watch_new(c);
     set_interval(
         move || ops::call_activity::check_calls(c),
         ops::call_activity::CHECK_INTERVAL,

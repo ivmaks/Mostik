@@ -54,6 +54,11 @@ pub struct Ctx {
     pub loading_older: RwSignal<std::collections::HashSet<ChatId>>,
     /// Which replies of the threads opened are loaded, and which of them the pane shows.
     pub thread_pages: RwSignal<HashMap<crate::ops::Thread, crate::ops::ThreadPages>>,
+    /// The open thread whose pane is to go to where it is to show ([`crate::ops::thread_spot`]), the
+    /// replies being there now.
+    pub thread_place: RwSignal<Option<crate::ops::Thread>>,
+    /// Where the new messages of the open chat and thread started, read since ([`crate::ops::new_mark`]).
+    pub fresh: RwSignal<HashMap<(ChatId, Option<Timestamp>), crate::ops::Mark>>,
     /// The stretch of history a jump to a date has opened in place of the latest messages.
     pub detached: RwSignal<Option<Detached>>,
     /// A newer page of the stretch is being loaded.

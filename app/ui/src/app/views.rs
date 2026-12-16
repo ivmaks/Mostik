@@ -21,6 +21,7 @@ use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
 use super::text::render_text;
+use super::unread::{NewBar, NewMessages};
 
 /// What of the user's own is in the open thread: the thread, its last reply (and whether it is
 /// the user's) and the sendings on their way.
@@ -60,6 +61,8 @@ pub(super) fn ThreadPane() -> impl IntoView {
         list
     });
     let (pane, body) = (NodeRef::<leptos::html::Div>::new(), NodeRef::<leptos::html::Div>::new());
+    let feed = Memo::new(move |_| open.get().map(|(id, parent)| (id, Some(parent))));
+    let new = NewMessages::new(feed, replies, move |_| pages.with(|p| p.part(c.live)));
     // Scrolling, as in the chat feed: at the bottom while the user is there, so that new replies
     // show; otherwise the reply at the top of the view stays in place as the pane changes (older
     // replies come above it, pictures load). Where the user left the thread is gone back to the
@@ -75,6 +78,8 @@ pub(super) fn ThreadPane() -> impl IntoView {
     // The thread has just changed and is not placed yet: the scroll events till then are of the
     // pane changing, not the user's.
     let settling = StoredValue::new(true);
+    // The end of the thread is in view though no scroll of the user's has said to follow it.
+    let end_shown = StoredValue::new(false);
     let follows = move || pages.try_with_untracked(ops::ThreadPages::at_latest) == Some(true);
     let keep_spot = move || {
         let spot = match hold.try_get_value().flatten() {
@@ -91,10 +96,12 @@ pub(super) fn ThreadPane() -> impl IntoView {
     let note = move |el: &web_sys::Element| {
         let bottom = below(el) < 2 && follows();
         stick.try_set_value(bottom);
+        end_shown.try_set_value(bottom);
         let parent = open.try_get_untracked().flatten().map(|(_, parent)| parent);
         hold.try_set_value(parent.filter(|_| !bottom).and_then(|parent| top_reply(el, parent)));
         last_top.try_set_value(Some(el.scroll_top()));
         keep_spot();
+        new.moved.notify();
     };
     // Puts the pane where it is to be once what is in it has changed.
     let restore = move || {
@@ -129,7 +136,9 @@ pub(super) fn ThreadPane() -> impl IntoView {
             return note(&el);
         }
         last_top.try_set_value(Some(el.scroll_top()));
+        end_shown.try_set_value(below(&el) < 2 && follows());
         keep_spot();
+        new.moved.notify();
     };
     // The message of this thread a jump has just led to, still highlighted.
     let jumped_to = move || {
@@ -167,6 +176,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
             _ => None,
         });
         stick.set_value(spot == Some(ops::Spot::Bottom));
+        end_shown.set_value(false);
         settling.set_value(true);
         request_animation_frame(move || {
             settling.try_set_value(false);
@@ -213,11 +223,35 @@ pub(super) fn ThreadPane() -> impl IntoView {
             }
         }
     });
+    // The replies to show at are there now (the first new one, or those where the thread was left).
     Effect::new(move |_| {
-        replies.track();
-        pages.track();
+        let Some(thread) = c.thread_place.get() else { return };
+        c.thread_place.set(None);
+        if open.get_untracked().as_ref() != Some(&thread) {
+            return;
+        }
+        let spot = ops::thread_spot(&thread.0, thread.1);
+        hold.set_value(match spot {
+            Some(ops::Spot::At(ts, offset)) => Some((ts, offset)),
+            _ => None,
+        });
+        stick.set_value(spot == Some(ops::Spot::Bottom));
+        last_top.set_value(None);
         restoring.set_value(true);
         request_animation_frame(restore);
+    });
+    Effect::new(move |before: Option<(Option<Timestamp>, Option<Timestamp>)>| {
+        let thread = open.get_untracked().map(|(_, parent)| parent);
+        let newest = replies.with(|r| r.last().map(|m| m.ts));
+        pages.track();
+        // The thread opened at its first new reply with its end in view: what comes next shows too.
+        if before.is_some_and(|(of, last)| of == thread && newest > last) && end_shown.get_value() {
+            hold.set_value(None);
+            stick.set_value(true);
+        }
+        restoring.set_value(true);
+        request_animation_frame(restore);
+        (thread, newest)
     });
     // After every change of the replies, of the loading and of the connection, once laid out (after
     // `restore`): a page may leave the pane short or near its end still.
@@ -297,8 +331,10 @@ pub(super) fn ThreadPane() -> impl IntoView {
                     <Icon icon=I::X/>
                 </button>
             </header>
+            <div class="feed-wrap">
             <div class="tp-scroll" node_ref=pane on:scroll=move |_| {
                 let Some(el) = pane.get_untracked() else { return };
+                new.moved.notify();
                 // Where the pane has put itself, or before it is placed or put in place: not where
                 // the user has scrolled it (`restore` takes what they have by then into account).
                 if settling.get_value() || restoring.get_value() || last_top.get_value() == Some(el.scroll_top()) {
@@ -333,13 +369,15 @@ pub(super) fn ThreadPane() -> impl IntoView {
                         {move || older.get().map(|loading| view! {
                             <div class="loading-older">{loading.then(|| view! { <div class="spinner small"></div> })}</div>
                         })}
-                        <Feed messages=replies in_thread=true/>
+                        <Feed messages=replies new_from=new.line in_thread=true/>
                         {move || newer.get().then(|| view! { <div class="loading-older"><div class="spinner small"></div></div> })}
                         // A reply being sent goes with the latest ones, not below a stretch of older ones.
                         {move || at_latest.get().then(|| view! { <Outbox in_thread=true/> })}
                     })
                 }}
                 </div>
+            </div>
+            <NewBar new=new list=pane off=false/>
             </div>
             // No field for a thread whose parent is not there: it would send to a thread out of sight.
             <Show when=move || shown.get()>

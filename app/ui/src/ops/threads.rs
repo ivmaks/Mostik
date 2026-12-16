@@ -12,8 +12,10 @@ use crate::i18n::tr;
 
 use super::chats::{Done, connection_mark, is_deleted, load_latest, older_retry_pause, reacted_since, reactions_mark};
 use super::failed;
+use super::nav::Spot;
 use super::snapshot::in_sight;
 use super::thread_pages::{End, ThreadPages, covered, merge_replies, to_evict, total};
+use super::unread::{self, Mark};
 
 /// A thread: its chat and the message it is under.
 pub type Thread = (ChatId, Timestamp);
@@ -307,16 +309,147 @@ fn show_reply(c: Ctx, thread: &Thread, ts: Timestamp) -> bool {
     if shown {
         // The user is at it from now on, not where the pane still is: the latest page may come
         // before the pane has moved.
-        super::nav::keep_thread_spot(chat, *parent, super::nav::Spot::At(ts, 0.0));
+        super::nav::keep_thread_spot(chat, *parent, Spot::At(ts, 0.0));
     }
     shown
 }
 
 /// Shows the thread of message `parent` of the current chat in the right pane, opened from a
-/// stretch of history when `on_date`, and loads its replies.
+/// stretch of history when `on_date`, and loads its replies. Open already, it stays where it is.
 fn show_thread(c: Ctx, parent: Timestamp, on_date: bool) {
-    let thread = open_pane(c, parent, on_date);
-    load_opened(c, thread);
+    let thread = (c.current.get_untracked(), parent);
+    let goal = (c.thread.get_untracked() != Some(parent)).then(|| goal(c, &thread));
+    open_pane(c, parent, on_date);
+    match goal.filter(|_| c.live) {
+        Some(goal) => {
+            let by_user = !take_restored(&thread);
+            go_to(c, thread, goal, Some(by_user));
+        }
+        None => load_opened(c, thread),
+    }
+}
+
+/// Where a thread shows as it opens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Goal {
+    /// Where the user left it: this reply this far below the top of the view.
+    Left(Timestamp, f64),
+    /// At the first new reply.
+    New(Mark),
+    /// At its start: the user does not follow it, so how far they have read it is not known.
+    Start,
+    Bottom,
+}
+
+/// Where thread `thread` is to show: where the user left it this session, if not at its bottom; else at
+/// the first new reply.
+fn goal(c: Ctx, thread: &Thread) -> Goal {
+    let (chat, parent) = thread;
+    let left = super::nav::thread_spot(chat, *parent);
+    if let Some(Spot::At(ts, offset)) = left {
+        return Goal::Left(ts, offset);
+    }
+    if let Some(mark) = untrack(|| unread::new_mark(c, &(chat.clone(), Some(*parent)))) {
+        return Goal::New(mark);
+    }
+    let followed = c
+        .threads
+        .with_untracked(|list| list.iter().any(|t| t.parent.chat_id == *chat && t.parent.ts == *parent));
+    if left.is_some() || followed || !has_replies(c, thread) {
+        Goal::Bottom
+    } else {
+        Goal::Start
+    }
+}
+
+/// Has the pane of thread `thread`, which is open, show its first new reply.
+pub(super) fn go_to_new(c: Ctx, thread: Thread, mark: Mark) {
+    go_to(c, thread, Goal::New(mark), None);
+}
+
+/// Has the pane of thread `thread`, which is open, go to `goal`, with the replies there loaded. With
+/// `opened` the thread has just been opened (by the user or not) and its latest replies are loaded
+/// first, as [`load_thread`] does.
+fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
+    let parent = thread.1;
+    let from = match goal {
+        Goal::Left(ts, _) => ts,
+        Goal::New(mark) => mark.ts.max(parent).saturating_add(1),
+        Goal::Start | Goal::Bottom => parent.saturating_add(1),
+    };
+    if goal == Goal::Bottom || settle(c, &thread, goal, from) {
+        if goal == Goal::Bottom {
+            super::nav::keep_thread_spot(&thread.0, parent, Spot::Bottom);
+        }
+        c.thread_place.set(Some(thread.clone()));
+        if let Some(by_user) = opened {
+            spawn_local(load_latest_replies(c, thread, by_user));
+        }
+        return;
+    }
+    // What the pane shows till then is not what the user has come to read.
+    AWAITED.set(Some((thread.clone(), from)));
+    let number = OPENED.get();
+    spawn_local(async move {
+        let here = || jump_going(number) && is_open(c, &thread);
+        if let Some(by_user) = opened {
+            load_latest_replies(c, thread.clone(), by_user).await;
+        }
+        // Mostly they are among the latest ones; else they are a stretch of their own. Not after a
+        // failure, which has been told.
+        let up_to_date = c
+            .thread_pages
+            .with_untracked(|all| all.get(&thread).is_some_and(ThreadPages::up_to_date));
+        let mut settled = here() && settle(c, &thread, goal, from);
+        if here() && !settled && up_to_date {
+            let asked = Asked::new(c, &thread, Page::After(from.saturating_sub(1)));
+            match asked.answer(&thread).await {
+                Ok(page) if here() && asked.up_to_date() => {
+                    take_page(c, &thread, &asked, page);
+                    settled = settle(c, &thread, goal, from);
+                }
+                Ok(_) => {}
+                Err(e) => leptos::logging::warn!("thread page: {e}"),
+            }
+        }
+        if jump_going(number) {
+            AWAITED.set(None);
+            if settled {
+                c.thread_place.set(Some(thread));
+            }
+            read_shown(c);
+        }
+    });
+}
+
+/// Has the pane show the replies of thread `thread` from time `from` on, if they are loaded, and keeps
+/// where `goal` is among them as its place. Returns whether they are.
+fn settle(c: Ctx, thread: &Thread, goal: Goal, from: Timestamp) -> bool {
+    let (chat, parent) = thread;
+    let loaded = c
+        .thread_pages
+        .try_maybe_update(|all| match all.get_mut(thread) {
+            Some(pages) if pages.has(from) => {
+                let moved = !pages.shows(from);
+                pages.show(Some(from));
+                (moved, true)
+            }
+            _ => (false, false),
+        })
+        .unwrap_or(false);
+    if !loaded {
+        return false;
+    }
+    let spot = match goal {
+        Goal::Left(ts, offset) => Spot::At(ts, offset),
+        Goal::New(mark) => {
+            unread::first_in_thread(c, thread, mark).map_or(Spot::Bottom, |ts| Spot::At(ts, unread::BELOW_TOP))
+        }
+        Goal::Start => Spot::At(*parent, unread::BELOW_TOP),
+        Goal::Bottom => Spot::Bottom,
+    };
+    super::nav::keep_thread_spot(chat, *parent, spot);
+    true
 }
 
 /// Shows the thread of message `parent` of the current chat in the right pane, with the replies
@@ -340,8 +473,13 @@ fn load_opened(c: Ctx, thread: Thread) {
     if !c.live {
         return read_thread(c, id, parent);
     }
-    let restored = RESTORED.with_borrow_mut(|r| r.take_if(|(chat, ts)| *chat == id && *ts == parent).is_some());
-    load_thread(c, id, parent, !restored);
+    let by_user = !take_restored(&(id.clone(), parent));
+    load_thread(c, id, parent, by_user);
+}
+
+/// Whether thread `thread` opens again at start ([`RESTORED`]): once.
+fn take_restored(thread: &Thread) -> bool {
+    RESTORED.with_borrow_mut(|r| r.take_if(|restored| restored == thread).is_some())
 }
 
 /// The pane shows the latest replies of thread `thread` loaded, not a stretch of older ones.
@@ -372,11 +510,17 @@ pub(super) fn to_latest_for(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) {
 /// jumped to).
 pub(super) fn restore_thread(c: Ctx, id: ChatId, parent: Timestamp) {
     let thread = (id, parent);
+    if !c.live {
+        return;
+    }
     let loaded = c
         .thread_pages
         .with_untracked(|all| all.get(&thread).is_some_and(ThreadPages::up_to_date));
-    if c.live && !loaded {
-        load_thread(c, thread.0, parent, false);
+    // Left at its bottom, it shows the first of the replies that came meanwhile.
+    match goal(c, &thread) {
+        goal @ Goal::New(_) => go_to(c, thread, goal, (!loaded).then_some(false)),
+        _ if !loaded => load_thread(c, thread.0, parent, false),
+        _ => {}
     }
 }
 
@@ -636,13 +780,13 @@ fn join_load(
 }
 
 /// Makes room in [`Ctx::thread_pages`] for thread `thread`: the one loaded longest ago goes with its
-/// replies, not the one open nor one the user goes back to where they left it.
+/// replies, not the one open nor one left open in its chat.
 fn make_room(c: Ctx, thread: &Thread) {
     let old = c.thread_pages.with_untracked(|all| {
         if all.len() < PAGES_MAX || all.contains_key(thread) {
             return None;
         }
-        to_evict(all, |t| is_open(c, t) || super::nav::thread_spot(&t.0, t.1).is_some())
+        to_evict(all, |t| is_open(c, t) || super::nav::left_thread(&t.0) == Some(t.1))
     });
     if let Some((chat, parent)) = old {
         forget_thread(c, &chat, parent);
@@ -805,6 +949,7 @@ pub fn load_threads(c: Ctx) {
                         last_ts: replies.last().map_or(p.ts, |r| r.ts),
                         last_seq: 0,
                         seen_seq: None,
+                        seen_ts: 0,
                     })
                 })
                 .collect()
@@ -849,7 +994,8 @@ fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread
             if old.unread == 0 {
                 t.personal_mentions.clear();
             }
-            (t.unread, t.last_ts, t.last_seq, t.seen_seq) = (old.unread, old.last_ts, old.last_seq, old.seen_seq);
+            (t.unread, t.last_ts, t.last_seq) = (old.unread, old.last_ts, old.last_seq);
+            (t.seen_seq, t.seen_ts) = (old.seen_seq, old.seen_ts);
             // Its count too: a thread the list has with all replies deleted got one since.
             t.parent.thread.clone_from(&old.parent.thread);
         }
@@ -925,6 +1071,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
                     last_ts: 0,
                     last_seq: 0,
                     seen_seq: None,
+                    seen_ts: 0,
                 });
                 list.len() - 1
             }
@@ -943,6 +1090,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
 /// Marks a followed thread read up to its last known reply.
 pub fn read_thread(c: Ctx, chat: ChatId, parent: Timestamp) {
     let mut last = None;
+    unread::keep(c, (chat.clone(), Some(parent)));
     c.threads.update(|list| {
         if let Some(t) = list
             .iter_mut()
@@ -1033,6 +1181,7 @@ mod tests {
             last_ts: ts,
             last_seq: 0,
             seen_seq: None,
+            seen_ts: 0,
         }
     }
 

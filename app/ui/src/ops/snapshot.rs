@@ -177,6 +177,7 @@ pub(super) fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Optio
             if mine {
                 let seen = ch.seen_seq.unwrap_or(0).max(m.seq_no);
                 ch.seen_seq = Some(seen);
+                ch.seen_ts = ch.seen_ts.max(m.ts);
                 ch.uncounted.retain(|n| *n > seen);
             } else if viewing && !ch.uncounted.contains(&m.seq_no) {
                 // Not bounded: a number dropped early would make its message an unread one. The
@@ -220,7 +221,7 @@ pub(crate) fn document_visible() -> bool {
 /// Whether the window is in front of the user: shown and focused. A window under another one is
 /// not hidden, yet what comes into it notifies (see `backend::notify`) and so stays unread, as in
 /// Slack, until the window gets the focus back.
-pub(super) fn in_sight() -> bool {
+pub(crate) fn in_sight() -> bool {
     // The native tests have no window; what they open is seen.
     cfg!(not(target_arch = "wasm32")) || document_visible() && document().has_focus().unwrap_or(true)
 }

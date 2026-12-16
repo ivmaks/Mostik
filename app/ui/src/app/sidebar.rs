@@ -1235,6 +1235,7 @@ mod tests {
             last_ts: 1,
             last_seq: 3,
             seen_seq: Some(0),
+            seen_ts: 0,
         };
         let list = [thread("general", 3), thread("random", 1), thread("dev", 0)];
         assert_eq!(unread_threads(&s, &list), 1);

@@ -563,9 +563,9 @@ fn merge_fresh(
             ch.keep_newer_role(known);
         }
         if kept.contains_key(&ch.id)
-            && let Some(seen) = s.chat(&ch.id).and_then(|k| k.seen_seq)
+            && let Some((seen, at)) = s.chat(&ch.id).and_then(|k| Some((k.seen_seq?, k.seen_ts)))
         {
-            ch.seen_seq = Some(seen);
+            (ch.seen_seq, ch.seen_ts) = (Some(seen), at);
             ch.unread = u32::try_from(ch.last_seq.saturating_sub(seen)).unwrap_or(u32::MAX);
         }
     }

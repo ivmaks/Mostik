@@ -651,6 +651,9 @@ fn apply_latest(
             let mut lost = None;
             let mut unsure = None;
             let read = read_on_open && reading(c, id);
+            if read {
+                super::unread::keep(c, (id.clone(), None));
+            }
             c.snap.update(|s| {
                 s.learn_users(page.users);
                 if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
@@ -798,7 +801,7 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
             return point_at(c, shown, ts, None);
         };
         // The reply jumped to, not where the thread was left.
-        super::nav::forget_thread_spot(&shown);
+        super::nav::forget_thread_spot(&shown, parent);
         open_thread_at(c, parent, ts, move || {
             let thread = (shown.clone(), parent);
             point_at(c, shown, ts, Some(thread));
@@ -922,6 +925,7 @@ pub fn read_in_sight(c: Ctx) {
     }
     // Taken only now: a chat under a page keeps it for when it is back in front.
     let later = READ_LATER.with_borrow_mut(Option::take);
+    super::unread::keep(c, (id.clone(), None));
     let had_unread = c
         .snap
         .try_maybe_update(|s| {

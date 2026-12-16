@@ -16,6 +16,7 @@ mod snapshot;
 mod thread_check;
 mod thread_pages;
 mod threads;
+mod unread;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -57,13 +58,14 @@ pub use sidebar::{
     toggle_star,
 };
 pub use snapshot::add_channel;
-pub(crate) use snapshot::document_visible;
+pub(crate) use snapshot::{document_visible, in_sight};
 pub use thread_check::check_thread;
 pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.
 #[cfg(feature = "demo")]
 pub use threads::load_threads;
 pub use threads::{Thread, load_replies, open_followed_thread, open_thread};
+pub use unread::{First, Mark, Part, chat_part, dismiss_new, first_new, forget_new, jump_to_new, new_mark, watch_new};
 
 /// The state of a page without the backend, for the tests of what changes it.
 #[cfg(test)]

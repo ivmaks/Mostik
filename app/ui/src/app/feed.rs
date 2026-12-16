@@ -18,6 +18,7 @@ use super::fit_name::FitName;
 use super::menus::{open_menu_below_center, open_menu_below_end};
 use super::message::{MessageRow, Outbox};
 use super::state::{ChatTab, Ctx, CtxMenu, CtxTarget, DetailsTab, ListPlace, close_menus, ctx};
+use super::unread::{NewBar, NewLine, NewMessages};
 
 #[component]
 pub(super) fn ChannelHeader() -> impl IntoView {
@@ -168,6 +169,8 @@ pub(super) fn MessageList() -> impl IntoView {
             list
         })
     });
+    let feed = Memo::new(move |_| Some((c.current.get(), None)));
+    let new = NewMessages::new(feed, messages, move |(id, _)| ops::chat_part(c, id));
     // Scrolling: at the bottom while the user is there, so that new messages show; otherwise the
     // message at the top of the view stays in place as the list changes. WebKitGTK has no scroll
     // anchoring, and a scroll position alone does not survive a change: older pages come above the
@@ -301,6 +304,7 @@ pub(super) fn MessageList() -> impl IntoView {
             keep.try_set_value(top_row(&el));
         }
         remember();
+        new.moved.notify();
     };
     // Where the list is as the user leaves it (see `ops::on_leaving`): its last scroll event may not
     // have come. At the bottom; else the message at the top of the view, or, mid-way through a change
@@ -716,6 +720,7 @@ pub(super) fn MessageList() -> impl IntoView {
     });
     let on_scroll = move |_| {
         let Some(el) = list_ref.get_untracked() else { return };
+        new.moved.notify();
         // The browser has moved a list that changed its height, before the resize observer ran:
         // the observer puts it in place from where it was.
         if height.get_value().is_some_and(|h| h != el.client_height()) {
@@ -774,7 +779,7 @@ pub(super) fn MessageList() -> impl IntoView {
                         view! { <div class="loading-older"></div> }.into_any()
                     }
                 }}
-                <Feed messages=messages/>
+                <Feed messages=messages new_from=new.line/>
                 // A message being sent goes with the latest ones, not below a stretch of history.
                 {move || if stretch.get() {
                     view! {
@@ -788,6 +793,8 @@ pub(super) fn MessageList() -> impl IntoView {
                 }}
             </div>
             <JumpBar stretch=stretch/>
+            // A date jumped to has its own way back to the latest messages.
+            <NewBar new=new list=list_ref off=Signal::derive(move || stretch.get() || c.jumping.with(Option::is_some))/>
         </div>
     }
 }
@@ -1105,7 +1112,12 @@ type FeedDayKey = (ChatId, (u32, u32, u32), Timestamp);
 /// built once and follows its message: a new message, a reaction or an edit elsewhere keeps the
 /// text selected, the open reaction picker with its search and the editor of a message.
 #[component]
-pub(super) fn Feed(messages: Memo<Vec<Message>>, #[prop(optional)] in_thread: bool) -> impl IntoView {
+pub(super) fn Feed(
+    messages: Memo<Vec<Message>>,
+    /// The first new message, with the line "New" before it.
+    new_from: Memo<Option<Timestamp>>,
+    #[prop(optional)] in_thread: bool,
+) -> impl IntoView {
     let c = ctx();
     // For the lines only, through an owner of their own: what replaces the feed (a pinned message
     // shown in its place, the parent of the next thread) must not find it once it is disposed.
@@ -1113,7 +1125,20 @@ pub(super) fn Feed(messages: Memo<Vec<Message>>, #[prop(optional)] in_thread: bo
         names: Memo::new(move |_| c.snap.with(Snapshot::mention_names)),
     };
     let days = Memo::new(move |_| messages.with(|list| feed::layout(list, time::day_key)));
-    let line = move |key: (ChatId, Timestamp)| view! { <FeedRow days=days ts=key.1 in_thread=in_thread/> };
+    // A message shown as part of another line (the end of a call) has the next one marked.
+    let new_from = Memo::new(move |_| {
+        let from = new_from.get()?;
+        days.with(|d| {
+            let mut lines = d.iter().flat_map(|d| &d.lines).map(|l| l.msg.ts);
+            lines.find(|ts| *ts >= from)
+        })
+    });
+    let line = move |(_, ts): (ChatId, Timestamp)| {
+        view! {
+            {move || (new_from.get() == Some(ts)).then(|| view! { <NewLine/> })}
+            <FeedRow days=days ts=ts in_thread=in_thread/>
+        }
+    };
     let key_of = |l: &feed::FeedLine| (l.msg.chat_id.clone(), l.msg.ts);
     if in_thread {
         let keys = Memo::new(move |_| days.with(|d| d.iter().flat_map(|d| &d.lines).map(key_of).collect::<Vec<_>>()));

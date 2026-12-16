@@ -936,6 +936,7 @@ pub struct UnreadMark {
     mentions: u32,
     personal_mentions: BTreeSet<Timestamp>,
     seen_seq: Option<u64>,
+    seen_ts: Timestamp,
     uncounted: Vec<u64>,
     /// The number of the latest message known then: those after it came meanwhile.
     latest: u64,
@@ -985,6 +986,7 @@ pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Messag
         mentions: ch.mentions,
         personal_mentions: ch.personal_mentions.clone(),
         seen_seq: ch.seen_seq,
+        seen_ts: ch.seen_ts,
         uncounted: ch.uncounted.clone(),
         latest,
     };
@@ -1047,7 +1049,7 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
         .saturating_add(personal.len() as u32);
     ch.personal_mentions = mark.personal_mentions;
     ch.personal_mentions.extend(personal);
-    ch.seen_seq = mark.seen_seq;
+    (ch.seen_seq, ch.seen_ts) = (mark.seen_seq, mark.seen_ts);
     ch.uncounted = mark.uncounted;
     true
 }
@@ -1087,7 +1089,7 @@ pub(super) fn unread_from(s: &mut Snapshot, m: &Message) {
         ch.personal_mentions.extend(personal);
         ch.mentions = mentions.saturating_add(ch.personal_mentions.len() as u32);
         if m.seq_no > 0 {
-            ch.seen_seq = Some(m.seq_no - 1);
+            (ch.seen_seq, ch.seen_ts) = (Some(m.seq_no - 1), m.ts.saturating_sub(1));
         }
         // Every message from it on is counted now.
         ch.uncounted.clear();

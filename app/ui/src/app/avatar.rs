@@ -60,6 +60,7 @@ pub(super) fn steady_chat(ch: &Chat) -> Chat {
         peer_seen_ts: 0,
         last_seq: 0,
         seen_seq: None,
+        seen_ts: 0,
         uncounted: vec![],
         unread: ch.unread.min(1),
         ..ch.clone()

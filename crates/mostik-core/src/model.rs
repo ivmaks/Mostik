@@ -248,6 +248,10 @@ pub struct Chat {
     /// during the session (joined, created, found) until it is read.
     #[serde(default)]
     pub seen_seq: Option<u64>,
+    /// The time of the last message read (`LastSeenByMeTsMcs`): the unread ones not loaded come after
+    /// it. 0 when nothing has been read or it is not known.
+    #[serde(default)]
+    pub seen_ts: Timestamp,
     /// Messages numbered above [`Chat::seen_seq`] that the unread count did not take in: they came
     /// while the chat was in view, with "Mark as read on open" off. Kept for this session only.
     #[serde(default, skip)]
@@ -685,6 +689,9 @@ pub struct FollowedThread {
     /// thread followed during the session until it is read.
     #[serde(default)]
     pub seen_seq: Option<u64>,
+    /// The time of the last reply read, as [`Chat::seen_ts`].
+    #[serde(default)]
+    pub seen_ts: Timestamp,
 }
 
 impl FollowedThread {
@@ -764,6 +771,7 @@ impl FollowedThread {
         self.unread = 0;
         self.personal_mentions.clear();
         self.seen_seq = Some(self.seen_seq.unwrap_or(0).max(self.last_seq));
+        self.seen_ts = self.seen_ts.max(self.last_ts);
     }
 
     /// The thread is read up to reply number `seq` (a read marker of the user's, maybe from another
@@ -776,10 +784,12 @@ impl FollowedThread {
             self.read();
             // Ahead of the replies known: the reply it points at may come after it.
             self.seen_seq = self.seen_seq.max(Some(seq));
+            self.seen_ts = self.seen_ts.max(ts);
         } else if self.seen_seq.is_none_or(|s| seq > s) {
             self.personal_mentions.retain(|at| *at > ts);
             self.unread = self.unread.min(u32::try_from(self.last_seq - seq).unwrap_or(u32::MAX));
             self.seen_seq = Some(seq);
+            self.seen_ts = self.seen_ts.max(ts);
         }
         before != (self.unread, self.seen_seq, self.personal_mentions.len())
     }
@@ -1097,6 +1107,7 @@ impl Snapshot {
             // after it, and is read then.
             if let Some(ch) = self.chats.iter_mut().find(|ch| &ch.id == chat) {
                 ch.seen_seq = ch.seen_seq.max(Some(seq));
+                ch.seen_ts = ch.seen_ts.max(ts);
             }
         } else if before.seen_seq.is_none_or(|s| seq > s) {
             let through = self
@@ -1107,6 +1118,7 @@ impl Snapshot {
                 .fold(ts, Timestamp::max);
             if let Some(ch) = self.chats.iter_mut().find(|ch| &ch.id == chat) {
                 ch.seen_seq = Some(seq);
+                ch.seen_ts = ch.seen_ts.max(through);
                 ch.uncounted.retain(|n| *n > seq);
                 ch.personal_mentions.retain(|at| *at > through);
             }
@@ -1137,6 +1149,7 @@ impl Snapshot {
             ch.mentions = 0;
             ch.personal_mentions.clear();
             ch.seen_seq = Some(ch.seen_seq.unwrap_or(0).max(ch.last_seq).max(loaded));
+            ch.seen_ts = ch.seen_ts.max(ch.last_ts);
             ch.uncounted.clear();
         }
     }
@@ -1356,6 +1369,7 @@ impl Chat {
             peer_seen_ts: 0,
             last_seq: 0,
             seen_seq: None,
+            seen_ts: 0,
             uncounted: vec![],
             role: None,
         }
@@ -2225,6 +2239,7 @@ mod tests {
             last_ts: 300,
             last_seq: 3,
             seen_seq: Some(1),
+            seen_ts: 0,
         };
         assert!(t.counts_as_unread(All));
         assert!(!t.counts_as_unread(Mentions));
@@ -2282,14 +2297,15 @@ mod tests {
             last_ts: 900,
             last_seq: 5,
             seen_seq: Some(2),
+            seen_ts: 0,
         };
-        assert!(t.read_to(4, 0));
-        assert_eq!((t.unread, t.seen_seq), (1, Some(4)));
+        assert!(t.read_to(4, 800));
+        assert_eq!((t.unread, t.seen_seq, t.seen_ts), (1, Some(4), 800));
         // A late marker of an earlier reply.
-        assert!(!t.read_to(3, 0));
-        assert_eq!((t.unread, t.seen_seq), (1, Some(4)));
-        assert!(t.read_to(5, 0));
-        assert_eq!((t.unread, t.seen_seq), (0, Some(5)));
+        assert!(!t.read_to(3, 700));
+        assert_eq!((t.unread, t.seen_seq, t.seen_ts), (1, Some(4), 800));
+        assert!(t.read_to(5, 900));
+        assert_eq!((t.unread, t.seen_seq, t.seen_ts), (0, Some(5), 900));
         assert!(!t.read_to(5, 0));
         t.unread = 2;
         assert!(t.read_to(0, 0));
@@ -2544,6 +2560,7 @@ mod tests {
             last_ts: 20,
             last_seq: 1,
             seen_seq: Some(0),
+            seen_ts: 0,
         };
         assert!(t.has_replies());
         // The unread reply, not loaded, is deleted: nothing is left to read.

@@ -228,6 +228,8 @@ pub struct Tr {
     pub p_sunday: &'static str,
     /// The button that takes a date jumped to back to the latest messages.
     pub jump_to_recent: &'static str,
+    /// The line before the first new message.
+    pub new_label: &'static str,
     pub edited: &'static str,
     pub important: &'static str,
     pub add_reaction: &'static str,
@@ -951,6 +953,7 @@ pub static RU: Tr = Tr {
     p_monday: "Понедельник",
     p_sunday: "Воскресенье",
     jump_to_recent: "К последним сообщениям",
+    new_label: "Новые",
     edited: "(изменено)",
     important: "Важное",
     add_reaction: "Добавить реакцию",
@@ -1671,6 +1674,7 @@ pub static EN: Tr = Tr {
     p_monday: "Monday",
     p_sunday: "Sunday",
     jump_to_recent: "Jump to recent messages",
+    new_label: "New",
     edited: "(edited)",
     important: "Important",
     add_reaction: "Add reaction",
@@ -2375,7 +2379,8 @@ impl Tr {
         }
     }
 
-    /// "3 new messages": what has come in a chat while it shows a date jumped to.
+    /// "3 new messages": what has come in a chat while it shows a date jumped to, or what the user
+    /// has not read of a chat or thread.
     pub fn new_messages(&self, n: u32) -> String {
         match self.lang {
             Lang::Ru => format!(

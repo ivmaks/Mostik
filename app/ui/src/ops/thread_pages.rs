@@ -13,6 +13,7 @@ use crate::bridge::{HistoryPage, Page};
 use super::chats::{Reactions, merge_page};
 use super::nav::Spot;
 use super::threads::Thread;
+use super::unread::Part;
 
 /// An end of the replies shown, where the next page comes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,6 +155,18 @@ impl ThreadPages {
     /// Whether what is shown ends with the latest replies loaded, where new ones come.
     pub fn at_latest(&self) -> bool {
         self.shown() == self.stretches.last().copied()
+    }
+
+    /// Which replies are shown; all of the thread's in the demo (not `live`).
+    pub fn part(&self, live: bool) -> Part {
+        Part {
+            start: match self.shown() {
+                _ if !live => 0,
+                Some(shown) => shown.from,
+                None => Timestamp::MAX,
+            },
+            latest: !live || self.shows_present(),
+        }
     }
 
     /// Whether the replies up to the present are shown, as of this connection.

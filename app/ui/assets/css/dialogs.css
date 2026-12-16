@@ -264,6 +264,54 @@
 .jump-recent { bottom: 12px; gap: 6px; background: var(--accent-blue); color: #fff; font-weight: 700; cursor: pointer; }
 .jump-recent:hover { filter: brightness(1.1); }
 
+/* The line before the first new message. It takes no room and lets the mouse through. */
+.new-line { position: relative; z-index: 1; height: 0; pointer-events: none; }
+.new-line::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 8px;
+  border-top: 1px solid var(--badge);
+}
+.new-line span {
+  position: absolute;
+  top: -8px;
+  right: 8px;
+  padding: 0 2px 0 6px;
+  background: var(--bg);
+  color: var(--badge);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 16px;
+}
+/* "5 new messages" over a list whose first new one is out of view. It comes after a moment: not for
+   a line that is only on its way into view as the list opens. */
+.new-bar {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  z-index: 3;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  height: 32px;
+  border-radius: 16px;
+  background: var(--accent-blue);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+  animation: new-bar-in 0.15s 0.2s backwards;
+}
+.new-bar.below { top: auto; bottom: 12px; }
+.thread-pane .new-bar:not(.below) { top: 12px; }
+.new-bar button { display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 6px 0 14px; color: inherit; font-weight: 700; cursor: pointer; }
+.new-bar .new-bar-close { padding: 0 12px 0 6px; }
+.new-bar button:hover { filter: brightness(1.2); }
+@keyframes new-bar-in { from { opacity: 0; } }
+
 /* "Jump to a specific date": a month of days. */
 .modal.date-picker { width: min(360px, calc(100vw - 32px)); }
 .cal-nav { display: flex; align-items: center; justify-content: space-between; margin: 16px 0 8px; }

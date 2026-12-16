@@ -823,6 +823,7 @@ pub fn from_history(v: &Value, me: Option<&UserId>) -> HistoryData {
             peer_seen_ts: n(chat, &["LastSeenTsMcs"]).unwrap_or(0),
             last_seq: n(chat, &["LastSeqNo"]).unwrap_or(0),
             seen_seq: Some(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0)),
+            seen_ts: n(chat, &["LastSeenByMeTsMcs"]).unwrap_or(0),
             pinned: n(chat, &["PinnedMessageInfo", "PinnedMessageTs"]).filter(|ts| *ts > 0),
             organizations: info
                 .get("OrganizationIds")
@@ -944,6 +945,7 @@ pub fn followed_threads(v: &Value, me: Option<&UserId>) -> (Vec<FollowedThread>,
             last_ts: n(chat, &["LastTsMcs"]).unwrap_or(parent_ts),
             last_seq,
             seen_seq: Some(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0)),
+            seen_ts: n(chat, &["LastSeenByMeTsMcs"]).unwrap_or(0),
             parent: *parent,
         });
     }
@@ -1662,7 +1664,7 @@ mod tests {
     #[test]
     fn followed_threads_with_unread() {
         let v = json!({"Chats": [
-            {"ChatId": "100/0/abc_42", "LastSeqNo": 5, "LastSeenByMeSeqNo": 3, "LastTsMcs": 90,
+            {"ChatId": "100/0/abc_42", "LastSeqNo": 5, "LastSeenByMeSeqNo": 3, "LastSeenByMeTsMcs": 70, "LastTsMcs": 90,
              "Muted": true, "MentionTsMcs": [80,80],
              "ThreadParentMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/abc", "Text": {"MessageText": "plan"}}},
                 "ServerMessageInfo": {"Timestamp": 42, "From": {"Guid": "u1", "DisplayName": "Anna"},
@@ -1688,6 +1690,7 @@ mod tests {
             ("0/0/abc", 42, "plan")
         );
         assert_eq!((t.unread, t.last_ts, t.last_seq), (2, 90, 5));
+        assert_eq!((t.seen_seq, t.seen_ts), (Some(3), 70));
         assert_eq!(t.level, NotifyLevel::Mentions);
         assert_eq!(t.personal_mentions, [80].into());
         assert_eq!(threads[0].level, NotifyLevel::All);
@@ -2439,7 +2442,7 @@ mod tests {
         let v = json!({"Chats": [{
             "ChatId": "0/0/abc",
             "ChatInfo": {"Name": "dev", "IsPublic": false, "MemberCount": 19, "Description": ""},
-            "LastSeqNo": 10, "LastSeenByMeSeqNo": 7, "Muted": true, "LastTsMcs": 5,
+            "LastSeqNo": 10, "LastSeenByMeSeqNo": 7, "LastSeenByMeTsMcs": 4, "Muted": true, "LastTsMcs": 5,
             "Messages": [
                 {"ServerMessage": {"ClientMessage": {"SystemMessage": {"ChatId": "0/0/abc"}},
                   "ServerMessageInfo": {"Timestamp": 1, "From": {"Guid": "u0"}}}},
@@ -2458,6 +2461,7 @@ mod tests {
         assert_eq!(d.chats.len(), 1);
         let ch = &d.chats[0];
         assert_eq!((ch.unread, ch.member_count, ch.muted, ch.last_ts), (3, 19, true, 9));
+        assert_eq!((ch.seen_seq, ch.seen_ts), (Some(7), 4));
         assert_eq!(ch.description, None);
         assert_eq!(
             d.messages.len(),

@@ -11,8 +11,10 @@ pub enum I {
     Globe,
     Check,
     Star,
+    ArrowDown,
     ArrowLeft,
     ArrowRight,
+    ArrowUp,
     Clock,
     Search,
     /// "Find a conversation": lines with a magnifier.
@@ -115,6 +117,8 @@ fn paths(i: I) -> &'static str {
         }
         I::ArrowLeft => r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#,
         I::ArrowRight => r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#,
+        I::ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
+        I::ArrowDown => r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#,
         I::Clock => r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#,
         I::Search => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
         I::Help => {
