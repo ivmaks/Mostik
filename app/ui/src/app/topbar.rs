@@ -316,23 +316,63 @@ fn HistoryMenu(on_close: Callback<()>) -> impl IntoView {
     }
 }
 
-/// Messages with the words of `query`; if there are none, those with other forms of them.
+/// Most messages a search brings with an organization, and from each chat without one, as the backend
+/// asks for them: one more may be there unasked.
+const FOUND_MAX: usize = 100;
+const FOUND_IN_CHAT_MAX: usize = 10;
+
+/// Whether message `m`, found by a search, is not to be shown: `deleted` since, a reply of a thread
+/// whose parent was, or of a chat the user is no longer in.
+fn gone(s: &Snapshot, deleted: &std::collections::VecDeque<(ChatId, Timestamp)>, m: &Message) -> bool {
+    let is_deleted = |ts| deleted.contains(&(m.chat_id.clone(), ts));
+    s.chat(&m.chat_id).is_none() || is_deleted(m.ts) || m.thread_parent.is_some_and(is_deleted)
+}
+
+/// Messages with the words of `query`; if none of them is to be shown, those with other forms of them,
+/// as they show (mentions by name), and whether more of those may be there than came. Those are not
+/// asked for once the search is no longer `current`.
 async fn search_messages(
+    c: crate::app::Ctx,
     query: &str,
     chats: Vec<String>,
     org: Option<u64>,
     filter: bridge::SearchFilter,
-) -> bridge::FoundMessages {
+    current: impl Fn() -> bool,
+) -> (bridge::FoundMessages, bool) {
     let found = bridge::search_messages(query, chats.clone(), org, filter.clone()).await;
-    if !found.messages.is_empty() || found.error.is_some() {
-        return found;
+    let shown = c.snap.with_untracked(|s| {
+        c.deleted
+            .with_untracked(|d| found.messages.iter().any(|m| !gone(s, d, m)))
+    });
+    if shown || found.error.is_some() {
+        return (found, false);
     }
-    let Some(wider) = word_forms::wider(query) else {
-        return found;
+    let forms = word_forms::Forms::new(query);
+    let Some(wider) = forms.wider().filter(|_| current()) else {
+        return (found, false);
     };
     let mut found = bridge::search_messages(&wider, chats, org, filter).await;
-    found.messages.retain(|m| word_forms::has(&m.text, query));
-    found
+    let partial = match org {
+        Some(_) => found.messages.len() >= FOUND_MAX,
+        None => {
+            let mut per_chat = std::collections::HashMap::<&ChatId, usize>::new();
+            for m in &found.messages {
+                *per_chat.entry(&m.chat_id).or_default() += 1;
+            }
+            per_chat.values().any(|n| *n >= FOUND_IN_CHAT_MAX)
+        }
+    };
+    let mut names = c.snap.with_untracked(Snapshot::mention_names);
+    let named = found.users.iter().filter(|u| u.has_name());
+    names
+        .ids
+        .extend(named.map(|u| (u.id.0.clone(), u.display_name.clone())));
+    names.with(|who| {
+        found
+            .messages
+            .retain(|m| forms.in_text(&mostik_core::markup::plain(&m.text, who)))
+    });
+    (found, partial)
 }
 
 /// Results from the part that succeeded stay visible, but only a complete answer is cached.
@@ -348,7 +388,7 @@ fn search_answer(
     query: String,
     filter: bridge::SearchFilter,
     org: Option<u64>,
-    found: bridge::FoundMessages,
+    (found, partial): (bridge::FoundMessages, bool),
     profiles: Result<Vec<UserProfile>, String>,
 ) -> Result<ops::Found, SearchFailure> {
     let bridge::FoundMessages { messages, users, error } = found;
@@ -381,6 +421,7 @@ fn search_answer(
         org,
         messages,
         people,
+        partial,
     })
 }
 
@@ -446,7 +487,8 @@ fn SearchResults(
         seq.set(n);
         // A filter alone is a search too: all the important messages. Not asked again when the
         // results open again on what was found.
-        if !c.live || (q.chars().count() < 2 && f.is_empty()) || remote.with_untracked(|r| r.answers(&q, &f, org)) {
+        let answered = remote.with_untracked(|r| r.answers(&q, &f, org) && !r.partial);
+        if !c.live || (q.chars().count() < 2 && f.is_empty()) || answered {
             loading.set(false);
             return;
         }
@@ -477,15 +519,15 @@ fn SearchResults(
                             false => Ok(vec![]),
                         }
                     };
-                    let messages = search_messages(&q, chats, org, f.clone());
+                    // Not after the words, the chat or the organization have changed, or the search has closed.
+                    let current = move || {
+                        seq.try_get_untracked() == Some(n)
+                            && c.current.with_untracked(|cur| *cur == chat)
+                            && super::org::search_org(c) == org
+                    };
+                    let messages = search_messages(c, &q, chats, org, f.clone(), current.clone());
                     let (found, people) = join(messages, people).await;
-                    let asked = (Some(n), chat, org);
-                    if (
-                        seq.try_get_untracked(),
-                        c.current.get_untracked(),
-                        super::org::search_org(c),
-                    ) != asked
-                    {
+                    if !current() {
                         return;
                     }
                     match search_answer(c.snap, q, f, org, found, people) {
@@ -510,13 +552,7 @@ fn SearchResults(
             |m: &Message| (!f.important || m.important) && f.sender.as_ref().is_none_or(|who| &m.author == who);
         // Not one deleted since, nor a reply of a thread whose parent was, nor one of a chat the
         // user is no longer in.
-        let gone = |s: &Snapshot, m: &Message| {
-            s.chat(&m.chat_id).is_none()
-                || c.deleted.with(|d| {
-                    d.contains(&(m.chat_id.clone(), m.ts))
-                        || m.thread_parent.is_some_and(|p| d.contains(&(m.chat_id.clone(), p)))
-                })
-        };
+        let gone = |s: &Snapshot, m: &Message| c.deleted.with(|d| gone(s, d, m));
         let list = c.snap.with(|s| {
             // Chats and people are found by name: not with a filter on.
             let by_name = f.is_empty();
@@ -738,16 +774,24 @@ mod tests {
                 error: Some("offline".into()),
                 ..Default::default()
             };
-            assert!(answer(offline, Ok(vec![])).unwrap_err().reason.contains("offline"));
+            assert!(
+                answer((offline, false), Ok(vec![]))
+                    .unwrap_err()
+                    .reason
+                    .contains("offline")
+            );
             let hit = bridge::FoundMessages {
                 messages: vec![snap.with(|s| s.messages[0].clone())],
                 ..Default::default()
             };
-            let partial = answer(hit, Err("busy".into())).unwrap_err();
+            let partial = answer((hit, false), Err("busy".into())).unwrap_err();
             assert!(partial.reason.contains("busy"));
             assert_eq!(partial.messages.len(), 1);
             let retried = answer(Default::default(), Ok(vec![])).unwrap();
-            assert!(retried.answers("hello", &Default::default(), None));
+            assert!(retried.answers("hello", &Default::default(), None) && !retried.partial);
+            // Other forms of the words, maybe more of them than came: shown, but asked for again.
+            let widened = answer((Default::default(), true), Ok(vec![])).unwrap();
+            assert!(widened.partial);
         });
     }
 

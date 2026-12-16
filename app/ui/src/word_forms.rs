@@ -1,27 +1,65 @@
 //! Messages found by other forms of the words asked for. Telemost takes the words of a search as they are
 //! written, only the last one by its start: «крокодила» does not find «крокодилов».
 
-/// What a word may end with, its other forms differing in it only: nouns and adjectives, then verbs, then
-/// English.
-const ENDINGS: [&[&str]; 3] = [
-    &[
-        "", "а", "е", "и", "й", "о", "у", "ы", "ь", "ю", "я", "ам", "ах", "ая", "ев", "ее", "ей", "ем", "ие", "ий",
-        "им", "их", "ию", "ия", "ов", "ое", "ой", "ом", "ою", "ую", "ые", "ый", "ым", "ых", "ью", "юю", "ям", "ях",
-        "яя", "ами", "его", "ему", "ием", "ими", "иях", "ого", "ому", "ыми", "ями", "иями",
-    ],
-    &[
-        "л", "ла", "ли", "ло", "ть", "ет", "ут", "ют", "ит", "ат", "ят", "ал", "ил", "ел", "ала", "али", "ать", "ила",
-        "или", "ить", "ела", "ели", "еть", "ешь", "ишь", "ите", "ете",
-    ],
-    &["s", "e", "es", "ed", "ing", "y", "ies"],
+/// What a word may end with, by kind: its other forms differ from it in an ending of the same kind. Nouns
+/// and adjectives; verbs, each ending also with «ся» or «сь»; English words as they are, with a silent
+/// «e», with a «y».
+const NOUNS: &[&str] = &[
+    "", "а", "е", "и", "й", "о", "у", "ы", "ь", "ю", "я", "ам", "ах", "ая", "ев", "ее", "ей", "ем", "ие", "ий", "им",
+    "их", "ию", "ия", "ов", "ое", "ой", "ом", "ою", "ую", "ые", "ый", "ым", "ых", "ью", "юю", "ям", "ях", "яя", "ами",
+    "его", "ему", "ием", "ими", "иях", "ого", "ому", "ыми", "ями", "иями",
+];
+const VERBS: &[&str] = &[
+    "л", "ла", "ли", "ло", "ть", "ет", "ут", "ют", "ит", "ат", "ят", "ал", "ил", "ел", "ала", "али", "ать", "ила",
+    "или", "ить", "ела", "ели", "еть", "ешь", "ишь", "ите", "ете",
+];
+const ENGLISH: [&[&str]; 3] = [
+    &["", "s", "es", "ed", "ing"],
+    &["e", "es", "ed", "ing"],
+    &["y", "ies", "ied", "ying"],
 ];
 
-fn ending(s: &str) -> bool {
-    ENDINGS.iter().any(|list| list.contains(&s))
+/// The kinds of ending above, one bit each.
+const NOUN: u8 = 1;
+const VERB: u8 = 2;
+const PLAIN: u8 = 4;
+
+/// The longest ending, in letters: a longer rest of a word is none.
+const ENDING_MAX: usize = 5;
+
+/// The kinds of ending `s` is one of; none when it is no ending.
+fn kinds(s: &str) -> u8 {
+    if s.chars().count() > ENDING_MAX {
+        return 0;
+    }
+    let mut kinds = 0;
+    if NOUNS.contains(&s) {
+        kinds |= NOUN;
+    }
+    let verb = ["ся", "сь"].iter().find_map(|r| s.strip_suffix(r)).unwrap_or(s);
+    if VERBS.contains(&verb) {
+        kinds |= VERB;
+    }
+    for (i, list) in ENGLISH.iter().enumerate() {
+        if list.contains(&s) {
+            kinds |= PLAIN << i;
+        }
+    }
+    kinds
 }
 
 /// The least that all forms of a word start with.
 const START: usize = 3;
+
+/// Whether `stem` with `rest` is an English word with the last letter of the stem doubled before
+/// «ing» or «ed»: «running» is «run».
+fn doubles(stem: &str, rest: &str) -> bool {
+    stem.chars().last().is_some_and(|last| {
+        last.is_ascii_alphabetic()
+            && !"aeiouy".contains(last)
+            && rest.strip_prefix(last).is_some_and(|e| matches!(e, "ing" | "ed"))
+    })
+}
 
 fn words(text: &str) -> Vec<String> {
     let folded = text.to_lowercase().replace('ё', "е");
@@ -29,34 +67,88 @@ fn words(text: &str) -> Vec<String> {
     words.map(str::to_owned).collect()
 }
 
-/// The places to split `word` at into a start and an ending, the longest ending first.
-fn splits(word: &str) -> impl Iterator<Item = usize> {
-    let from = word.char_indices().map(|(i, _)| i).chain([word.len()]);
-    from.skip(START).filter(|&i| ending(&word[i..]))
+/// A word asked for, and what its forms start with, each with the kinds of ending that may follow.
+struct Word {
+    whole: String,
+    stems: Vec<(String, u8)>,
 }
 
-fn same_word(a: &str, b: &str) -> bool {
-    a == b || splits(a).any(|i| b.strip_prefix(&a[..i]).is_some_and(ending))
+impl Word {
+    fn new(whole: String) -> Self {
+        let mut stems = Vec::new();
+        let at = whole.char_indices().map(|(i, _)| i).chain([whole.len()]);
+        for i in at.skip(START) {
+            let (stem, ending) = whole.split_at(i);
+            let kinds = kinds(ending);
+            if kinds == 0 {
+                continue;
+            }
+            // «running» is «run» with its last letter doubled.
+            if matches!(ending, "ing" | "ed")
+                && stem.len() > START
+                && stem.ends_with(|c: char| c.is_ascii_alphabetic())
+                && doubles(&stem[..stem.len() - 1], &whole[i - 1..])
+            {
+                stems.push((stem[..stem.len() - 1].to_owned(), PLAIN));
+            }
+            stems.push((stem.to_owned(), kinds));
+        }
+        Self { whole, stems }
+    }
+
+    /// The least that all its forms start with.
+    fn start(&self) -> Option<&str> {
+        self.stems.iter().map(|(s, _)| s.as_str()).min_by_key(|s| s.len())
+    }
+
+    /// Whether `word` is one of its forms.
+    fn is(&self, word: &str) -> bool {
+        word == self.whole
+            || self.stems.iter().any(|(stem, k)| {
+                word.strip_prefix(stem.as_str())
+                    .is_some_and(|rest| kinds(rest) & k != 0 || (k & PLAIN != 0 && doubles(stem, rest)))
+            })
+    }
 }
 
-/// What to ask for when nothing has been found by `query`: the start of its longest word. `None` when that
-/// would find the same.
-pub fn wider(query: &str) -> Option<String> {
-    let asked = words(query);
-    let starts = asked.iter().filter_map(|w| splits(w).next().map(|i| &w[..i]));
-    let longest = starts.max_by_key(|s| s.chars().count())?;
-    (asked != [longest]).then(|| longest.to_owned())
-}
+/// The words of a search, ready to be looked for in many texts.
+pub struct Forms(Vec<Word>);
 
-/// Whether `text` has every word of `query` in some form.
-pub fn has(text: &str, query: &str) -> bool {
-    let text = words(text);
-    words(query).iter().all(|w| text.iter().any(|t| same_word(w, t)))
+impl Forms {
+    pub fn new(query: &str) -> Self {
+        Self(words(query).into_iter().map(Word::new).collect())
+    }
+
+    /// What to ask for when nothing has been found by the query: the start of its longest word. `None`
+    /// when that would find the same.
+    pub fn wider(&self) -> Option<String> {
+        let longest = self
+            .0
+            .iter()
+            .filter_map(Word::start)
+            .max_by_key(|s| s.chars().count())?;
+        let same = matches!(&self.0[..], [only] if only.whole == longest);
+        (!same).then(|| longest.to_owned())
+    }
+
+    /// Whether `text` has every word of the query in some form.
+    pub fn in_text(&self, text: &str) -> bool {
+        let text = words(text);
+        self.0.iter().all(|w| text.iter().any(|t| w.is(t)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wider(query: &str) -> Option<String> {
+        Forms::new(query).wider()
+    }
+
+    fn has(text: &str, query: &str) -> bool {
+        Forms::new(query).in_text(text)
+    }
 
     #[test]
     fn a_word_is_found_by_its_other_forms() {
@@ -69,16 +161,24 @@ mod tests {
             ("деплоя", "депло", "Упал деплой"),
             ("зелёного", "зелен", "Зеленый крокодил"),
             ("stories", "stor", "One story"),
+            ("running", "run", "Run it again"),
+            ("договорились", "договор", "Надо договориться"),
+            ("stored", "stor", "The store is closed"),
         ] {
             assert_eq!(wider(query).as_deref(), Some(start), "{query}");
             assert!(has(text, query), "{query}");
         }
+        assert!(has("They run", "runs") && has("We are running", "we run"));
     }
 
     #[test]
     fn another_word_that_starts_the_same_is_not_one() {
         assert!(!has("Коллеги, привет", "Коля"));
         assert!(!has("Отправил письмо", "Коля письмо"));
+        // Endings of other kinds: a plural is no silent «e», a noun no verb.
+        assert!(!has("The store is closed", "stories"));
+        assert!(!has("Новый котёл", "коты"));
+        assert!(!has("Rune stones", "running"));
         // The server has looked by these as they are.
         assert_eq!(wider("крокод"), None);
         assert_eq!(wider("NU1301"), None);

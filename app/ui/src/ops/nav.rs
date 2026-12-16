@@ -34,6 +34,9 @@ pub struct Found {
     pub org: Option<u64>,
     pub messages: Vec<Message>,
     pub people: Vec<User>,
+    /// The messages are of other forms of the words, and more of them may be there than came: the
+    /// words are asked for again, not answered by these.
+    pub partial: bool,
 }
 
 impl Found {
