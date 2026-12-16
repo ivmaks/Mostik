@@ -40,7 +40,9 @@ pub use plugins::{
     take_outgoing, with_offer,
 };
 pub use session::{apply_boot, install_update, sign_out, subscribe};
-pub use sidebar::{change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star};
+pub use sidebar::{
+    add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
+};
 pub use snapshot::add_channel;
 pub use thread_check::check_thread;
 // Only the demo (`app::show_demo`) loads the followed threads from outside.

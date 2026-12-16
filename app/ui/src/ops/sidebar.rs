@@ -7,10 +7,20 @@ use mostik_core::*;
 
 use crate::app::Ctx;
 use crate::bridge;
+use crate::hidden::Kept;
 use crate::i18n::tr;
 
 use super::failed;
-use super::snapshot::sort_sections;
+use super::snapshot::{add_channel, sort_sections};
+
+/// Records a successful join. The join response has no last message time, so save the channel
+/// even if it is visible now. The next chat list may give it an older last message time.
+pub fn add_joined_channel(snap: RwSignal<Snapshot>, kept: RwSignal<Kept>, chat: Chat) -> ChatId {
+    let id = chat.id.clone();
+    snap.update(|s| add_channel(s, chat));
+    keep_in_sidebar(kept, id.clone());
+    id
+}
 
 /// Changes the sidebar sections of the current organization and writes them to Telemost, where
 /// they are chat folders. Shown at once; put back if Telemost refuses.
@@ -49,22 +59,25 @@ pub fn hide_chat(c: Ctx, id: ChatId) {
     let Some(last) = c.snap.with_untracked(|s| s.chat(&id).map(|ch| ch.last_ts)) else {
         return;
     };
-    if c.kept.with_untracked(|k| k.contains(&id)) {
-        c.kept.update(|k| {
-            k.remove(&id);
-        });
-    }
+    unkeep_in_sidebar(c.kept, &id);
     c.hidden.update(|h| {
         h.insert(id, last);
     });
 }
 
-/// A chat opened from "Find a conversation" stays in the sidebar whatever its filter, until it is
-/// hidden with "×".
-pub fn keep_in_sidebar(c: Ctx, id: ChatId) {
-    if !c.kept.with_untracked(|k| k.contains(&id)) {
-        c.kept.update(|k| {
+/// A kept chat passes the Active and Hide muted filters until it is muted or hidden with "×".
+pub fn keep_in_sidebar(kept: RwSignal<Kept>, id: ChatId) {
+    if !kept.with_untracked(|k| k.contains(&id)) {
+        kept.update(|k| {
             k.insert(id);
+        });
+    }
+}
+
+fn unkeep_in_sidebar(kept: RwSignal<Kept>, id: &ChatId) {
+    if kept.with_untracked(|k| k.contains(id)) {
+        kept.update(|k| {
+            k.remove(id);
         });
     }
 }
@@ -77,13 +90,21 @@ pub fn set_notify_level(c: Ctx, id: ChatId, level: NotifyLevel) {
         {
             return failed(c, tr().err_settings, e);
         }
-        c.snap.update(|s| {
-            if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == id) {
-                ch.set_notify_level(level);
-            }
-        });
+        apply_notify_level(c.snap, c.kept, &id, level);
         c.notice.set(Some(tr().notify_level_notice(level)));
     });
+}
+
+fn apply_notify_level(snap: RwSignal<Snapshot>, kept: RwSignal<Kept>, id: &ChatId, level: NotifyLevel) {
+    snap.update(|s| {
+        if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
+            ch.set_notify_level(level);
+        }
+    });
+    let (muted, _) = level.flags();
+    if muted {
+        unkeep_in_sidebar(kept, id);
+    }
 }
 
 pub fn is_starred(c: Ctx, id: &ChatId) -> bool {
@@ -156,4 +177,28 @@ pub(super) fn apply_starred(s: &mut Snapshot, starred: Vec<ChatId>) {
         );
     }
     sort_sections(s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muting_a_joined_channel_removes_its_saved_sidebar_mark() {
+        Owner::new().with(|| {
+            let snap = RwSignal::new(mostik_core::mock::demo(1_794_300_000_000_000));
+            let other = ChatId("other".into());
+            let kept = RwSignal::new(Kept::from([other.clone()]));
+            for level in [NotifyLevel::Mentions, NotifyLevel::Nothing] {
+                let channel = Chat::new(ChatId("joined".into()), ChatKind::Group { public: true });
+                let id = add_joined_channel(snap, kept, channel);
+                apply_notify_level(snap, kept, &id, NotifyLevel::All);
+                assert!(kept.with_untracked(|k| k.contains(&id)));
+
+                apply_notify_level(snap, kept, &id, level);
+                assert_eq!(snap.with_untracked(|s| s.chat(&id).unwrap().notify_level()), level);
+                assert_eq!(kept.get_untracked(), Kept::from([other.clone()]));
+            }
+        });
+    }
 }

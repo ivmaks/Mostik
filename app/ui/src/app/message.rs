@@ -286,10 +286,19 @@ pub(super) fn MessageRow(
     let reply_btn = (!in_thread && chat_id.has_threads()).then(|| {
         view! {
             <Show when=move || can(Right::WriteToThread)>
-                <button title=tr().reply_in_thread on:click=open_thread><Icon icon=I::Threads size=16/></button>
+                <button data-tip=tr().reply_in_thread aria-label=tr().reply_in_thread on:click=open_thread>
+                    <Icon icon=I::Threads size=16/>
+                </button>
             </Show>
         }
     });
+    let important_tip = move || {
+        if important.get() {
+            tr().unmark_important
+        } else {
+            tr().mark_important
+        }
+    };
     let picker_open = {
         let key = key.clone();
         Memo::new(move |_| c.picker.with(|p| p.as_ref() == Some(&key)))
@@ -357,21 +366,22 @@ pub(super) fn MessageRow(
             {(!detached).then(|| view! {
                 <div class="msg-actions">
                     <Show when=move || can(Right::SendReactions)>
-                        <button title=tr().reaction on:click={
+                        <button data-tip=tr().reaction aria-label=tr().reaction on:click={
                             let key = key.clone();
                             move |e| { c.picker_at.set(crate::emoji::anchor_of(&e)); c.picker.set(Some(key.clone())) }
                         }><Icon icon=I::SmilePlus size=16/></button>
                     </Show>
                     {reply_btn}
                     <Show when=move || can(Right::MarkAsImportant)>
-                        <button title=move || if important.get() { tr().unmark_important } else { tr().mark_important }
+                        <button data-tip=important_tip aria-label=important_tip
                             on:click=move |_| msg.with_untracked(|m| ops::toggle_important(c, m))>
                             <Icon icon=I::Bookmark size=16/>
                         </button>
                     </Show>
                     // "More" is the same menu as the right click, under the button; at the window edge it opens upwards.
                     // Pressing it keeps the text selected in the message, for "Quote selection".
-                    <button title=tr().more on:mousedown=|e: ev::MouseEvent| e.prevent_default() on:click=move |e: ev::MouseEvent| {
+                    <button data-tip=tr().more aria-label=tr().more
+                        on:mousedown=|e: ev::MouseEvent| e.prevent_default() on:click=move |e: ev::MouseEvent| {
                         c.picker.set(None);
                         let (x, y) = e
                             .current_target()

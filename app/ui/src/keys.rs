@@ -170,6 +170,9 @@ impl Action {
     /// goes by the letter the key stands for ([`is_key`]). Zoom goes by the character, so that it
     /// works where `=` is on another key.
     fn standard_pressed(self, e: &KeyboardEvent) -> bool {
+        if e.get_modifier_state("AltGraph") {
+            return false;
+        }
         let cmd = command(e) && !e.alt_key();
         let (key, code) = (e.key(), e.code());
         let on = |want: &str| is_key(&key, &code, want);
@@ -329,33 +332,33 @@ impl Shortcut {
             &e.key(),
             &e.code(),
             [e.ctrl_key(), e.alt_key(), e.shift_key(), e.meta_key()],
+            e.get_modifier_state("AltGraph"),
         )
     }
 
     /// Whether a key that types `key` in its place `code`, with Ctrl, Alt, Shift and Meta `held`
-    /// as given, is these keys.
-    fn matches_parts(&self, key: &str, code: &str, held: [bool; 4]) -> bool {
-        held == [self.ctrl, self.alt, self.shift, self.meta] && is_key(key, code, &self.code)
+    /// as given, is these keys. AltGr may also report Ctrl+Alt while typing a character.
+    fn matches_parts(&self, key: &str, code: &str, held: [bool; 4], alt_graph: bool) -> bool {
+        !alt_graph && held == [self.ctrl, self.alt, self.shift, self.meta] && is_key(key, code, &self.code)
     }
 
     /// Whether `e` is these keys by the key's place alone (see [`Shortcut::matches_place_parts`]).
     fn matches_place(&self, e: &KeyboardEvent) -> bool {
-        // AltGr comes as Ctrl+Alt on Windows: the sign it types (`{` on AltGr+7 in German) is not
-        // a shortcut on that key's place.
-        !e.get_modifier_state("AltGraph")
-            && self.matches_place_parts(
-                &e.key(),
-                &e.code(),
-                [e.ctrl_key(), e.alt_key(), e.shift_key(), e.meta_key()],
-            )
+        self.matches_place_parts(
+            &e.key(),
+            &e.code(),
+            [e.ctrl_key(), e.alt_key(), e.shift_key(), e.meta_key()],
+            e.get_modifier_state("AltGraph"),
+        )
     }
 
     /// Whether a key that types `key` in its place `code` is these keys by its place: a key with no
     /// letter set in one layout that types another sign in the layout now on, as `/` set in
     /// English is `.` in Russian, and Shift+2 (`@`) is `"` (#81). Never a key that types a Latin
     /// letter: that one goes by the letter, so a shortcut does not take copy or paste away (#75).
-    fn matches_place_parts(&self, key: &str, code: &str, held: [bool; 4]) -> bool {
-        held == [self.ctrl, self.alt, self.shift, self.meta]
+    fn matches_place_parts(&self, key: &str, code: &str, held: [bool; 4], alt_graph: bool) -> bool {
+        !alt_graph
+            && held == [self.ctrl, self.alt, self.shift, self.meta]
             && code == self.code
             && !self.code.starts_with("Key")
             && letter(key, code).is_none()
@@ -551,14 +554,23 @@ fn check_on(
     let edit_key = matches!(new.code.as_str(), "KeyA" | "KeyC" | "KeyV" | "KeyX" | "KeyZ" | "KeyY");
     let mac_menu = mac && new.meta && matches!(new.code.as_str(), "KeyQ" | "KeyW" | "KeyH" | "KeyM");
     let fixed_key = matches!(new.code.as_str(), "Enter" | "NumpadEnter" | "Escape" | "Tab");
-    if (command && !new.alt && edit_key) || mac_menu || fixed_key {
+    let alt_gr_letter = new.ctrl && new.alt && place_letter(&new.code).is_some();
+    let close_window = new.alt && new.code == "F4";
+    if (command && !new.alt && edit_key) || mac_menu || fixed_key || alt_gr_letter || close_window {
         return Err(Refusal::System);
     }
+    let text_navigation = (new.ctrl && !new.alt || mac && (new.meta || new.alt))
+        && matches!(
+            new.code.as_str(),
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" | "Backspace" | "Delete"
+        );
     match Action::ALL
         .into_iter()
         .find(|&other| other != action && keys_of(custom, other, mac, linux).contains(new))
     {
         Some(other) => Err(Refusal::Taken(other)),
+        // The standard Mac history aliases already leave these keys to text fields.
+        None if text_navigation && !action.standard(mac, linux).contains(new) => Err(Refusal::System),
         None => Ok(()),
     }
 }
@@ -762,6 +774,55 @@ mod tests {
     }
 
     #[test]
+    fn new_keys_leave_text_editing_and_window_closing_to_the_system() {
+        let none = BTreeMap::new();
+        let check = |spec, mac, linux| check_on(&keys(spec), Action::Search, &none, mac, linux);
+        for (mac, linux) in [(false, false), (false, true), (true, false)] {
+            for spec in [
+                "Ctrl+Alt+KeyA",
+                "Ctrl+Alt+Shift+KeyZ",
+                "Ctrl+ArrowLeft",
+                "Ctrl+Shift+ArrowRight",
+                "Ctrl+ArrowUp",
+                "Ctrl+ArrowDown",
+                "Ctrl+Home",
+                "Ctrl+Shift+End",
+                "Ctrl+Backspace",
+                "Ctrl+Delete",
+                "Alt+F4",
+            ] {
+                assert_eq!(check(spec, mac, linux), Err(Refusal::System), "{spec}");
+            }
+            assert_eq!(check("Ctrl+Alt+Digit0", mac, linux), Ok(()));
+        }
+        for spec in ["Meta+ArrowLeft", "Meta+Shift+ArrowRight", "Alt+Backspace", "Alt+Delete"] {
+            assert_eq!(check(spec, true, false), Err(Refusal::System), "{spec}");
+        }
+        assert_eq!(
+            check_on(&keys("Alt+ArrowLeft"), Action::Back, &none, true, false),
+            Ok(())
+        );
+        let custom = BTreeMap::from([(Action::Back.id().to_owned(), "F6".to_owned())]);
+        assert_eq!(
+            check_on(&keys("Alt+ArrowLeft"), Action::Search, &custom, true, false),
+            Err(Refusal::System)
+        );
+    }
+
+    #[test]
+    fn saved_shortcuts_leave_alt_gr_characters_to_the_layout() {
+        let ctrl_alt = [true, true, false, false];
+        let letter = keys("Ctrl+Alt+KeyA");
+        assert!(letter.matches_parts("a", "KeyA", ctrl_alt, false));
+        assert!(!letter.matches_parts("ą", "KeyA", ctrl_alt, true));
+
+        let digit = keys("Ctrl+Alt+Digit7");
+        assert!(digit.matches_place_parts("{", "Digit7", ctrl_alt, false));
+        assert!(!digit.matches_place_parts("{", "Digit7", ctrl_alt, true));
+        assert!(!keys("Ctrl+Alt+BracketLeft").matches_parts("{", "Digit7", ctrl_alt, true));
+    }
+
+    #[test]
     fn standard_keys_come_back_only_when_free() {
         let mut custom = BTreeMap::new();
         assign_on(&mut custom, Action::Search, &keys("Ctrl+KeyJ"), false, true);
@@ -811,13 +872,13 @@ mod tests {
         let bold = keys("Ctrl+KeyB");
         let italic = keys("Ctrl+KeyI");
         // Dvorak: C on `KeyI`, X on `KeyB`, I on `KeyG`, B on `KeyN`.
-        assert!(!italic.matches_parts("c", "KeyI", ctrl));
-        assert!(!bold.matches_parts("x", "KeyB", ctrl));
-        assert!(italic.matches_parts("i", "KeyG", ctrl));
-        assert!(bold.matches_parts("b", "KeyN", ctrl));
+        assert!(!italic.matches_parts("c", "KeyI", ctrl, false));
+        assert!(!bold.matches_parts("x", "KeyB", ctrl, false));
+        assert!(italic.matches_parts("i", "KeyG", ctrl, false));
+        assert!(bold.matches_parts("b", "KeyN", ctrl, false));
         // Russian: by the key's place.
-        assert!(italic.matches_parts("ш", "KeyI", ctrl));
-        assert!(!italic.matches_parts("i", "KeyI", [true, false, true, false]));
+        assert!(italic.matches_parts("ш", "KeyI", ctrl, false));
+        assert!(!italic.matches_parts("i", "KeyI", [true, false, true, false], false));
         // A sign by the sign: on Dvorak `,` is where QWERTY has W, and the key there types W.
         assert!(!is_key("w", "Comma", "Comma"));
         assert!(is_key("w", "Comma", "KeyW"));
@@ -829,8 +890,8 @@ mod tests {
         // So on Dvorak Ctrl+W, saved for Search, leaves Preferences on Ctrl+, where `,` is.
         let none = BTreeMap::new();
         let preferences = keys_of(&none, Action::Preferences, false, true);
-        assert!(!preferences.iter().any(|k| k.matches_parts("w", "Comma", ctrl)));
-        assert!(preferences.iter().any(|k| k.matches_parts(",", "KeyW", ctrl)));
+        assert!(!preferences.iter().any(|k| k.matches_parts("w", "Comma", ctrl, false)));
+        assert!(preferences.iter().any(|k| k.matches_parts(",", "KeyW", ctrl, false)));
         let search = keys(&format!("Ctrl+{}", shortcut_code("w", "Comma")));
         assert_eq!(check_on(&search, Action::Search, &none, false, true), Ok(()));
     }
@@ -845,18 +906,18 @@ mod tests {
         assert_eq!(shortcut_code("@", "Digit2"), "Digit2");
         assert_eq!(shortcut_code("\"", "Digit2"), "Quote");
         let two = keys("Ctrl+Shift+Digit2");
-        assert!(!two.matches_parts("\"", "Digit2", ctrl_shift));
-        assert!(two.matches_place_parts("\"", "Digit2", ctrl_shift));
-        assert!(keys("Ctrl+Shift+Digit7").matches_place_parts("?", "Digit7", ctrl_shift));
+        assert!(!two.matches_parts("\"", "Digit2", ctrl_shift, false));
+        assert!(two.matches_place_parts("\"", "Digit2", ctrl_shift, false));
+        assert!(keys("Ctrl+Shift+Digit7").matches_place_parts("?", "Digit7", ctrl_shift, false));
         // `/` set in English is the key that types `.` in Russian: by its place, as a fallback.
         let slash = keys("Ctrl+Slash");
-        assert!(!slash.matches_parts(".", "Slash", ctrl));
-        assert!(slash.matches_place_parts(".", "Slash", ctrl));
-        assert!(!slash.matches_place_parts(".", "Slash", ctrl_shift));
+        assert!(!slash.matches_parts(".", "Slash", ctrl, false));
+        assert!(slash.matches_place_parts(".", "Slash", ctrl, false));
+        assert!(!slash.matches_place_parts(".", "Slash", ctrl_shift, false));
         // Never a key that types a Latin letter: Ctrl+Q set where QWERTY has it is not Ctrl+' on
         // Dvorak, nor Ctrl+, set on QWERTY the W of Dvorak's `,` place.
-        assert!(!keys("Ctrl+KeyQ").matches_place_parts("'", "KeyQ", ctrl));
-        assert!(!keys("Ctrl+Comma").matches_place_parts("w", "Comma", ctrl));
+        assert!(!keys("Ctrl+KeyQ").matches_place_parts("'", "KeyQ", ctrl, false));
+        assert!(!keys("Ctrl+Comma").matches_place_parts("w", "Comma", ctrl, false));
     }
 
     /// New keys are saved by the letter, so they are written as the key is labelled and cannot take
@@ -876,14 +937,14 @@ mod tests {
         assert_eq!(shortcut_code("/", "NumpadDivide"), "NumpadDivide");
         assert_eq!(shortcut_code("-", "NumpadSubtract"), "NumpadSubtract");
         assert_eq!(shortcut_code(",", "NumpadDecimal"), "NumpadDecimal");
-        assert!(keys("Alt+NumpadDivide").matches_parts("/", "NumpadDivide", [false, true, false, false]));
+        assert!(keys("Alt+NumpadDivide").matches_parts("/", "NumpadDivide", [false, true, false, false], false));
         assert_eq!(shortcut_code("б", "Comma"), "Comma");
         assert_eq!(shortcut_code("F5", "F5"), "F5");
         // Saved and pressed the same way, they match again.
         let ctrl = [true, false, false, false];
         for (key, code) in [("w", "Comma"), (",", "KeyW"), ("c", "KeyI"), ("ш", "KeyI")] {
             let saved = keys(&format!("Ctrl+{}", shortcut_code(key, code)));
-            assert!(saved.matches_parts(key, code, ctrl), "{key} {code}");
+            assert!(saved.matches_parts(key, code, ctrl, false), "{key} {code}");
         }
         // Dvorak Ctrl+C is copy.
         let none = BTreeMap::new();

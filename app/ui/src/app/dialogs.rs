@@ -193,8 +193,7 @@ pub(super) fn BrowseChannelsDialog() -> impl IntoView {
             spawn_local(async move {
                 match bridge::join_chat(&id.0).await {
                     Ok(chat) => {
-                        let cid = chat.id.clone();
-                        c.snap.update(|s| ops::add_channel(s, chat));
+                        let cid = ops::add_joined_channel(c.snap, c.kept, chat);
                         close();
                         ops::open_chat(c, cid);
                     }

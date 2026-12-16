@@ -113,29 +113,46 @@ pub(super) fn Sidebar() -> impl IntoView {
     }
 }
 
+/// Enter can open an existing chat or start a direct chat with a person. Joining a channel
+/// takes an explicit activation of the Join button.
+fn search_enter_target<T>(rows: impl IntoIterator<Item = (T, bool, bool)>) -> Option<T> {
+    rows.into_iter()
+        .find_map(|(row, own_chat, person)| (own_chat || person).then_some(row))
+}
+
 /// "Find a conversation", as in Slack: filters the sidebar sections by conversation name.
-/// Enter opens the first one found, the down arrow goes to it, Escape clears the field.
+/// The down arrow focuses the first result and Escape clears the field.
 #[component]
 fn SidebarFind() -> impl IntoView {
+    const ROWS: &str = ".sb-scroll .sb-row[data-chat], .sb-scroll .found-elsewhere .sb-row";
     let c = ctx();
     let field = NodeRef::<html::Input>::new();
-    let first_row = || {
-        document()
-            .query_selector(".sb-scroll .sb-row[data-chat], .sb-scroll .found-elsewhere .sb-row")
-            .ok()
-            .flatten()
-            .and_then(|el| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok())
-    };
+    let as_row = |node| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(node).ok();
     let keydown = move |e: ev::KeyboardEvent| match e.key().as_str() {
         "Enter" => {
             e.prevent_default();
-            if let Some(row) = first_row() {
+            let Ok(rows) = document().query_selector_all(ROWS) else {
+                return;
+            };
+            let targets = (0..rows.length())
+                .filter_map(|i| rows.item(i).and_then(as_row))
+                .map(|row| {
+                    let (own_chat, person) = (row.has_attribute("data-chat"), row.has_attribute("data-person"));
+                    (row, own_chat, person)
+                });
+            if let Some(row) = search_enter_target(targets) {
                 row.click();
             }
         }
         "ArrowDown" => {
             e.prevent_default();
-            if let Some(row) = first_row() {
+            if let Some(row) = document()
+                .query_selector(ROWS)
+                .ok()
+                .flatten()
+                .map(Into::into)
+                .and_then(as_row)
+            {
                 let _ = row.focus();
             }
         }
@@ -264,10 +281,8 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
         leptos::task::spawn_local(async move {
             match bridge::join_chat(&id.0).await {
                 Ok(chat) => {
-                    let id = chat.id.clone();
-                    c.snap.update(|s| ops::add_channel(s, chat));
+                    let id = ops::add_joined_channel(c.snap, c.kept, chat);
                     c.sb_query.set(String::new());
-                    keep_found(c, &id);
                     ops::open_chat(c, id);
                 }
                 Err(e) => ops::failed(c, tr().err_join, e),
@@ -314,7 +329,7 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
                     let title = u.title.clone().unwrap_or_default();
                     let name = u.display_name.clone();
                     view! {
-                        <button class="sb-row" title=title on:click=move |_| {
+                        <button class="sb-row" data-person="" title=title on:click=move |_| {
                             c.sb_query.set(String::new());
                             ops::message_user(c, id.clone());
                         }>
@@ -820,7 +835,7 @@ fn keep_found(c: Ctx, id: &ChatId) {
             .is_some_and(|ch| keeps_found(ch, filter, hide_muted, now, has_draft))
     });
     if keep {
-        ops::keep_in_sidebar(c, id.clone());
+        ops::keep_in_sidebar(c.kept, id.clone());
     }
 }
 
@@ -840,10 +855,11 @@ fn keeps_found(ch: &Chat, filter: SidebarFilter, hide_muted: bool, now: Timestam
 /// A conversation without new messages for longer than this is inactive ("Active only" in Slack).
 const INACTIVE_AFTER_MCS: Timestamp = 30 * 24 * 3600 * 1_000_000;
 
-/// Whether to show a conversation in the sidebar with the selected filter. Mentions are always visible,
-/// as are conversations with a draft; a last message time of 0 means "unknown" and the conversation is not hidden.
-/// A conversation `kept` from "Find a conversation" passes "Active" and "Hide muted", not "Unreads"
-/// and "Mentions": those show what needs reading.
+/// Whether to show a conversation in the sidebar with the selected filter. Mentions are always
+/// visible. Active includes chats with drafts or no known last message time, so an empty joined
+/// channel stays visible after a restart.
+/// A kept conversation passes "Active" and "Hide muted". "Unreads" and "Mentions" still show
+/// what needs reading.
 fn shown_in_sidebar(
     ch: &Chat,
     filter: SidebarFilter,
@@ -1117,6 +1133,50 @@ fn PluginChats() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_opens_the_first_chat_or_person_and_skips_unjoined_channels() {
+        let chat = ("chat", true, false);
+        let person = ("person", false, true);
+        let unjoined = ("unjoined channel", false, false);
+        assert_eq!(search_enter_target([chat, unjoined, person]), Some("chat"));
+        assert_eq!(search_enter_target([unjoined, person]), Some("person"));
+        assert_eq!(search_enter_target([unjoined]), None);
+    }
+
+    #[test]
+    fn joining_keeps_a_channel_that_is_inactive_after_restart() {
+        Owner::new().with(|| {
+            let snap = RwSignal::new(super::super::state::empty_snapshot());
+            let kept = RwSignal::new(hidden::Kept::new());
+            let channel = Chat::new(ChatId("joined".into()), ChatKind::Group { public: true });
+            let id = ops::add_joined_channel(snap, kept, channel);
+            let mut channel = snap.with_untracked(|s| s.chat(&id).unwrap().clone());
+            assert_eq!(channel.last_ts, 0);
+            assert!(kept.with_untracked(|k| k.contains(&id)));
+
+            // After restart the chat list supplies the channel's actual last message time.
+            channel.last_ts = 1;
+            let now = INACTIVE_AFTER_MCS + 2;
+            let active = |kept| shown_in_sidebar(&channel, SidebarFilter::Active, false, now, false, kept);
+            assert!(!active(false));
+            assert!(active(kept.with_untracked(|k| k.contains(&id))));
+        });
+    }
+
+    #[test]
+    fn an_empty_joined_channel_is_visible_without_session_state() {
+        let channel = Chat::new(ChatId("joined".into()), ChatKind::Group { public: true });
+        let now = 100 * INACTIVE_AFTER_MCS;
+        assert_eq!(channel.last_ts, 0);
+        for filter in [SidebarFilter::All, SidebarFilter::Active] {
+            assert!(shown_in_sidebar(&channel, filter, true, now, false, false));
+            assert!(!keeps_found(&channel, filter, true, now, false));
+        }
+        for filter in [SidebarFilter::Unreads, SidebarFilter::Mentions] {
+            assert!(!shown_in_sidebar(&channel, filter, false, now, false, false));
+        }
+    }
 
     #[test]
     fn a_found_chat_passes_only_active_and_hide_muted() {

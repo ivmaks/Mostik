@@ -749,8 +749,8 @@ fn ShortcutKeys(
         let Some(new) = keys::Shortcut::of(&e) else {
             return;
         };
-        // Undo and redo stay the message field's, also with modifiers `check` does not count (⌃⌘Z).
-        if crate::compose::undo_shortcut(&e).is_some() {
+        // AltGr types text. Undo and redo stay the message field's, even with extra modifiers (⌃⌘Z).
+        if e.get_modifier_state("AltGraph") || crate::compose::undo_shortcut(&e).is_some() {
             return refused.set(Some((action, keys::Refusal::System.text())));
         }
         match c.settings.with_untracked(|s| keys::check(&new, action, &s.shortcuts)) {
