@@ -2,16 +2,16 @@
 //! written, only the last one by its start: «крокодила» does not find «крокодилов».
 
 /// What a word may end with, by kind: its other forms differ from it in an ending of the same kind. Nouns
-/// and adjectives; verbs, each ending also with «ся» or «сь»; English words as they are, with a silent
-/// «e», with a «y».
+/// and adjectives; verbs, each ending also with «ся» or «сь» («пишу» and «работаю» share theirs with
+/// nouns); English words as they are, with a silent «e», with a «y».
 const NOUNS: &[&str] = &[
     "", "а", "е", "и", "й", "о", "у", "ы", "ь", "ю", "я", "ам", "ах", "ая", "ев", "ее", "ей", "ем", "ие", "ий", "им",
     "их", "ию", "ия", "ов", "ое", "ой", "ом", "ою", "ую", "ые", "ый", "ым", "ых", "ью", "юю", "ям", "ях", "яя", "ами",
     "его", "ему", "ием", "ими", "иях", "ого", "ому", "ыми", "ями", "иями",
 ];
 const VERBS: &[&str] = &[
-    "л", "ла", "ли", "ло", "ть", "ет", "ут", "ют", "ит", "ат", "ят", "ал", "ил", "ел", "ала", "али", "ать", "ила",
-    "или", "ить", "ела", "ели", "еть", "ешь", "ишь", "ите", "ете",
+    "у", "ю", "л", "ла", "ли", "ло", "ть", "ет", "ут", "ют", "ит", "ат", "ят", "ал", "ил", "ел", "ала", "али", "ать",
+    "ила", "или", "ить", "ела", "ели", "еть", "ешь", "ишь", "ите", "ете", "ем", "им",
 ];
 const ENGLISH: [&[&str]; 3] = [
     &["", "s", "es", "ed", "ing"],
@@ -27,9 +27,10 @@ const PLAIN: u8 = 4;
 /// The longest ending, in letters: a longer rest of a word is none.
 const ENDING_MAX: usize = 5;
 
-/// The kinds of ending `s` is one of; none when it is no ending.
+/// The kinds of ending `s` is one of; none when it is no ending. Its cost does not grow with a long
+/// `s`: a long pasted word is split at every letter.
 fn kinds(s: &str) -> u8 {
-    if s.chars().count() > ENDING_MAX {
+    if s.chars().nth(ENDING_MAX).is_some() {
         return 0;
     }
     let mut kinds = 0;
@@ -164,6 +165,11 @@ mod tests {
             ("running", "run", "Run it again"),
             ("договорились", "договор", "Надо договориться"),
             ("stored", "stor", "The store is closed"),
+            ("пишет", "пиш", "Я пишу отчёт"),
+            ("работает", "работа", "Я работаю дома"),
+            ("пишу", "пиш", "Он пишет отчёт"),
+            ("работаю", "работа", "Она работает дома"),
+            ("делаем", "дела", "Кто делает отчёт"),
         ] {
             assert_eq!(wider(query).as_deref(), Some(start), "{query}");
             assert!(has(text, query), "{query}");
@@ -184,5 +190,14 @@ mod tests {
         assert_eq!(wider("NU1301"), None);
         assert_eq!(wider("да"), None);
         assert_eq!(wider("!"), None);
+    }
+
+    /// A long pasted word is no slower to look for than its length: each split looks at a few letters.
+    #[test]
+    fn a_long_word_is_split_in_linear_time() {
+        let long = "a1".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert!(has(&long, &long) && !has("a1", &long));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
