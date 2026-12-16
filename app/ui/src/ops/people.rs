@@ -151,6 +151,23 @@ fn note_polled(last: &mut std::collections::HashMap<UserId, f64>, list: &[Presen
     }
 }
 
+/// Shows online those of `ids` whose last heartbeat, as `last` remembers it, is fresh `now`: a poll
+/// that heard them before they came into the snapshot (with a new direct chat) had no one to show.
+fn recall_heartbeats(
+    s: &mut Snapshot,
+    last: &std::collections::HashMap<UserId, f64>,
+    ids: &[UserId],
+    now: f64,
+) -> bool {
+    let mut changed = false;
+    for id in ids {
+        if *id != s.me && last.get(id).is_some_and(|t| now - t < ONLINE_WINDOW_MS) {
+            changed |= set_online(s, id);
+        }
+    }
+    changed
+}
+
 /// The people the polls of presence ask about. A poll asks one request after another; a person shown
 /// meanwhile is asked about at once if no request has gone for them yet.
 #[derive(Default)]
@@ -406,6 +423,13 @@ pub fn watch_new_people(c: Ctx) {
         let (peers, profile): (Vec<UserId>, _) = c.snap.with_untracked(|s| {
             let known = |id: &UserId| s.user(id).is_some();
             (peers.into_iter().filter(known).collect(), profile.filter(known))
+        });
+        // A poll may have heard them before they were in the snapshot: it had no one to show online.
+        let now = js_sys::Date::now();
+        let shown: Vec<UserId> = peers.iter().chain(&profile).cloned().collect();
+        LAST_HEARTBEAT.with_borrow(|last| {
+            c.snap
+                .try_maybe_update(|s| (recall_heartbeats(s, last, &shown, now), ()))
         });
         let new = POLLS.with_borrow_mut(|p| p.now(peers, profile));
         if !new.is_empty() {
@@ -789,6 +813,30 @@ mod tests {
         let old = number;
         polls.begin(vec![id(1)]);
         assert!(polls.next(old).is_empty());
+    }
+
+    /// A person a poll heard before they came into the snapshot, as the peer of a direct chat opened
+    /// since, shows online at once; one heard too long ago does not.
+    #[test]
+    fn a_person_heard_before_they_came_in_shows_online() {
+        let mut s = mostik_core::mock::demo(0);
+        let person = s.users.iter().find(|u| u.id != s.me).unwrap().clone();
+        let (ben, old) = (UserId("ben".into()), UserId("old".into()));
+        let now = 1_000_000.0;
+        let last =
+            std::collections::HashMap::from([(ben.clone(), now - 60_000.0), (old.clone(), now - ONLINE_WINDOW_MS)]);
+        assert!(!recall_heartbeats(&mut s, &last, std::slice::from_ref(&ben), now));
+        for id in [&ben, &old] {
+            s.learn_users(vec![User {
+                id: id.clone(),
+                presence: Presence::Offline,
+                ..person.clone()
+            }]);
+        }
+        assert!(recall_heartbeats(&mut s, &last, &[ben.clone(), old.clone()], now));
+        assert_eq!(s.user(&ben).unwrap().presence, Presence::Online);
+        assert_eq!(s.user(&old).unwrap().presence, Presence::Offline);
+        assert!(!recall_heartbeats(&mut s, &last, std::slice::from_ref(&ben), now));
     }
 
     /// A pause that ended here is newer than a poll asked before it ended: the poll that answers after
