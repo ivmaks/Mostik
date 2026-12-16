@@ -190,6 +190,13 @@ impl ThreadPages {
         (latest.from > 0).then_some(Page::Before(latest.from))
     }
 
+    /// The page after the stretch with time `ts` in it, toward the present: none when it goes on to
+    /// the present, or `ts` is in none.
+    pub(super) fn after(&self, ts: Timestamp) -> Option<Page> {
+        let stretch = self.stretches.iter().find(|s| s.holds(ts))?;
+        (stretch.to < Timestamp::MAX).then_some(Page::After(stretch.to))
+    }
+
     /// Whether replies are missing at end `end` of those shown.
     pub fn more(&self, end: End) -> bool {
         self.next(end).is_some()
