@@ -98,7 +98,10 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
         || reading(c, &m.chat_id)
             && c.snap
                 .with_untracked(|s| s.chat(&m.chat_id).is_none_or(|ch| ch.unread == 0));
-    if c.live && read_on_open && seen && (m.thread_parent.is_none() || viewing_reply) {
+    // Not before the latest page of the chat has come over this connection: Telemost would hear that
+    // what is missing above this message is read too (see `read_feed`).
+    let loaded = super::chats::history_loaded(&m.chat_id);
+    if c.live && read_on_open && seen && (m.thread_parent.is_none() && loaded || viewing_reply) {
         mark_read(c, m.chat_id);
     }
 }

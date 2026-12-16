@@ -27,9 +27,9 @@ use crate::bridge;
 
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
-    Front, front, front_changed, history_loaded, history_start, jump_pending, jump_thread, jump_to_message, last_jump,
-    leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end, recount_soon, resume_feed,
-    stop_older, take_renewed,
+    Front, drop_resume, front, front_changed, history_loaded, history_start, jump_pending, jump_thread,
+    jump_to_message, last_jump, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end,
+    recount_soon, resume_feed, stop_older, take_renewed,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
@@ -40,8 +40,8 @@ pub use messages::{
 };
 pub use nav::{
     Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
-    keep_search, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot, unmeasured,
-    visible_thread,
+    keep_search, keep_short_of_end, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot,
+    unmeasured, visible_thread,
 };
 pub use people::{
     PRESENCE_EVERY, StatusChange, expire_presence, message_user, open_profile, refresh_me, refresh_presence,

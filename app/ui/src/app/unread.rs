@@ -86,6 +86,7 @@ fn aim(feed: &FeedKey, mark: Option<Mark>, seen: Option<&Seen>, list: &[Message]
         ts: s.newest.1,
         count: list.iter().filter(|m| m.seq_no > s.newest.0 && m.author != *me).count() as u32,
         read: false,
+        upto: 0,
         seen: false,
     };
     match mark {
@@ -123,14 +124,31 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
                 return None;
             }
             let me = c.snap.with_untracked(|s| s.me.clone());
-            let see = || {
-                if let Some(newest) = newest() {
-                    seen.set_value(Some(Seen {
+            let at_end = part.latest && el.scroll_height() - el.scroll_top() - el.client_height() < 2;
+            // Seen up to the message `upto` (the newest one with none), or further down before.
+            let see = |upto: Option<(u64, Timestamp)>| {
+                let Some(upto) = upto.or_else(newest) else { return };
+                let mark = mark.map(|m| m.seq);
+                seen.update_value(|s| {
+                    let further = s
+                        .as_ref()
+                        .filter(|s| s.feed == feed && s.mark == mark)
+                        .map(|s| s.newest);
+                    *s = Some(Seen {
                         feed: feed.clone(),
-                        mark: mark.map(|m| m.seq),
-                        newest,
-                    }));
+                        mark,
+                        newest: further.map_or(upto, |further| further.max(upto)),
+                    });
+                });
+            };
+            // What the user has got to: all at the bottom, else down to the last message in view.
+            let reached = || {
+                if at_end {
+                    return newest();
                 }
+                let ts = super::feed::bottom_row(&el)?;
+                new.messages
+                    .with_untracked(|list| list.iter().filter(|m| m.ts <= ts).map(|m| (m.seq_no, m.ts)).max())
             };
             let to = seen.with_value(|s| {
                 new.messages
@@ -139,7 +157,7 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
             let Some(to) = to else {
                 // Opened with nothing new: what comes from now on is.
                 if part.latest {
-                    see();
+                    see(None);
                 }
                 return None;
             };
@@ -158,10 +176,9 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
                 First::Away if super::feed::top_row(&el)?.0 <= to.ts => Some(Side::Below),
                 First::Away => Some(Side::Above),
             };
-            let at_end = part.latest && el.scroll_height() - el.scroll_top() - el.client_height() < 2;
             // In a window without the focus nothing is seen: it may be behind another one.
             if (side == Some(Side::In) || caught_up && at_end) && ops::in_sight() {
-                see();
+                see(reached());
                 if mark.is_some_and(|mark| mark.read) {
                     ops::see_new(c, &feed);
                 }
@@ -298,6 +315,8 @@ pub(super) fn MoreUnreads(list: NodeRef<html::Div>, body: NodeRef<html::Div>, mo
         c.settings.track();
         c.view.track();
         c.current.track();
+        // The rows of another organization.
+        c.org_now.track();
         request_animation_frame(look);
     });
     super::views::on_resize(list, body, look);
@@ -365,6 +384,7 @@ mod tests {
             ts: 10,
             count: 3,
             read: true,
+            upto: 0,
             seen: false,
         };
         let seen = |mark, newest: u64| Seen {

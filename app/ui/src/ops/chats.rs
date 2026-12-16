@@ -892,16 +892,37 @@ pub fn resume_feed(c: Ctx, id: ChatId, ts: Timestamp, offset: f64) {
         return;
     }
     let token = super::dates::begin(c);
+    RESUMING.set(Some(token));
     spawn_local(async move {
         // Deleted meanwhile, the next message the page has.
-        match super::dates::open_near(c, &id, ts, token).await {
-            Some(at) => c.place.set(Some((id, ListPlace::At(at, offset)))),
-            None if super::dates::going(token) && c.current.with_untracked(|cur| *cur == id) => {
+        let at = super::dates::open_near(c, &id, ts, token).await;
+        if RESUMING.get() == Some(token) {
+            RESUMING.set(None);
+        }
+        match at {
+            Ok(Some(at)) => c.place.set(Some((id, ListPlace::At(at, offset)))),
+            Ok(None) if super::dates::going(token) && c.current.with_untracked(|cur| *cur == id) => {
                 c.place.set(Some((id, ListPlace::Bottom)));
             }
-            None => {}
+            // Failed: the place stays, to be asked for again as the user comes back to the chat. The
+            // bottom would be read with all that is unread between.
+            _ => {}
         }
     });
+}
+
+thread_local! {
+    /// The page asked for by [`resume_feed`], by the token of its jump.
+    static RESUMING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The user scrolls the feed before the page of the place left came: that place is not gone to.
+pub fn drop_resume(c: Ctx) {
+    if let Some(token) = RESUMING.take()
+        && super::dates::going(token)
+    {
+        super::dates::drop_jump(c);
+    }
 }
 
 /// Whether the feed of chat `chat` has its message `ts`.
@@ -952,7 +973,9 @@ fn reads_on_sight(c: Ctx) -> bool {
 /// The open chat is read, if its messages are in front of the user.
 fn read_feed(c: Ctx) {
     let id = c.current.get_untracked();
-    if !reading(c, &id) {
+    // Till the latest page has come over this connection, the feed may miss what is between the messages
+    // shown and the latest one (after a reconnection): the page reads it as it comes ([`apply_latest`]).
+    if !reading(c, &id) || c.live && !history_loaded(&id) {
         return;
     }
     // Taken only now: a chat under a page keeps it for when it is back in front.

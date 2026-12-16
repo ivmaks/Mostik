@@ -8,6 +8,8 @@ use leptos::task::spawn_local;
 use mostik_core::*;
 
 use crate::app::{Ctx, ListPlace};
+use crate::bridge::Page;
+use crate::i18n::tr;
 
 use super::threads::Thread;
 
@@ -27,6 +29,9 @@ pub struct Mark {
     pub count: u32,
     /// The messages have been read since: the line stays till the user leaves or scrolls past it.
     pub read: bool,
+    /// The number of the latest message as they were read: what the user writes after that is an
+    /// answer to them.
+    pub upto: u64,
     /// The user has had the line of those read in view.
     pub seen: bool,
 }
@@ -62,7 +67,7 @@ impl First {
 pub fn first_new(list: &[Message], me: &UserId, mark: Mark, part: Part) -> First {
     let loaded = || list.iter().filter(|m| m.ts >= part.start);
     let new = || loaded().filter(|m| m.seq_no > mark.seq);
-    if mark.read && new().any(|m| m.author == *me) {
+    if mark.read && new().any(|m| m.author == *me && m.seq_no > mark.upto) {
         return First::Gone;
     }
     let Some(first) = new().find(|m| m.author != *me) else {
@@ -77,23 +82,27 @@ pub fn first_new(list: &[Message], me: &UserId, mark: Mark, part: Part) -> First
 /// The last message the user has seen of a chat read up to number `seen`: those that came in their sight
 /// with "Mark as read on open" off ([`Chat::uncounted`]) are not new either.
 fn past_seen(seen: u64, uncounted: &[u64]) -> u64 {
-    (seen + 1..)
-        .take_while(|n| uncounted.contains(n))
-        .last()
-        .unwrap_or(seen)
+    // The list may be long: sorted once, not searched for every number.
+    let mut after: Vec<u64> = uncounted.iter().copied().filter(|n| *n > seen).collect();
+    after.sort_unstable();
+    after.into_iter().fold(seen, |at, n| if n == at + 1 { n } else { at })
 }
 
 /// What is unread in `feed`.
 fn unread(c: Ctx, (chat, parent): &Feed) -> Option<Mark> {
     let (seq, ts, count) = match parent {
         None => c.snap.with(|s| {
-            s.chat(chat).map(|ch| {
-                (
-                    ch.seen_seq.map(|seen| past_seen(seen, &ch.uncounted)),
-                    ch.seen_ts,
-                    ch.unread,
-                )
-            })
+            let ch = s.chat(chat)?;
+            if ch.unread == 0 {
+                return Some((None, 0, 0));
+            }
+            let seq = ch.seen_seq.map(|seen| past_seen(seen, &ch.uncounted));
+            // The time goes with the number: that of the last message seen, when loaded.
+            let ts = seq
+                .filter(|seq| Some(*seq) != ch.seen_seq)
+                .and_then(|seq| read_time(feed_of(s, chat), seq))
+                .map_or(ch.seen_ts, |ts| ts.max(ch.seen_ts));
+            Some((seq, ts, ch.unread))
         })?,
         Some(parent) => c.threads.with(|list| {
             list.iter()
@@ -107,7 +116,42 @@ fn unread(c: Ctx, (chat, parent): &Feed) -> Option<Mark> {
         ts,
         count,
         read: false,
+        upto: 0,
         seen: false,
+    })
+}
+
+/// The time of the last message of `list` read up to number `seq`, if the list has one up to it.
+fn read_time<'a>(list: impl IntoIterator<Item = &'a Message>, seq: u64) -> Option<Timestamp> {
+    list.into_iter()
+        .filter(|m| m.seq_no > 0 && m.seq_no <= seq)
+        .map(|m| m.ts)
+        .max()
+}
+
+/// The loaded messages of the feed of chat `chat`.
+fn feed_of<'a>(s: &'a Snapshot, chat: &'a ChatId) -> impl Iterator<Item = &'a Message> {
+    s.messages
+        .iter()
+        .filter(move |m| m.chat_id == *chat && m.thread_parent.is_none())
+}
+
+/// The number of the latest message of `feed` known.
+fn latest(c: Ctx, (chat, parent): &Feed) -> u64 {
+    let known = match parent {
+        None => c.snap.with_untracked(|s| s.chat(chat).map_or(0, |ch| ch.last_seq)),
+        Some(parent) => c.threads.with_untracked(|list| {
+            list.iter()
+                .find(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)
+                .map_or(0, |t| t.last_seq)
+        }),
+    };
+    c.snap.with_untracked(|s| {
+        s.messages
+            .iter()
+            .filter(|m| m.chat_id == *chat && m.thread_parent == *parent)
+            .map(|m| m.seq_no)
+            .fold(known, u64::max)
     })
 }
 
@@ -116,10 +160,11 @@ pub fn new_mark(c: Ctx, feed: &Feed) -> Option<Mark> {
     joined(unread(c, feed), c.fresh.with(|f| f.get(feed).copied()))
 }
 
-/// The mark of what is `unread` and what was `fresh` as the user opened the feed, before it.
+/// The mark of what is `unread` and what was `fresh` as the user opened the feed, before it. Unread
+/// from among those (marked unread by the user), it is what is unread alone.
 fn joined(unread: Option<Mark>, fresh: Option<Mark>) -> Option<Mark> {
     match (unread, fresh) {
-        (Some(u), Some(f)) if f.seq < u.seq => Some(Mark {
+        (Some(u), Some(f)) if f.seq < u.seq && f.upto <= u.seq => Some(Mark {
             count: f.count.saturating_add(u.count),
             read: false,
             ..f
@@ -138,8 +183,16 @@ pub(super) fn keep(c: Ctx, feed: Feed) {
         return;
     }
     if let Some(mark) = untrack(|| new_mark(c, &feed)) {
+        let upto = latest(c, &feed);
         c.fresh.update(|f| {
-            f.insert(feed, Mark { read: true, ..mark });
+            f.insert(
+                feed,
+                Mark {
+                    read: true,
+                    upto,
+                    ..mark
+                },
+            );
         });
     }
 }
@@ -230,17 +283,79 @@ pub fn jump_to_new(c: Ctx, feed: Feed, mark: Mark) {
     if let Some(ts) = first_in_chat(c, &id, mark) {
         return c.place.set(Some((id, ListPlace::At(ts, BELOW_TOP))));
     }
-    // Where it is is not known.
-    if !c.live || (mark.ts == 0 && mark.seq > 0) {
+    if !c.live {
         return;
     }
     let token = super::dates::begin(c);
     spawn_local(async move {
-        if let Some(at) = super::dates::open_near(c, &id, mark.ts.saturating_add(1), token).await {
+        let Some(read) = read_ts(c, &id, mark, token).await else {
+            return;
+        };
+        let mark = Mark { ts: read, ..mark };
+        if let Ok(Some(at)) = super::dates::open_near(c, &id, read.saturating_add(1), token).await {
             let ts = first_in_chat(c, &id, mark).unwrap_or(at);
             c.place.set(Some((id, ListPlace::At(ts, BELOW_TOP))));
         }
     });
+}
+
+/// How many pages back [`read_ts`] looks for the last message read at most.
+const PAGES_BACK: u32 = 25;
+
+/// The time of the last message read of chat `id` by `mark`, for the jump `token`. Telemost may not
+/// tell it with its number: then it is that of the message numbered so, or the last before it, from
+/// the messages loaded or else from pages further back; past [`PAGES_BACK`] of them, the oldest one
+/// found, all of them unread. `None` when the jump is dropped or a page fails.
+async fn read_ts(c: Ctx, id: &ChatId, mark: Mark, token: u64) -> Option<Timestamp> {
+    if mark.ts > 0 || mark.seq == 0 {
+        return Some(mark.ts);
+    }
+    if let Some(ts) = c.snap.with_untracked(|s| read_time(feed_of(s, id), mark.seq)) {
+        return Some(ts);
+    }
+    let here = || super::dates::going(token) && c.current.with_untracked(|cur| cur == id);
+    let mut before = c
+        .snap
+        .with_untracked(|s| super::chats::older_page_before(s, id, super::chats::cursor(id)));
+    c.jumping.set(Some(id.clone()));
+    let mut found = None;
+    for _ in 0..PAGES_BACK {
+        let page = Page::Before(before.unwrap_or(Timestamp::MAX));
+        let page = super::chats::history_with_reads(c, id, page).await;
+        if !here() {
+            if super::dates::going(token) {
+                c.jumping.set(None);
+            }
+            return None;
+        }
+        let page = match page {
+            Ok(page) => page,
+            Err(e) => {
+                c.jumping.set(None);
+                super::failed(c, tr().err_jump_message, e);
+                return None;
+            }
+        };
+        let feed: Vec<_> = page
+            .messages
+            .into_iter()
+            .filter(|m| m.thread_parent.is_none())
+            .collect();
+        // Back at the start of the chat, nothing of it was read.
+        found = read_time(&feed, mark.seq).or_else(|| (!page.more).then_some(0));
+        if found.is_some() {
+            break;
+        }
+        before = page.oldest.or_else(|| feed.iter().map(|m| m.ts).min());
+        if before.is_none() {
+            break;
+        }
+    }
+    let read = found.or(before.map(|ts| ts.saturating_sub(1)));
+    if read.is_none() {
+        c.jumping.set(None);
+    }
+    read
 }
 
 fn first_in_chat(c: Ctx, id: &ChatId, mark: Mark) -> Option<Timestamp> {
@@ -286,6 +401,7 @@ mod tests {
             ts,
             count: 1,
             read: false,
+            upto: 0,
             seen: false,
         }
     }
@@ -298,6 +414,37 @@ mod tests {
         assert_eq!(past_seen(5, &[7, 6]), 7);
         // Number 7 came out of sight: new, and so is what is after it.
         assert_eq!(past_seen(5, &[6, 8]), 6);
+        // Numbers from before it, twice, or very many.
+        assert_eq!(past_seen(5, &[3, 7, 6, 6]), 7);
+        let many: Vec<u64> = (6..20_006).rev().collect();
+        assert_eq!(past_seen(5, &many), 20_005);
+    }
+
+    #[test]
+    fn the_last_message_read_is_found_by_its_number() {
+        let list = messages(&[(10, 1, "anna"), (15, 0, "anna"), (20, 2, "me"), (40, 4, "anna")]);
+        assert_eq!(read_time(&list, 3), Some(20));
+        assert_eq!(read_time(&list, 4), Some(40));
+        assert_eq!(read_time(&list, 0), None);
+    }
+
+    /// With "Mark as read on open" off, what came in sight is read: the time goes with the number.
+    #[test]
+    fn the_time_of_the_last_message_seen_goes_with_its_number() {
+        let c = crate::ops::test_ctx();
+        let id = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(0);
+        s.messages.retain(|m| m.chat_id != id);
+        let mut list = messages(&[(50, 5, "anna"), (60, 6, "anna"), (70, 7, "boris")]);
+        for m in &mut list {
+            (m.chat_id, m.thread_parent) = (id.clone(), None);
+        }
+        s.messages.extend(list);
+        let ch = s.chats.iter_mut().find(|ch| ch.id == id).expect("a chat");
+        (ch.unread, ch.last_seq, ch.seen_seq, ch.seen_ts, ch.uncounted) = (1, 7, Some(5), 50, vec![6]);
+        c.snap.set(s);
+        let mark = untrack(|| new_mark(c, &(id, None))).expect("one unread");
+        assert_eq!((mark.seq, mark.ts, mark.count), (6, 60, 1));
     }
 
     #[test]
@@ -322,6 +469,15 @@ mod tests {
             ..mark(1, 10)
         };
         assert_eq!(first_new(&list, &me, read, ALL), First::Gone);
+        // Marked unread by the user from before their own answers: once read, those answers are no
+        // new answer.
+        let marked = Mark {
+            read: true,
+            upto: 5,
+            ..mark(1, 10)
+        };
+        assert_eq!(first_new(&list, &me, marked, ALL), First::At(40));
+        assert_eq!(first_new(&list, &me, Mark { upto: 2, ..marked }, ALL), First::Gone);
         assert_eq!(
             first_new(
                 &list,
@@ -394,6 +550,17 @@ mod tests {
         assert_eq!(joined(Some(mark(10, 100)), None), Some(mark(10, 100)));
         // Marked unread from further up: that counts them all.
         assert_eq!(joined(Some(mark(5, 50)), Some(fresh)), Some(mark(5, 50)));
+        // Marked unread from among those new as the feed opened (11 to 20): those alone.
+        let fresh = Mark {
+            read: true,
+            count: 10,
+            upto: 20,
+            ..mark(10, 100)
+        };
+        assert_eq!(joined(Some(mark(18, 180)), Some(fresh)), Some(mark(18, 180)));
+        // What comes after them joins them.
+        let both = joined(Some(mark(20, 200)), Some(fresh)).unwrap();
+        assert_eq!((both.seq, both.count), (10, 11));
     }
 
     #[test]
@@ -412,7 +579,10 @@ mod tests {
         }
         let of = |id: &ChatId| untrack(|| new_mark(c, &(id.clone(), None)));
         let kept = of(&id).expect("the open chat keeps its mark");
-        assert_eq!((kept.seq, kept.ts, kept.count, kept.read), (6, 60, 3, true));
+        assert_eq!(
+            (kept.seq, kept.ts, kept.count, kept.read, kept.upto),
+            (6, 60, 3, true, 9)
+        );
         assert_eq!(of(&other), None);
         dismiss_new(c, &(id.clone(), None));
         assert_eq!(of(&id), None);

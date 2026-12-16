@@ -194,6 +194,9 @@ pub(super) fn MessageList() -> impl IntoView {
     // from it on.
     let resuming = StoredValue::new(None::<(Timestamp, f64)>);
     let waiting = StoredValue::new(false);
+    // The latest page has taken the place of the history after a reconnection, the place in it kept:
+    // till `restore` the browser cuts the list that got shorter, and that is no scroll of the user's.
+    let renewing = StoredValue::new(false);
     let asked = StoredValue::new(false);
     // The stretch of history open is the one opened for the place left, not a date the user picked:
     // where they scroll in it is kept, for coming back to it the same way.
@@ -275,7 +278,10 @@ pub(super) fn MessageList() -> impl IntoView {
             let spot = (stick.try_get_untracked() == Some(false))
                 .then(|| keep.try_get_value().flatten())
                 .flatten();
-            ops::keep_feed_spot(&c.current.get_untracked(), spot);
+            let id = c.current.get_untracked();
+            ops::keep_feed_spot(&id, spot);
+            // Near its bottom the list follows it, yet the last messages may still be out of view.
+            ops::keep_short_of_end(&id, stick.try_get_untracked() == Some(true) && below(el) >= 2);
             // What came while the user was further up is read once they are at the bottom.
             if end {
                 ops::read_end(c);
@@ -288,6 +294,10 @@ pub(super) fn MessageList() -> impl IntoView {
         let Some(el) = list_ref.try_get_untracked().flatten() else {
             return;
         };
+        // Where the browser has put a list cut after a reconnection is not where the user scrolled.
+        if renewing.try_update_value(std::mem::take) == Some(true) {
+            last_top.try_set_value(Some(el.scroll_top()));
+        }
         // A hidden list (the thread pane over the whole window) has no place: it gets one as it
         // shows again (see the resize observer).
         if el.client_height() == 0 {
@@ -395,12 +405,13 @@ pub(super) fn MessageList() -> impl IntoView {
             && !ops::jump_pending(&id)
             && c.jumping.with_untracked(Option::is_none)
             && c.place.with_untracked(Option::is_none);
-        if let Some(spot) = keep.get_value().filter(|_| here)
-            && place_of(&id, spot) == Resume::Wait
-        {
-            resuming.set_value(Some(spot));
-            asked.set_value(false);
-            stick.set(true);
+        if let Some(spot) = keep.get_value().filter(|_| here) {
+            renewing.set_value(true);
+            if place_of(&id, spot) == Resume::Wait {
+                resuming.set_value(Some(spot));
+                asked.set_value(false);
+                stick.set(true);
+            }
         }
         resume(&id);
         restoring.set_value(true);
@@ -766,12 +777,16 @@ pub(super) fn MessageList() -> impl IntoView {
         last_top.set_value(Some(top));
         let up = last.is_some_and(|last| top < last);
         let down = last.is_some_and(|last| top > last);
-        // The browser has cut a list that got shorter with the place in it gone: not the user's scroll.
-        if waiting.get_value() && restoring.get_value() {
+        // The browser has cut a list that got shorter (the latest page in place of the history): not
+        // the user's scroll.
+        if (waiting.get_value() || renewing.get_value()) && restoring.get_value() {
             return;
         }
-        // The user scrolls: the place left is not gone back to any more.
+        // The user scrolls: the place left is not gone back to any more, nor asked for.
         if up || down {
+            if resuming.get_value().is_some() {
+                ops::drop_resume(c);
+            }
             resuming.set_value(None);
             waiting.set_value(false);
         }
@@ -930,13 +945,39 @@ pub(super) fn row_offset(list: &web_sys::Element, ts: Timestamp) -> Option<f64> 
 }
 
 /// The same of message `ts` or, when the list does not show it (deleted, or the end of a call shown
-/// with its start), of the first one after it. None for one older than all the list has: it may come
-/// with the next page.
+/// with its start), of the first one after it; with none after the end of a call, of the line of the
+/// call. None for one older than all the list has: it may come with the next page.
 pub(super) fn row_from(list: &web_sys::Element, ts: Timestamp) -> Option<f64> {
-    row_offset(list, ts).or_else(|| {
-        first_row_from(list, 0).filter(|first| *first < ts)?;
-        row_offset(list, first_row_from(list, ts)?)
-    })
+    row_offset(list, ts)
+        .or_else(|| {
+            first_row_from(list, 0).filter(|first| *first < ts)?;
+            row_offset(list, first_row_from(list, ts)?)
+        })
+        .or_else(|| {
+            let row = list.query_selector(&format!(".msg[data-end=\"{ts}\"]")).ok()??;
+            Some(row.get_bounding_client_rect().top() - list.get_bounding_client_rect().top())
+        })
+}
+
+/// The message at the bottom edge of the list's view: the last one that starts above it.
+pub(super) fn bottom_row(list: &web_sys::Element) -> Option<Timestamp> {
+    let rows = list.query_selector_all(".msg[data-ts]").ok()?;
+    let edge = list.get_bounding_client_rect().bottom();
+    let row = |i| {
+        rows.item(i)
+            .and_then(|n| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(n).ok())
+    };
+    // The rows go down the list in order: the first one that starts below the edge, and the one before.
+    let (mut lo, mut hi) = (0, rows.length());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if row(mid)?.get_bounding_client_rect().top() < edge {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    row(lo.checked_sub(1)?)?.get_attribute("data-ts")?.parse().ok()
 }
 
 #[component]
@@ -1356,8 +1397,10 @@ fn CallRow(msg: Message, end: Option<Message>, live: bool) -> impl IntoView {
         (true, false) => I::Phone,
         _ => I::Headphones,
     };
+    // The end of the call is found by its time too (see `row_from`).
+    let end_ts = end.as_ref().map(|e| e.ts.to_string());
     view! {
-        <div class="msg call-note" class:ended=!going class:missed=missed data-ts=msg.ts.to_string()>
+        <div class="msg call-note" class:ended=!going class:missed=missed data-ts=msg.ts.to_string() data-end=end_ts>
             <span class="call-note-icon"><span class="call-note-badge"><Icon icon=icon size=20/></span></span>
             <div class="call-note-body">
                 <span class="call-note-title">{title}</span>

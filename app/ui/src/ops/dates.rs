@@ -206,24 +206,27 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
 /// page back to it. Returns whether the message is there to be shown: not if it is gone, the
 /// page failed or the jump has been dropped.
 pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> bool {
-    open_from(c, id, ts, token, true).await.is_some()
+    matches!(open_from(c, id, ts, token, true).await, Ok(Some(_)))
 }
 
 /// [`open_message`] for a place the user left the chat at: a message deleted meanwhile opens at
-/// the next one the page has. Returns the message opened at.
-pub(super) async fn open_near(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Option<Timestamp> {
+/// the next one the page has. Returns the message opened at; none when there is none from it on,
+/// an error when the page failed or the jump was dropped.
+pub(super) async fn open_near(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Result<Option<Timestamp>, ()> {
     open_from(c, id, ts, token, false).await
 }
 
 /// Opens the history of chat `id` at its feed message `ts`, or, unless `exact`, at the next one if
-/// it is gone; returns the message opened at.
-async fn open_from(c: Ctx, id: &ChatId, ts: Timestamp, token: u64, exact: bool) -> Option<Timestamp> {
+/// it is gone; returns the message opened at, as [`open_near`].
+async fn open_from(c: Ctx, id: &ChatId, ts: Timestamp, token: u64, exact: bool) -> Result<Option<Timestamp>, ()> {
     let after = ts.saturating_sub(1);
-    let page = page_after(c, id, after, token, tr().err_jump_message).await?;
+    let page = page_after(c, id, after, token, tr().err_jump_message).await.ok_or(())?;
     // A deleted message opens nothing, but for a place left.
-    let at = landing(&page.messages, ts, exact)?;
+    let Some(at) = landing(&page.messages, ts, exact) else {
+        return Ok(None);
+    };
     open_at(c, id, after, page);
-    Some(at)
+    Ok(Some(at))
 }
 
 /// Of the feed messages of a page from message `ts` on, the one to open at: `ts` itself, or, unless

@@ -404,9 +404,27 @@ pub fn keep_feed_spot(id: &ChatId, spot: Option<(Timestamp, f64)>) {
     });
 }
 
-/// Whether the feed of chat `id` is at its bottom: what comes shows at once.
+thread_local! {
+    /// The chat whose feed follows its bottom, being near it, without showing its very end: the last
+    /// messages may be out of view.
+    static SHORT_OF_END: RefCell<Option<ChatId>> = const { RefCell::new(None) };
+}
+
+/// Keeps whether the feed of chat `id`, the open one, is `short` of its very end though it follows it.
+pub fn keep_short_of_end(id: &ChatId, short: bool) {
+    SHORT_OF_END.with_borrow_mut(|s| {
+        if short {
+            *s = Some(id.clone());
+        } else if s.as_ref() == Some(id) {
+            *s = None;
+        }
+    });
+}
+
+/// Whether the feed of chat `id` is at its bottom: what comes shows at once, and what is there has been
+/// in view.
 pub(super) fn feed_at_end(id: &ChatId) -> bool {
-    feed_spot(id).is_none()
+    feed_spot(id).is_none() && SHORT_OF_END.with_borrow(|s| s.as_ref() != Some(id))
 }
 
 /// Whether the thread of message `parent` of chat `id` is at its bottom, as far as known.
@@ -464,6 +482,20 @@ mod tests {
 
     fn user(id: &str) -> Pane {
         Pane::Profile(UserId(id.into()))
+    }
+
+    /// Near the bottom the feed follows it, but what is below the view is not at its end yet.
+    #[test]
+    fn a_feed_short_of_its_end_is_not_at_it() {
+        let (a, b) = (chat("short-a"), chat("short-b"));
+        assert!(feed_at_end(&a));
+        keep_short_of_end(&a, true);
+        assert!(!feed_at_end(&a) && feed_at_end(&b));
+        // Another chat's feed says nothing of this one.
+        keep_short_of_end(&b, false);
+        assert!(!feed_at_end(&a));
+        keep_short_of_end(&a, false);
+        assert!(feed_at_end(&a));
     }
 
     /// Each pane opened goes over the one before, and closing it shows that one again.
