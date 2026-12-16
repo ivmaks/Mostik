@@ -21,6 +21,7 @@ mod storage;
 mod text_edit;
 mod time;
 mod undo;
+mod word_forms;
 
 fn main() {
     console_error_panic_hook::set_once();

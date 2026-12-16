@@ -12,7 +12,7 @@ use mostik_core::*;
 use crate::i18n::tr;
 use crate::icons::{I, Icon};
 use crate::keys::{self, Action};
-use crate::{bridge, ops, time};
+use crate::{bridge, ops, time, word_forms};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon};
 use super::dialogs::profile_face;
@@ -316,6 +316,25 @@ fn HistoryMenu(on_close: Callback<()>) -> impl IntoView {
     }
 }
 
+/// Messages with the words of `query`; if there are none, those with other forms of them.
+async fn search_messages(
+    query: &str,
+    chats: Vec<String>,
+    org: Option<u64>,
+    filter: bridge::SearchFilter,
+) -> bridge::FoundMessages {
+    let found = bridge::search_messages(query, chats.clone(), org, filter.clone()).await;
+    if !found.messages.is_empty() || found.error.is_some() {
+        return found;
+    }
+    let Some(wider) = word_forms::wider(query) else {
+        return found;
+    };
+    let mut found = bridge::search_messages(&wider, chats, org, filter).await;
+    found.messages.retain(|m| word_forms::has(&m.text, query));
+    found
+}
+
 /// Results from the part that succeeded stay visible, but only a complete answer is cached.
 #[derive(Debug)]
 struct SearchFailure {
@@ -458,7 +477,7 @@ fn SearchResults(
                             false => Ok(vec![]),
                         }
                     };
-                    let messages = bridge::search_messages(&q, chats, org, f.clone());
+                    let messages = search_messages(&q, chats, org, f.clone());
                     let (found, people) = join(messages, people).await;
                     let asked = (Some(n), chat, org);
                     if (
