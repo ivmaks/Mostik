@@ -120,7 +120,10 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
             // On the way back to where the user is, with the pages up to there still to come (after a
             // reconnection), the list shows what they have not scrolled to.
             let away = feed.1.is_none() && ops::feed_spot(&feed.0).is_some_and(|(ts, _)| ts < part.start);
-            if el.client_height() == 0 || away {
+            // Till the latest page has come over this connection, the feed may miss what came between
+            // its messages and a newer one pushed meanwhile: none of that is seen.
+            let gap = feed.1.is_none() && c.live && !ops::history_loaded(&feed.0);
+            if el.client_height() == 0 || away || gap {
                 return None;
             }
             let me = c.snap.with_untracked(|s| s.me.clone());

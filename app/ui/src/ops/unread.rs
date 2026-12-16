@@ -98,9 +98,10 @@ fn unread(c: Ctx, (chat, parent): &Feed) -> Option<Mark> {
             }
             let seq = ch.seen_seq.map(|seen| past_seen(seen, &ch.uncounted));
             // The time goes with the number: that of the last message seen, when loaded.
+            let start = chat_part(c, chat).start;
             let ts = seq
                 .filter(|seq| Some(*seq) != ch.seen_seq)
-                .and_then(|seq| read_time(feed_of(s, chat), seq))
+                .and_then(|seq| read_time(feed_of(s, chat, start), seq))
                 .map_or(ch.seen_ts, |ts| ts.max(ch.seen_ts));
             Some((seq, ts, ch.unread))
         })?,
@@ -129,11 +130,13 @@ fn read_time<'a>(list: impl IntoIterator<Item = &'a Message>, seq: u64) -> Optio
         .max()
 }
 
-/// The loaded messages of the feed of chat `chat`.
-fn feed_of<'a>(s: &'a Snapshot, chat: &'a ChatId) -> impl Iterator<Item = &'a Message> {
+/// The loaded messages of the feed of chat `chat` from time `start` on, with none missing between
+/// ([`Part::start`]): not the parent of a thread kept further back, whose time says nothing of where
+/// the user read up to.
+fn feed_of<'a>(s: &'a Snapshot, chat: &'a ChatId, start: Timestamp) -> impl Iterator<Item = &'a Message> {
     s.messages
         .iter()
-        .filter(move |m| m.chat_id == *chat && m.thread_parent.is_none())
+        .filter(move |m| m.chat_id == *chat && m.thread_parent.is_none() && m.ts >= start)
 }
 
 /// The number of the latest message of `feed` known.
@@ -310,7 +313,8 @@ async fn read_ts(c: Ctx, id: &ChatId, mark: Mark, token: u64) -> Option<Timestam
     if mark.ts > 0 || mark.seq == 0 {
         return Some(mark.ts);
     }
-    if let Some(ts) = c.snap.with_untracked(|s| read_time(feed_of(s, id), mark.seq)) {
+    let start = untrack(|| chat_part(c, id).start);
+    if let Some(ts) = c.snap.with_untracked(|s| read_time(feed_of(s, id, start), mark.seq)) {
         return Some(ts);
     }
     let here = || super::dates::going(token) && c.current.with_untracked(|cur| cur == id);
@@ -358,10 +362,21 @@ async fn read_ts(c: Ctx, id: &ChatId, mark: Mark, token: u64) -> Option<Timestam
     read
 }
 
+/// The first new message of chat `id` by `mark` that the feed shows: in a date open, not one of the
+/// latest messages waiting below it.
 fn first_in_chat(c: Ctx, id: &ChatId, mark: Mark) -> Option<Timestamp> {
     let part = untrack(|| chat_part(c, id));
+    let to = c
+        .detached
+        .with_untracked(|d| d.as_ref().filter(|d| d.chat == *id).map(|d| d.to));
     c.snap
-        .with_untracked(|s| first_new(&s.channel_messages(id), &s.me, mark, part))
+        .with_untracked(|s| {
+            let mut list = s.channel_messages(id);
+            if let Some(to) = to {
+                list.retain(|m| m.ts <= to);
+            }
+            first_new(&list, &s.me, mark, part)
+        })
         .ts()
 }
 
@@ -420,6 +435,18 @@ mod tests {
         assert_eq!(read_time(&list, 3), Some(20));
         assert_eq!(read_time(&list, 4), Some(40));
         assert_eq!(read_time(&list, 0), None);
+    }
+
+    /// The parent of a thread kept far back is no sign of where the user read up to: only the part
+    /// loaded with none missing is looked at.
+    #[test]
+    fn a_parent_kept_far_back_does_not_tell_the_time_read() {
+        let mut s = mostik_core::mock::demo(0);
+        let id = s.messages[0].chat_id.clone();
+        s.messages = messages(&[(10, 10, "anna"), (981, 981, "anna"), (990, 990, "anna")]);
+        assert_eq!(read_time(feed_of(&s, &id, 0), 900), Some(10));
+        assert_eq!(read_time(feed_of(&s, &id, 981), 900), None);
+        assert_eq!(read_time(feed_of(&s, &id, 981), 985), Some(981));
     }
 
     /// With "Mark as read on open" off, what came in sight is read: the time goes with the number.

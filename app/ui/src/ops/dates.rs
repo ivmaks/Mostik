@@ -219,14 +219,31 @@ pub(super) async fn open_near(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) ->
 /// Opens the history of chat `id` at its feed message `ts`, or, unless `exact`, at the next one if
 /// it is gone; returns the message opened at, as [`open_near`].
 async fn open_from(c: Ctx, id: &ChatId, ts: Timestamp, token: u64, exact: bool) -> Result<Option<Timestamp>, ()> {
-    let after = ts.saturating_sub(1);
-    let page = page_after(c, id, after, token, tr().err_jump_message).await.ok_or(())?;
-    // A deleted message opens nothing, but for a place left.
-    let Some(at) = landing(&page.messages, ts, exact) else {
-        return Ok(None);
-    };
-    open_at(c, id, after, page);
-    Ok(Some(at))
+    let mut after = ts.saturating_sub(1);
+    for _ in 0..NEAR_PAGES {
+        let page = page_after(c, id, after, token, tr().err_jump_message).await.ok_or(())?;
+        if let Some(at) = landing(&page.messages, ts, exact) {
+            open_at(c, id, after, page);
+            return Ok(Some(at));
+        }
+        // A deleted message opens nothing, but for a place left.
+        match further(&page, after, exact) {
+            Some(newest) => after = newest,
+            None => return Ok(None),
+        }
+    }
+    // Still none: the place stays, rather than the bottom with all that is unread between.
+    Err(())
+}
+
+/// Pages [`open_near`] goes through for the next message there is.
+const NEAR_PAGES: usize = 10;
+
+/// For a place left (not `exact`), where to look on for its next message after `page`, asked for
+/// after `after`, has none: a page of deleted messages and records not shown is not the end of the
+/// history while the server has more. `None` when there is nothing further.
+fn further(page: &bridge::HistoryPage, after: Timestamp, exact: bool) -> Option<Timestamp> {
+    page.newest.filter(|&newest| !exact && page.more && newest > after)
 }
 
 /// Of the feed messages of a page from message `ts` on, the one to open at: `ts` itself, or, unless
@@ -561,6 +578,27 @@ mod tests {
         assert_eq!(landing(&page, 11, false), Some(12));
         assert_eq!(landing(&page, 14, false), Some(15));
         assert_eq!(landing(&page, 16, false), None);
+    }
+
+    /// A page of deleted messages after a place left is not the end of the history while there is
+    /// more: the next page is looked at, from its newest record.
+    #[test]
+    fn a_place_left_looks_past_a_page_of_deleted_messages() {
+        let page = |more, newest| bridge::HistoryPage {
+            messages: vec![],
+            users: vec![],
+            more,
+            oldest: Some(5),
+            newest,
+            peer_seen: 0,
+            replies: None,
+        };
+        assert_eq!(further(&page(true, Some(50)), 10, false), Some(50));
+        // The end of the history, a jump to that very message, or no progress.
+        assert_eq!(further(&page(false, Some(50)), 10, false), None);
+        assert_eq!(further(&page(true, Some(50)), 10, true), None);
+        assert_eq!(further(&page(true, Some(10)), 10, false), None);
+        assert_eq!(further(&page(true, None), 10, false), None);
     }
 
     /// Whether a thread goes with the date as it closes, however it was opened: what stays of the
