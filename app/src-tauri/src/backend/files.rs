@@ -278,12 +278,14 @@ struct Saving<'a>(&'a std::sync::atomic::AtomicUsize);
 impl<'a> Saving<'a> {
     fn start(count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < SAVES_AT_ONCE).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(count))
+        let mut current = count.load(Ordering::SeqCst);
+        while current < SAVES_AT_ONCE {
+            match count.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(count)),
+                Err(actual) => current = actual,
+            }
+        }
+        None
     }
 }
 

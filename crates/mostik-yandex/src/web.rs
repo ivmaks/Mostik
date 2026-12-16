@@ -366,8 +366,9 @@ impl WebClient {
             return Err(Self::too_many("csrf", wait));
         }
         // The body of an error page is no token, whatever it reads as.
-        let token = Some(&body)
-            .filter(|_| status.is_success())
+        let token = status
+            .is_success()
+            .then_some(&body)
             .and_then(|b| parse_csrf(b))
             .ok_or_else(|| WebError::BadResponse(format!("csrf: HTTP {status}")))?;
         if let Ok(mut c) = self.csrf.lock() {

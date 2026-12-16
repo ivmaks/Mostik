@@ -210,10 +210,8 @@ fn run_decoder(mut command: Command, ogg: Vec<u8>, max_ms: u64, timeout: Duratio
     if bytes.len() as u64 > cap {
         return Err("voice decoder: longer than asked".into());
     }
-    let samples = bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-        .collect();
+    let (samples, _) = bytes.as_chunks::<2>();
+    let samples = samples.iter().copied().map(i16::from_le_bytes).collect();
     Ok(Audio { samples })
 }
 
