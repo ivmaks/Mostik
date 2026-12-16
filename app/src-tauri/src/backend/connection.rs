@@ -683,11 +683,8 @@ async fn connect_inner(
         sh.service_chats = service_chats;
         sh.orgs = snapshot.organizations.iter().map(|o| o.id).collect();
         // Pushes that arrived while connecting may already be newer than the history.
-        for (chat, (ts, seq)) in last {
-            let entry = sh.last.entry(chat).or_default();
-            if ts > entry.0 {
-                *entry = (ts, seq.max(entry.1));
-            }
+        for (chat, at) in last {
+            sh.advance_last(chat, at);
         }
         for ch in &snapshot.chats {
             if ch.muted {

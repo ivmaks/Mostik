@@ -72,8 +72,8 @@ use profile::{ProfilePane, StatusDialog};
 use rail::Rail;
 use sidebar::{Sidebar, chat_drag_to, chat_drop};
 use state::{
-    Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot, set_locale,
-    store_width, stored_width,
+    Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot, pane_layout,
+    set_locale, store_width, stored_width,
 };
 use topbar::TopBar;
 use views::{DraftsView, ThreadPane, ThreadsView};
@@ -98,11 +98,17 @@ pub fn App() -> impl IntoView {
         })
     });
     let settings = RwSignal::new(Settings::load());
+    // The layout of the right pane, for what is drawn and what is read alike.
+    let (thread, profile) = (RwSignal::new(None), RwSignal::new(None));
+    let sidebar_w = RwSignal::new(stored_width("mostik.sidebar_w", 270.0));
+    let thread_w = RwSignal::new(stored_width("mostik.thread_w", 400.0));
+    let win_w = RwSignal::new(window_width());
+    let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
     let call_activity = RwSignal::new(Default::default());
     let c = Ctx {
         snap,
         current: RwSignal::new(ChatId(String::new())),
-        thread: RwSignal::new(None),
+        thread,
         collapsed: RwSignal::new(crate::opened::load_collapsed()),
         sb_query: RwSignal::new(String::new()),
         about: RwSignal::new(false),
@@ -139,9 +145,12 @@ pub fn App() -> impl IntoView {
         nav_forward: RwSignal::new(vec![]),
         recent: RwSignal::new(vec![]),
         highlight: RwSignal::new(None),
-        hold_unread: RwSignal::new(None),
+        kept_unread: RwSignal::new(Default::default()),
         forwarding: RwSignal::new(None),
         chat_tab: RwSignal::new(ChatTab::Messages),
+        win_w,
+        pane_w,
+        pane_full,
         browsing: RwSignal::new(false),
         settings,
         status_dialog: RwSignal::new(false),
@@ -153,12 +162,12 @@ pub fn App() -> impl IntoView {
         details: RwSignal::new(None),
         view: RwSignal::new(ViewMode::Home),
         drafts: RwSignal::new(drafts::load()),
-        profile: RwSignal::new(None),
+        profile,
         profiles: RwSignal::new(std::collections::HashMap::new()),
         pref_tab: RwSignal::new(PrefTab::Notifications),
         hinted: RwSignal::new(None),
-        sidebar_w: RwSignal::new(stored_width("mostik.sidebar_w", 270.0)),
-        thread_w: RwSignal::new(stored_width("mostik.thread_w", 400.0)),
+        sidebar_w,
+        thread_w,
         dragging: RwSignal::new(None),
         chat_order: RwSignal::new(order::load()),
         chat_drag: RwSignal::new(None),
@@ -570,12 +579,26 @@ pub fn App() -> impl IntoView {
         }
     });
     scoped_window_listener(ev::blur, move |_| c.ctx_menu.set(None));
+    // The open chat is read once its messages are on screen; back from a page of the Home view,
+    // it is visited anew.
+    Effect::new(move |was: Option<ops::Front>| {
+        c.current.track();
+        c.view.track();
+        c.chat_tab.track();
+        c.pane_full.track();
+        let now = ops::front(c);
+        ops::front_changed(c, was.as_ref(), &now);
+        now
+    });
     scoped_window_listener(ev::focus, move |_| {
         ops::refresh_me(c);
         ops::read_in_sight(c);
         ops::recount_soon(c);
     });
-    scoped_window_listener(ev::resize, move |_| c.ctx_menu.set(None));
+    scoped_window_listener(ev::resize, move |_| {
+        c.ctx_menu.set(None);
+        c.win_w.set(window_width());
+    });
 
     if live {
         ops::subscribe(c);
@@ -719,23 +742,6 @@ fn LoginScreen(reason: Option<String>) -> impl IntoView {
 #[component]
 fn Workspace() -> impl IntoView {
     let c = ctx();
-    let inner_width = || window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0);
-    let win_w = RwSignal::new(inner_width());
-    scoped_window_listener(ev::resize, move |_| win_w.set(inner_width()));
-    // The right pane gives way to the messages down to MAIN_MIN, then down to THREAD_MIN itself;
-    // when even that does not fit (a narrow window), it takes the whole column in place of the chat.
-    let pane_w = Memo::new(move |_| {
-        // The card's margin and the two resizers.
-        let room = win_w.get() - RAIL_W - c.sidebar_w.get() - 12.0;
-        let wanted = c.thread_w.get();
-        if room - wanted >= MAIN_MIN {
-            Some(wanted)
-        } else if room - MAIN_MIN >= THREAD_MIN {
-            Some(room - MAIN_MIN)
-        } else {
-            None
-        }
-    });
     let pane_open = move || c.thread.get().is_some() || c.profile.get().is_some();
     view! {
         <div class=move || {
@@ -750,8 +756,8 @@ fn Workspace() -> impl IntoView {
             <TopBar/>
             <div class="body">
                 <Rail/>
-                <div class=move || if pane_open() && pane_w.get().is_none() { "card pane-full" } else { "card" }
-                    style=move || pane_w.get().map(|w| format!("--pane-w:{w:.0}px")).unwrap_or_default()>
+                <div class=move || if c.pane_full.get() { "card pane-full" } else { "card" }
+                    style=move || c.pane_w.get().map(|w| format!("--pane-w:{w:.0}px")).unwrap_or_default()>
                     <Sidebar/>
                     <div class="resizer" title=tr().drag_to_resize
                         on:mousedown=move |e| { e.prevent_default(); c.dragging.set(Some(Drag::Sidebar)); }></div>
@@ -794,6 +800,11 @@ fn Workspace() -> impl IntoView {
             {move || c.ctx_menu.get().map(|menu| view! { <ContextMenu menu=menu/> })}
         </div>
     }
+}
+
+/// The width of the window, in pixels.
+fn window_width() -> f64 {
+    window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0)
 }
 
 /// A window event listener that lives as long as the component that adds it.

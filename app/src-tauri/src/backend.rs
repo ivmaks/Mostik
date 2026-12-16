@@ -121,6 +121,17 @@ struct Shared {
 }
 
 impl Shared {
+    /// The latest message of `chat` known so far is at `ts`, numbered `seq`: the read marker goes
+    /// there. It only moves forward, its time and number together, so a history page that was on its
+    /// way while a newer message came does not take it back. A record without a number does not move
+    /// it: the marker would pair the time of one message with the number of another.
+    fn advance_last(&mut self, chat: String, (ts, seq): (Timestamp, u64)) {
+        let entry = self.last.entry(chat).or_default();
+        if ts > entry.0 && seq >= entry.1 && seq > 0 {
+            *entry = (ts, seq);
+        }
+    }
+
     /// Records the names of `users`; a stand-in name is no name.
     fn learn_names<'a>(&mut self, users: impl IntoIterator<Item = &'a User>) {
         for u in users.into_iter().filter(|u| u.has_name()) {
@@ -524,6 +535,24 @@ fn rpc_ok(v: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A late history page does not take the read marker back from a message that came meanwhile,
+    /// and the marker's time and number stay those of one message.
+    #[test]
+    fn the_read_marker_position_only_moves_forward() {
+        let mut sh = Shared::default();
+        let at = |sh: &Shared| sh.last.get("c").copied();
+        sh.advance_last("c".into(), (200, 20));
+        // History through an earlier message, asked for before it came.
+        sh.advance_last("c".into(), (100, 10));
+        assert_eq!(at(&sh), Some((200, 20)));
+        // A record without a number, or one numbered lower, leaves it.
+        sh.advance_last("c".into(), (300, 0));
+        sh.advance_last("c".into(), (300, 19));
+        assert_eq!(at(&sh), Some((200, 20)));
+        sh.advance_last("c".into(), (300, 21));
+        assert_eq!(at(&sh), Some((300, 21)));
+    }
 
     /// The first message of a sending goes as the user chose, the rest quietly and unmarked.
     #[test]

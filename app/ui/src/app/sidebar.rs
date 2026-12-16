@@ -1020,8 +1020,7 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
             let live = live.get();
             let face_status = face_status.get().as_ref().map(status_view);
             let count = ch.unread_count();
-            let badge = count.map(|(n, quiet)| view! { <span class="badge" class:quiet=quiet>{n}</span> });
-            let dot = ch.unread_muted().then(|| view! { <span class="sb-dot" title=tr().unread_muted></span> });
+            let mark = unread_mark(&ch);
             let live_call = live.then(|| {
                 view! { <span class="sb-call" title=tr().call_live_hint><Icon icon=I::Headphones size=13/></span> }
             });
@@ -1054,13 +1053,25 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
                     {typing_mark}
                     {live_call}
                     {pencil}
-                    {badge}
-                    {dot}
+                    {mark}
                     {close}
                 </button>
             }
         })
     }
+}
+
+/// The unread mark at the right of a chat's row, in the sidebar and in "Direct messages": the
+/// count, red for what is for the user, or the grey dot of unread messages that get no count (a
+/// muted chat, one that notifies about nothing).
+pub(super) fn unread_mark(ch: &Chat) -> impl IntoView + use<> {
+    let badge = ch
+        .unread_count()
+        .map(|(n, quiet)| view! { <span class="badge" class:quiet=quiet>{n}</span> });
+    let dot = ch
+        .unread_muted()
+        .then(|| view! { <span class="sb-dot" title=tr().unread_muted></span> });
+    (badge, dot)
 }
 
 /// The own chats of the plugins that are on, as rows of their own under "Drafts & sent": Mostik's, not

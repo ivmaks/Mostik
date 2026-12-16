@@ -286,7 +286,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
         } else if open {
             read_now = t.unread > 0 || m.seq_no > 0;
             t.read();
-        } else {
+        } else if past_seen(t.seen_seq, m.seq_no) {
             t.unread = t.unread.saturating_add(1);
         }
         list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));

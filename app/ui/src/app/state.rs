@@ -87,12 +87,24 @@ pub struct Ctx {
     pub recent: RwSignal<Vec<ChatId>>,
     /// Message reached from search or a link: scroll to it and highlight it.
     pub highlight: RwSignal<Option<(ChatId, Timestamp)>>,
-    /// Chat marked unread while you are in it: do not mark it read until you leave it.
-    pub hold_unread: RwSignal<Option<ChatId>>,
+    /// Chats the user marked unread here, each with its "Mark unread" actions: they stay
+    /// unread until the user comes back to one (selects it, or returns to it from a page of the Home
+    /// view) or marks it read. Nothing reads them meanwhile: not the chat in front, not a read marker
+    /// of the user's own (a late one of a read from before, or a read on another device).
+    pub kept_unread: RwSignal<crate::ops::KeptUnread>,
     /// Message being forwarded (the "Forward message" dialog).
     pub forwarding: RwSignal<Option<Message>>,
     /// The tab of the chat header that is open.
     pub chat_tab: RwSignal<ChatTab>,
+    /// The window's width, in pixels.
+    pub win_w: RwSignal<f64>,
+    /// The width of the thread or profile pane ([`pane_width`]); `None` when it takes the whole
+    /// column in place of the chat.
+    pub pane_w: Memo<Option<f64>>,
+    /// The thread or profile pane is open and takes the whole column in place of the chat (a
+    /// window too narrow for both): the chat's messages are out of sight. The layout shows it so,
+    /// and the chat is not read meanwhile.
+    pub pane_full: Memo<bool>,
     /// The "Browse channels" dialog.
     pub browsing: RwSignal<bool>,
     pub settings: RwSignal<Settings>,
@@ -371,6 +383,39 @@ pub(super) const SIDEBAR_RANGE: (f64, f64) = (200.0, 480.0);
 pub(super) const THREAD_MIN: f64 = 320.0;
 pub(super) const MAIN_MIN: f64 = 380.0;
 
+/// The width of the right pane (thread or profile) in a window `win_w` wide, the sidebar `sidebar_w`
+/// wide and the pane wanted `thread_w` wide. The pane gives way to the messages down to MAIN_MIN, then
+/// down to THREAD_MIN itself; when even that does not fit (a narrow window), it takes the whole column
+/// in place of the chat: `None`.
+pub(super) fn pane_width(win_w: f64, sidebar_w: f64, thread_w: f64) -> Option<f64> {
+    // The card's margin and the two resizers.
+    let room = win_w - RAIL_W - sidebar_w - 12.0;
+    if room - thread_w >= MAIN_MIN {
+        Some(thread_w)
+    } else if room - MAIN_MIN >= THREAD_MIN {
+        Some(room - MAIN_MIN)
+    } else {
+        None
+    }
+}
+
+/// The pane's width ([`pane_width`]) and whether it takes the whole column ([`Ctx::pane_full`]), from
+/// the thread and profile open and the widths: derived, so they are current as soon as any of these
+/// changes, for the layout and for what is read alike.
+pub(super) fn pane_layout(
+    thread: RwSignal<Option<Timestamp>>,
+    profile: RwSignal<Option<UserId>>,
+    win_w: RwSignal<f64>,
+    sidebar_w: RwSignal<f64>,
+    thread_w: RwSignal<f64>,
+) -> (Memo<Option<f64>>, Memo<bool>) {
+    let pane_w = Memo::new(move |_| pane_width(win_w.get(), sidebar_w.get(), thread_w.get()));
+    let pane_full = Memo::new(move |_| {
+        (thread.with(Option::is_some) || profile.with(Option::is_some)) && pane_w.with(Option::is_none)
+    });
+    (pane_w, pane_full)
+}
+
 pub(super) fn stored_width(key: &str, default: f64) -> f64 {
     storage::get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -472,5 +517,31 @@ pub(super) fn empty_snapshot() -> Snapshot {
         messages: vec![],
         folders: vec![],
         paused: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread opened in a narrow window covers the chat at once: what reads the chat sees it so
+    /// before anything else runs.
+    #[test]
+    fn a_pane_over_the_whole_column_shows_at_once() {
+        let (thread, profile) = (RwSignal::new(None), RwSignal::new(None));
+        let (win_w, sidebar_w, thread_w) = (RwSignal::new(700.0), RwSignal::new(270.0), RwSignal::new(400.0));
+        let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
+        assert_eq!(pane_w.get_untracked(), None);
+        assert!(!pane_full.get_untracked());
+        thread.set(Some(42));
+        assert!(pane_full.get_untracked());
+        // A wide window has room for both.
+        win_w.set(1600.0);
+        assert!(!pane_full.get_untracked());
+        assert_eq!(pane_w.get_untracked(), Some(400.0));
+        thread.set(None);
+        profile.set(Some(UserId("u".into())));
+        win_w.set(700.0);
+        assert!(pane_full.get_untracked());
     }
 }

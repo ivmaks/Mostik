@@ -50,6 +50,13 @@ pub(super) fn apply_held_roles(chats: &mut [Chat]) {
     });
 }
 
+/// The user's own read marker of chat `chat` up to number `seq` (0: it did not say): the chat is
+/// read up to it, unless the user keeps it unread (`kept`, see `Ctx::kept_unread`). `deleted` are
+/// the numbers of the chat's deleted messages. Returns whether the snapshot changed.
+pub(super) fn own_seen(s: &mut Snapshot, kept: &super::KeptUnread, chat: &ChatId, seq: u64, deleted: &[u64]) -> bool {
+    !kept.contains_key(chat) && s.read_chat_to(chat, seq, deleted)
+}
+
 pub fn handle_event(c: Ctx, ev: LiveEvent) {
     match ev {
         LiveEvent::Upsert {
@@ -100,15 +107,26 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 c.older_changed.set(Some((chat_id, ts)));
             }
         }
-        LiveEvent::ThreadSeen { chat_id, parent } => c.threads.update(|list| {
+        LiveEvent::ThreadSeen {
+            chat_id,
+            parent,
+            seq_no,
+            ..
+        } => c.threads.update(|list| {
             if let Some(t) = list
                 .iter_mut()
                 .find(|t| t.parent.chat_id == chat_id && t.parent.ts == parent)
             {
-                t.read();
+                t.read_to(seq_no);
             }
         }),
-        LiveEvent::Seen { chat_id } => c.snap.update(|s| s.read_chat(&chat_id)),
+        LiveEvent::Seen { chat_id, seq_no, .. } => {
+            let deleted = super::snapshot::deleted_of(&chat_id);
+            c.kept_unread.with_untracked(|kept| {
+                c.snap
+                    .try_maybe_update(|s| (own_seen(s, kept, &chat_id, seq_no, &deleted), ()));
+            });
+        }
         LiveEvent::PeerSeen {
             chat_id,
             user,

@@ -12,7 +12,7 @@ use super::call_activity::{check_calls, observe_notes};
 use super::chats::{forget_fresh, jump_to_message, load_latest, open_chat};
 use super::events::handle_event;
 use super::people::refresh_presence;
-use super::snapshot::keep_known;
+use super::snapshot::{keep_known, recount_loaded};
 use super::threads::{load_thread, load_threads};
 
 pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
@@ -318,45 +318,21 @@ pub fn subscribe(c: Ctx) {
     });
 }
 
-/// The fresh snapshot after a reconnection. The chat list, counters and presence come from it,
+/// The fresh snapshot after a reconnection. The chat list, counters and presence come from it
+/// (a chat whose unread messages are all loaded counts them itself, see [`recount_loaded`]),
 /// but the messages already shown stay (the snapshot has only the last one of each chat), so the
 /// open chat does not blank out; it then gets its latest page in place, keeping an edit in
 /// progress. An open thread stays and gets the replies missed while offline.
-fn reconnected(c: Ctx, mut fresh: Snapshot) {
+fn reconnected(c: Ctx, fresh: Snapshot) {
     forget_fresh();
     observe_notes(c, &fresh.messages, false);
     // Directory profiles may have changed meanwhile: they load again when opened, all but the
     // one on screen.
     let open = c.profile.get_untracked();
     c.profiles.update(|p| p.retain(|id, _| Some(id) == open.as_ref()));
-    c.snap.update(|s| {
-        let old = std::mem::take(&mut s.messages);
-        // The snapshot has no presence (everyone is offline in it): known people keep theirs
-        // until the poll below, otherwise every dot turns gray after each reconnection.
-        for u in &mut fresh.users {
-            if let Some(known) = s.users.iter().find(|x| x.id == u.id) {
-                u.presence = known.presence;
-                u.availability = known.availability;
-                u.status = known.status.clone();
-            }
-        }
-        fresh.learn_users(std::mem::take(&mut s.users));
-        // A role change that came while the snapshot was on its way is newer than the snapshot's.
-        super::events::apply_held_roles(&mut fresh.chats);
-        for ch in &mut fresh.chats {
-            if let Some(known) = s.chat(&ch.id).and_then(|k| k.role) {
-                ch.keep_newer_role(known);
-            }
-        }
-        let mut messages: Vec<Message> = fresh.messages.into_iter().map(|m| keep_known(m, &old)).collect();
-        for m in old {
-            if !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
-                messages.push(m);
-            }
-        }
-        fresh.messages = messages;
-        *s = fresh;
-    });
+    let deleted = c.deleted.get_untracked();
+    c.kept_unread
+        .with_untracked(|kept| c.snap.update(|s| merge_fresh(s, fresh, &deleted, kept)));
     check_calls(c);
     refresh_presence(c);
     load_threads(c);
@@ -369,6 +345,58 @@ fn reconnected(c: Ctx, mut fresh: Snapshot) {
     }
 }
 
+/// The fresh snapshot `fresh` in place of `s` after a reconnection (see [`reconnected`]). `deleted`
+/// are the messages deleted this session: the snapshot may have been taken before a deletion came,
+/// and would bring the message back. A chat the user keeps unread (`kept`, see `Ctx::kept_unread`)
+/// keeps its read position here, whatever was read elsewhere meanwhile, and Telemost's count is
+/// taken from it.
+fn merge_fresh(
+    s: &mut Snapshot,
+    mut fresh: Snapshot,
+    deleted: &std::collections::VecDeque<(ChatId, Timestamp)>,
+    kept: &super::KeptUnread,
+) {
+    let old = std::mem::take(&mut s.messages);
+    // The snapshot has no presence (everyone is offline in it): known people keep theirs
+    // until the poll, otherwise every dot turns gray after each reconnection.
+    for u in &mut fresh.users {
+        if let Some(known) = s.users.iter().find(|x| x.id == u.id) {
+            u.presence = known.presence;
+            u.availability = known.availability;
+            u.status = known.status.clone();
+        }
+    }
+    fresh.learn_users(std::mem::take(&mut s.users));
+    // A role change that came while the snapshot was on its way is newer than the snapshot's.
+    super::events::apply_held_roles(&mut fresh.chats);
+    for ch in &mut fresh.chats {
+        if let Some(known) = s.chat(&ch.id).and_then(|k| k.role) {
+            ch.keep_newer_role(known);
+        }
+        if kept.contains_key(&ch.id)
+            && let Some(seen) = s.chat(&ch.id).and_then(|k| k.seen_seq)
+        {
+            ch.seen_seq = Some(seen);
+            ch.unread = u32::try_from(ch.last_seq.saturating_sub(seen)).unwrap_or(u32::MAX);
+        }
+    }
+    let mut messages: Vec<Message> = fresh
+        .messages
+        .into_iter()
+        .filter(|m| !deleted.contains(&(m.chat_id.clone(), m.ts)))
+        .map(|m| keep_known(m, &old))
+        .collect();
+    for m in old {
+        if !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
+            messages.push(m);
+        }
+    }
+    fresh.messages = messages;
+    *s = fresh;
+    // Telemost's counts take in the messages deleted since they came.
+    recount_loaded(s);
+}
+
 /// Installs the available update; the app restarts on success, so only an error comes back.
 pub fn install_update(c: Ctx) {
     spawn_local(async move {
@@ -376,4 +404,92 @@ pub fn install_update(c: Ctx) {
             c.error.set(Some(e));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(ts: Timestamp, seq_no: u64, text: &str) -> Message {
+        Message {
+            chat_id: ChatId("general".into()),
+            ts,
+            author: UserId("anna".into()),
+            text: text.into(),
+            thread_parent: None,
+            edited: false,
+            important: false,
+            reactions: vec![],
+            thread: None,
+            seq_no,
+            attachments: vec![],
+            forwarded: vec![],
+            call: None,
+            system: None,
+            media: None,
+            reads: None,
+        }
+    }
+
+    /// A deleted unread message stays out of the count after a reconnection, whether the loaded
+    /// feed has every unread message or not, and the snapshot does not bring it back.
+    #[test]
+    fn a_deleted_unread_message_stays_out_of_the_count_after_a_reconnection() {
+        let general = ChatId("general".into());
+        // Loaded: 7 (read), 8 (a mention); 9 came and was deleted.
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.messages = vec![message(700, 7, "read"), message(800, 8, "@all news")];
+        crate::ops::snapshot::note_deleted(&general, 9);
+        let deleted = std::collections::VecDeque::from([(general.clone(), 900)]);
+        let fresh = |last_seq, unread, last: Message| {
+            let mut fresh = mostik_core::mock::demo(1_794_300_000_000_000);
+            let ch = fresh.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+            (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq) = (unread, 0, last_seq, Some(7));
+            fresh.messages = vec![last];
+            fresh
+        };
+        let counts = |s: &Snapshot| s.chat(&general).map(|ch| (ch.unread, ch.mentions));
+        // The snapshot was taken before the deletion came: Telemost counts 8 and 9, and its last
+        // message is 9. It does not come back, and only 8 counts, with its mention.
+        let mut a = s.clone();
+        merge_fresh(
+            &mut a,
+            fresh(9, 2, message(900, 9, "deleted")),
+            &deleted,
+            &Default::default(),
+        );
+        assert!(!a.messages.iter().any(|m| m.ts == 900));
+        assert_eq!(counts(&a), Some((1, 1)));
+        // 10 and 11 came while offline, the snapshot has only 11: Telemost's count of 4 less the
+        // deletion known, the mention of what is loaded.
+        merge_fresh(
+            &mut s,
+            fresh(11, 4, message(1100, 11, "last")),
+            &deleted,
+            &Default::default(),
+        );
+        assert_eq!(counts(&s), Some((3, 1)));
+    }
+
+    /// A chat the user keeps unread here stays unread through a reconnection, though it was read
+    /// on another device meanwhile; what came while offline counts too.
+    #[test]
+    fn a_chat_kept_unread_stays_unread_through_a_reconnection() {
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.messages = vec![message(700, 7, "read"), message(800, 8, "@all news")];
+        if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == general) {
+            (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq) = (1, 1, 8, Some(7));
+        }
+        let mut kept = crate::ops::KeptUnread::new();
+        crate::ops::messages::mark_unread_in(&mut s, &mut kept, &message(800, 8, "@all news"), 1);
+        // Read to the end on another device; 9 came while offline.
+        let mut fresh = mostik_core::mock::demo(1_794_300_000_000_000);
+        let ch = fresh.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq) = (0, 0, 9, Some(9));
+        fresh.messages = vec![message(900, 9, "last")];
+        merge_fresh(&mut s, fresh, &Default::default(), &kept);
+        let ch = s.chat(&general).unwrap();
+        assert_eq!((ch.unread, ch.mentions, ch.seen_seq), (2, 1, Some(7)));
+    }
 }

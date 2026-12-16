@@ -918,13 +918,19 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
                 reads: reads(sm),
             });
         }
+        // How far: messages after it stay unread, and a late marker reads no newer one.
+        let (ts, seq_no) = (n(seen, &["Timestamp"]).unwrap_or(0), n(seen, &["SeqNo"]).unwrap_or(0));
         return Some(match thread_parent(chat) {
             Some((chat_id, parent)) => LiveEvent::ThreadSeen {
                 chat_id: ChatId(chat_id),
                 parent,
+                ts,
+                seq_no,
             },
             None => LiveEvent::Seen {
                 chat_id: ChatId(chat.to_owned()),
+                ts,
+                seq_no,
             },
         });
     }
@@ -1585,7 +1591,9 @@ mod tests {
             from_push(&seen, Some(&me)),
             Some(LiveEvent::ThreadSeen {
                 chat_id: ChatId("0/0/abc".into()),
-                parent: 42
+                parent: 42,
+                ts: 0,
+                seq_no: 5
             })
         );
     }
@@ -1654,7 +1662,9 @@ mod tests {
             from_push(&seen("aa-1"), Some(&me)),
             Some(LiveEvent::ThreadSeen {
                 chat_id: ChatId(dm.into()),
-                parent: 42
+                parent: 42,
+                ts: 50,
+                seq_no: 1
             })
         );
         // The peer's read of a thread is not a read of the chat.
@@ -1703,7 +1713,9 @@ mod tests {
             from_push(&seen, Some(&me)),
             Some(LiveEvent::ThreadSeen {
                 chat_id: ChatId(notes.into()),
-                parent: 42
+                parent: 42,
+                ts: 50,
+                seq_no: 1
             })
         );
     }
@@ -1833,12 +1845,15 @@ mod tests {
                 }),
             })
         );
-        // A thread has no receipts; one's own marker is a read on another device, as before.
+        // A thread has no receipts; one's own marker is a read on another device, as before, up
+        // to the message it points at.
         assert_eq!(from_push(&marker("100/0/abc_42", "peer"), Some(&me)), None);
         assert_eq!(
             from_push(&marker("me_peer", "me"), Some(&me)),
             Some(LiveEvent::Seen {
-                chat_id: ChatId("me_peer".into())
+                chat_id: ChatId("me_peer".into()),
+                ts: 460,
+                seq_no: 55
             })
         );
         assert_eq!(from_push(&marker("me_peer", "peer"), None), None);
@@ -2778,7 +2793,9 @@ mod tests {
         assert_eq!(
             from_push(&seen, Some(&me)),
             Some(LiveEvent::Seen {
-                chat_id: ChatId("c".into())
+                chat_id: ChatId("c".into()),
+                ts: 0,
+                seq_no: 3
             })
         );
         let edited = json!({"ClientMessage": {"Plain": {"ChatId": "c", "Text": {"MessageText": "x"}}}, "ServerMessageInfo": {"Timestamp": 7, "LastEditTimestamp": 9, "From": {"Guid": "u1"}}});

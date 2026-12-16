@@ -67,7 +67,9 @@ pub async fn history(
     users.extend(unnamed_mentions(&data.messages, &users));
     if let Ok(mut sh) = live.shared.lock() {
         if span == Span::Before(None) && thread.is_none() {
-            sh.last.extend(data.last);
+            for (chat, at) in data.last {
+                sh.advance_last(chat, at);
+            }
         }
         // Someone already known by name needs no directory request; a stand-in name is not known.
         users.retain(|u| !sh.names.contains_key(&u.id.0));

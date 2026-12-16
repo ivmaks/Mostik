@@ -260,7 +260,7 @@ pub(super) fn DmList() -> impl IntoView {
                             </span>
                             <span class="dm-preview">{preview}</span>
                         </span>
-                        {ch.unread_count().map(|(n, quiet)| view! { <span class="badge" class:quiet=quiet>{n}</span> })}
+                        {super::sidebar::unread_mark(&ch)}
                     </button>
                 }
             }).collect_view()}

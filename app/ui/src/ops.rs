@@ -24,15 +24,15 @@ use crate::bridge;
 
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
-    history_loaded, jump_to_message, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message,
-    read_in_sight, recount_soon, stop_older,
+    Front, front, front_changed, history_loaded, jump_to_message, leave_chat, load_older, mark_chat_read, navigate,
+    open_chat, pinned_message, read_in_sight, recount_soon, stop_older,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
 pub use messages::{
-    Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit, forget_outgoing, forward,
-    has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send, start_reply, toggle_important,
-    toggle_reaction, typing, upload_progress,
+    KeptUnread, Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
+    forget_outgoing, forward, has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send,
+    start_reply, toggle_important, toggle_reaction, typing, upload_progress,
 };
 pub use people::{expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
 pub use plugins::{
@@ -234,6 +234,52 @@ mod tests {
         // Read to the end: nothing is held apart any more.
         s.read_chat(&general);
         assert_eq!((ch(&s).seen_seq, ch(&s).uncounted.len()), (Some(10), 0));
+    }
+
+    /// A read marker that came before its message: the message is not unread when it comes.
+    #[test]
+    fn a_message_read_before_it_came_is_not_unread() {
+        let general = ChatId("general".into());
+        let numbered = |ts, seq_no| Message {
+            seq_no,
+            ..message(ts, "news")
+        };
+        let mut s = snapshot(vec![numbered(1100, 11)]);
+        s.read_chat(&general);
+        // Read on another device up to 12, which is not here yet.
+        assert!(s.read_chat_to(&general, 12, &[]));
+        assert!(add_new(&mut s, &numbered(1200, 12), false, None));
+        assert_eq!(counters(&s), (0, 0));
+        assert!(add_new(&mut s, &numbered(1300, 13), false, None));
+        assert_eq!(counters(&s), (1, 0));
+    }
+
+    /// A message found deleted by a page (deleted while offline) leaves the count once, though the
+    /// older unread ones are not loaded and the count cannot be made afresh.
+    #[test]
+    fn a_message_found_deleted_leaves_the_count_once() {
+        let general = ChatId("general".into());
+        let numbered = |ts, seq_no, text| Message {
+            seq_no,
+            ..message(ts, text)
+        };
+        let gone = numbered(2500, 25, "@all gone");
+        let mut s = snapshot(vec![numbered(2400, 24, "a"), numbered(2600, 26, "b")]);
+        if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == general) {
+            (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq) = (16, 1, 26, Some(10));
+        }
+        snapshot::deleted_unseen(&mut s, &gone);
+        assert_eq!(counters(&s), (15, 0));
+        snapshot::deleted_unseen(&mut s, &gone);
+        assert_eq!(counters(&s), (15, 0));
+        // A read one, or the user's own, never counted.
+        snapshot::deleted_unseen(&mut s, &numbered(900, 9, "old"));
+        let mine = Message {
+            author: s.me.clone(),
+            ..numbered(2700, 27, "mine")
+        };
+        snapshot::deleted_unseen(&mut s, &mine);
+        assert_eq!(counters(&s), (15, 0));
     }
 
     #[test]

@@ -834,34 +834,147 @@ pub fn typing(c: Ctx, chat: ChatId) {
     });
 }
 
-/// "Mark unread" from this message, as in Slack.
+thread_local! {
+    /// The number of the last "Mark unread" ([`UnreadMark`]).
+    static UNREAD_OP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A "Mark unread" that keeps its chat unread (see `Ctx::kept_unread`): its number, and what the
+/// chat was before it, to put back if Telemost refuses it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnreadMark {
+    op: u64,
+    unread: u32,
+    mentions: u32,
+    seen_seq: Option<u64>,
+    uncounted: Vec<u64>,
+    /// The number of the latest message known then: those after it came meanwhile.
+    latest: u64,
+}
+
+/// The "Mark unread" actions that keep each chat unread, the latest last.
+pub type KeptUnread = std::collections::HashMap<ChatId, Vec<UnreadMark>>;
+
+/// "Mark unread" from this message, as in Slack: the chat stays unread until the user comes back to
+/// it. Shown at once, before Telemost answers, so that what happens meanwhile comes after it.
 pub fn mark_unread(c: Ctx, m: &Message) {
     let m = m.clone();
+    let op = UNREAD_OP.get() + 1;
+    UNREAD_OP.set(op);
+    let mut kept = c.kept_unread.get_untracked();
+    c.snap.update(|s| mark_unread_in(s, &mut kept, &m, op));
+    c.kept_unread.set(kept);
+    if !c.live {
+        return;
+    }
     spawn_local(async move {
-        if c.live
-            && let Err(e) = bridge::mark_unread(&m.chat_id.0, m.ts, m.seq_no).await
-        {
-            return failed(c, tr().err_settings, e);
-        }
-        c.snap.update(|s| {
-            let n = s
-                .messages
-                .iter()
-                .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts)
-                .count() as u32;
-            if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-                ch.unread = n.max(1);
-                // The read position goes back to just before it, as Telemost's does.
-                if m.seq_no > 0 {
-                    ch.seen_seq = Some(m.seq_no - 1);
-                }
-                // Every message from it on is counted now.
-                ch.uncounted.clear();
+        let answer = bridge::mark_unread(&m.chat_id.0, m.ts, m.seq_no).await;
+        let mut kept = c.kept_unread.get_untracked();
+        match answer {
+            Ok(()) => unread_taken(&mut kept, &m.chat_id, op),
+            Err(e) => {
+                let deleted = super::snapshot::deleted_of(&m.chat_id);
+                c.snap
+                    .try_maybe_update(|s| (unread_refused(s, &mut kept, &m.chat_id, op, &deleted), ()));
+                failed(c, tr().err_settings, e);
             }
-        });
-        // As in Slack: the chat stays unread until you come back to it.
-        c.hold_unread.set(Some(m.chat_id.clone()));
+        }
+        c.kept_unread.set(kept);
     });
+}
+
+/// "Mark unread" number `op` from message `m`: its chat is unread from it on ([`unread_from`]) and
+/// kept so, with what it was before.
+pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Message, op: u64) {
+    let Some(ch) = s.chat(&m.chat_id) else {
+        return;
+    };
+    let latest = feed_numbers(s, &m.chat_id).fold(ch.last_seq, u64::max);
+    let mark = UnreadMark {
+        op,
+        unread: ch.unread,
+        mentions: ch.mentions,
+        seen_seq: ch.seen_seq,
+        uncounted: ch.uncounted.clone(),
+        latest,
+    };
+    kept.entry(m.chat_id.clone()).or_default().push(mark);
+    unread_from(s, m);
+}
+
+/// The numbers of the loaded feed messages of chat `chat`.
+fn feed_numbers<'a>(s: &'a Snapshot, chat: &'a ChatId) -> impl Iterator<Item = u64> + 'a {
+    s.messages
+        .iter()
+        .filter(move |m| &m.chat_id == chat && m.thread_parent.is_none())
+        .map(|m| m.seq_no)
+}
+
+/// Telemost took "Mark unread" number `op` of chat `chat`: the ones before it can no longer be put
+/// back.
+pub(super) fn unread_taken(kept: &mut KeptUnread, chat: &ChatId, op: u64) {
+    if let Some(marks) = kept.get_mut(chat)
+        && let Some(i) = marks.iter().position(|k| k.op == op)
+    {
+        marks.drain(..i);
+    }
+}
+
+/// Telemost refused "Mark unread" number `op` of chat `chat`. The latest one: the chat is put back
+/// as it was before it, kept unread by the one before if any, with the messages that came meanwhile
+/// counted as they came. An earlier one: the next takes its place, to be put back to what was
+/// before both. Nothing if the user came back to the chat since. `deleted` are the numbers of the
+/// chat's deleted messages. Returns whether the snapshot changed.
+pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &ChatId, op: u64, deleted: &[u64]) -> bool {
+    let Some(marks) = kept.get_mut(chat) else {
+        return false;
+    };
+    let Some(i) = marks.iter().position(|k| k.op == op) else {
+        return false;
+    };
+    let mark = marks.remove(i);
+    if let Some(next) = marks.get_mut(i) {
+        *next = UnreadMark { op: next.op, ..mark };
+        return false;
+    }
+    if marks.is_empty() {
+        kept.remove(chat);
+    }
+    // What came after it, as `add_new` counted it.
+    let came: Vec<&Message> = s
+        .messages
+        .iter()
+        .filter(|m| &m.chat_id == chat && m.thread_parent.is_none() && m.seq_no > mark.latest)
+        .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no))
+        .collect();
+    let mentions = came.iter().filter(|m| s.mentions_me(&m.text)).count() as u32;
+    let came = came.len() as u32;
+    let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) else {
+        return false;
+    };
+    ch.unread = mark.unread.saturating_add(came);
+    ch.mentions = mark.mentions.saturating_add(mentions);
+    ch.seen_seq = mark.seen_seq;
+    ch.uncounted = mark.uncounted;
+    true
+}
+
+/// The chat of message `m` unread from it on: its read position just before it, as Telemost's
+/// goes, and every loaded message from it on counted.
+pub(super) fn unread_from(s: &mut Snapshot, m: &Message) {
+    let n = s
+        .messages
+        .iter()
+        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts)
+        .count() as u32;
+    if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
+        ch.unread = n.max(1);
+        if m.seq_no > 0 {
+            ch.seen_seq = Some(m.seq_no - 1);
+        }
+        // Every message from it on is counted now.
+        ch.uncounted.clear();
+    }
 }
 
 /// Pins a message in the chat or unpins it (`pin = false`).
@@ -942,6 +1055,69 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
 mod tests {
     use super::super::session::gone_at_startup;
     use super::*;
+
+    /// "Mark unread" keeps the chat unread whatever read marker of the user's comes (a late one of
+    /// the read before it, one that does not say how far) until the user comes back to it. A refused
+    /// one undoes only itself, and what came meanwhile stays unread.
+    #[test]
+    fn mark_unread_holds_until_the_user_comes_back() {
+        use crate::ops::events::own_seen;
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let message = |ts, seq_no| Message {
+            chat_id: general.clone(),
+            ts,
+            author: UserId("anna".into()),
+            text: String::new(),
+            thread_parent: None,
+            edited: false,
+            important: false,
+            reactions: vec![],
+            thread: None,
+            seq_no,
+            attachments: vec![],
+            forwarded: vec![],
+            call: None,
+            system: None,
+            media: None,
+            reads: None,
+        };
+        s.messages = vec![message(1000, 10), message(1100, 11), message(1200, 12)];
+        if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == general) {
+            (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq) = (0, 0, 12, Some(12));
+        }
+        let state = |s: &Snapshot| s.chat(&general).map(|ch| (ch.unread, ch.seen_seq));
+        let ops = |kept: &KeptUnread| kept.get(&general).map(|v| v.iter().map(|k| k.op).collect::<Vec<_>>());
+        let mut kept = KeptUnread::new();
+        // "Mark unread" from 11, which Telemost takes.
+        mark_unread_in(&mut s, &mut kept, &message(1100, 11), 1);
+        unread_taken(&mut kept, &general, 1);
+        assert_eq!(state(&s), Some((2, Some(10))));
+        // The marker of the read when the chat was opened comes late; one that says nothing.
+        assert!(!own_seen(&mut s, &kept, &general, 12, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 0, &[]));
+        assert_eq!(state(&s), Some((2, Some(10))));
+        // Marked unread again from 12; 13 comes meanwhile; Telemost refuses it: the chat is as the
+        // first one left it, kept unread by it, with 13 counted.
+        mark_unread_in(&mut s, &mut kept, &message(1200, 12), 2);
+        assert_eq!(state(&s), Some((1, Some(11))));
+        assert!(crate::ops::snapshot::add_new(&mut s, &message(1300, 13), false, None));
+        assert!(unread_refused(&mut s, &mut kept, &general, 2, &[]));
+        assert_eq!((state(&s), ops(&kept)), (Some((3, Some(10))), Some(vec![1])));
+        assert!(!own_seen(&mut s, &kept, &general, 13, &[]));
+        // The user comes back (`chats::release_unread`): a read marker counts again.
+        kept.remove(&general);
+        assert!(own_seen(&mut s, &kept, &general, 13, &[]));
+        assert_eq!(state(&s), Some((0, Some(13))));
+        // From 11 and then from 12, both on their way; the first is refused: nothing changes yet,
+        // and the second, refused too, puts back what was before both.
+        mark_unread_in(&mut s, &mut kept, &message(1100, 11), 3);
+        mark_unread_in(&mut s, &mut kept, &message(1200, 12), 4);
+        assert!(!unread_refused(&mut s, &mut kept, &general, 3, &[]));
+        assert_eq!((state(&s), ops(&kept)), (Some((2, Some(11))), Some(vec![4])));
+        assert!(unread_refused(&mut s, &mut kept, &general, 4, &[]));
+        assert_eq!((state(&s), ops(&kept)), (Some((0, Some(13))), None));
+    }
 
     fn file(path: &str, size: u64, modified: u64) -> bridge::PendingFile {
         bridge::PendingFile {

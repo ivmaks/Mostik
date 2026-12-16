@@ -185,7 +185,8 @@ pub(super) fn add_page(c: Ctx, users: Vec<User>, messages: Vec<Message>) {
 fn select_chat(c: Ctx, id: ChatId, record: bool) -> bool {
     // The chat opens at its latest messages, as in Slack, whatever date it was jumped to.
     super::dates::end_jump(c);
-    c.hold_unread.set(None);
+    // Coming back to a chat the user marked unread.
+    release_unread(c, &id);
     // A highlight left in the chat the user goes from would keep the next chat's list off its
     // bottom.
     if c.highlight.with_untracked(Option::is_some) {
@@ -219,16 +220,12 @@ fn select_chat(c: Ctx, id: ChatId, record: bool) -> bool {
     c.current.set(id.clone());
     c.thread.set(None);
     c.editing.set(None);
-    let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
-    if read_on_open {
-        c.snap.update(|s| s.read_chat(&id));
-    }
+    // Read once its messages are on screen ([`front_changed`]), not here: a profile over the whole
+    // column may hide them still. Telemost hears of it then, even with nothing counted unread.
+    READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
     if c.live && FRESH.with_borrow(|f| f.contains(&id)) {
         // What `load_latest` would do after loading.
         recount_soon(c);
-        if read_on_open {
-            mark_read(c, id);
-        }
         return false;
     }
     c.live
@@ -476,6 +473,19 @@ pub(super) fn merge_page(
     out
 }
 
+/// The numbered feed messages loaded `before` a page that the feed after it, `feed`, no longer has
+/// though they are within the page, from its oldest record (`from`) on: they were deleted. Older
+/// ones are only out of the page.
+fn vanished<'a>(before: &'a [Message], feed: &[Message], from: Option<Timestamp>) -> Vec<&'a Message> {
+    let Some(from) = from else {
+        return vec![];
+    };
+    before
+        .iter()
+        .filter(|m| m.seq_no > 0 && m.ts >= from && !feed.iter().any(|f| f.ts == m.ts))
+        .collect()
+}
+
 /// Puts the latest page of chat `id` in place of its loaded history; `had` is what the feed had
 /// when the page was asked for.
 fn apply_latest(
@@ -492,8 +502,10 @@ fn apply_latest(
             let full = !page.more;
             FRESH.with_borrow_mut(|f| f.insert(id.clone()));
             RECOUNT.with_borrow_mut(|r| r.remove(id));
-            set_cursor(id, page_start(None, &page));
+            let from = page_start(None, &page);
+            set_cursor(id, from);
             let deleted = c.deleted.get_untracked();
+            let read = read_on_open && reading(c, id);
             c.snap.update(|s| {
                 s.learn_users(page.users);
                 if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
@@ -504,14 +516,21 @@ fn apply_latest(
                     .messages
                     .extract_if(.., |m| &m.chat_id == id && m.thread_parent.is_none() && !m.is_ringing())
                     .collect();
-                s.messages.extend(merge_page(
-                    page.messages,
-                    page.newest,
-                    old,
-                    had,
-                    &deleted,
-                    &reacted_since(mark),
-                ));
+                let before = old.clone();
+                let feed = merge_page(page.messages, page.newest, old, had, &deleted, &reacted_since(mark));
+                // Deleted while no push could tell (offline): the page has them no more. Each
+                // leaves the counts once, even where they cannot be counted afresh below.
+                for m in vanished(&before, &feed, from) {
+                    super::snapshot::deleted_unseen(s, m);
+                }
+                s.messages.extend(feed);
+                // The latest messages are in, without those deleted meanwhile: the chat in front
+                // is read up to them, another counts them if they are all its unread ones.
+                if read {
+                    s.read_chat(id);
+                } else {
+                    super::snapshot::count_exactly(s, id, &super::snapshot::deleted_of(id));
+                }
             });
             c.exhausted.update(|e| {
                 if full {
@@ -528,7 +547,7 @@ fn apply_latest(
             // window after a reconnection, nor one the user marked unread. The window gets it read
             // when it comes back in front ([`read_in_sight`]).
             if read_on_open {
-                if reading(c, id) {
+                if read {
                     mark_read(c, id.clone());
                 } else if c.current.with_untracked(|cur| cur == id) {
                     READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
@@ -630,15 +649,16 @@ fn in_feed(c: Ctx, chat: &ChatId, ts: Timestamp) -> bool {
 }
 
 thread_local! {
-    /// The open chat whose latest page came while the window was out of sight: it is read when the
-    /// window comes back, even with no unread messages counted.
+    /// The open chat that Telemost is to hear is read once it is in front ([`read_in_sight`]), even
+    /// with no unread messages counted: one just selected, or whose latest page came while it was
+    /// out of sight.
     static READ_LATER: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The window is back in front of the user: the open chat and thread, which counted what came
-/// meanwhile as unread, are read now, as in Slack.
+/// The window is back in front of the user, or the open chat's messages came on screen
+/// ([`front_changed`]): the open chat and thread, which counted what came meanwhile as unread, are
+/// read now, as in Slack.
 pub fn read_in_sight(c: Ctx) {
-    let later = READ_LATER.with_borrow_mut(Option::take);
     if !c.settings.with_untracked(|s| s.mark_read_on_open) || !in_sight() {
         return;
     }
@@ -656,6 +676,8 @@ pub fn read_in_sight(c: Ctx) {
     if !reading(c, &id) {
         return;
     }
+    // Taken only now: a chat under a page keeps it for when it is back in front.
+    let later = READ_LATER.with_borrow_mut(Option::take);
     let had_unread = c
         .snap
         .try_maybe_update(|s| {
@@ -668,6 +690,73 @@ pub fn read_in_sight(c: Ctx) {
         .unwrap_or(false);
     if had_unread || later.as_ref() == Some(&id) {
         mark_read(c, id);
+    }
+}
+
+/// What of the open chat is in front of the user, as far as the layout goes: which chat it is,
+/// whether a page of the Home view ("Threads", "Drafts & sent", a plugin's chat) covers it, and
+/// whether its messages show (not "Files" or "Pinned", not a thread or profile taking the whole
+/// column).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Front {
+    pub chat: ChatId,
+    pub covered: bool,
+    pub feed: bool,
+}
+
+impl Front {
+    /// Whether the chat's messages are on screen.
+    pub fn shown(&self) -> bool {
+        !self.covered && self.feed
+    }
+
+    /// Whether going from `was` to `self` comes back to the chat from a page: a visit anew, as
+    /// selecting it again.
+    fn back_from_page(&self, was: Option<&Front>) -> bool {
+        was.is_some_and(|w| w.covered) && !self.covered
+    }
+
+    /// Whether going from `was` to `self` brings messages on screen that were not: the chat's
+    /// again, or another chat's.
+    fn shown_anew(&self, was: Option<&Front>) -> bool {
+        self.shown() && was.is_some_and(|w| !w.shown() || w.chat != self.chat)
+    }
+}
+
+/// What of the open chat is in front now (read without tracking).
+pub fn front(c: Ctx) -> Front {
+    Front {
+        chat: c.current.get_untracked(),
+        covered: c.view.get_untracked().is_home_page(),
+        feed: c.chat_tab.get_untracked() == ChatTab::Messages && !c.pane_full.get_untracked(),
+    }
+}
+
+/// The layout changed from `was` to `now`. This is where the open chat is read, as in Slack: once
+/// its messages are on screen, whatever brought them there (a chat selected, a page or a pane
+/// closed, the "Messages" tab). Back from a page the chat is visited anew, so it is no longer kept
+/// unread. Clicking the open chat in the sidebar leaves the page before [`open_chat`], which then
+/// finds the chat in front and does nothing.
+pub fn front_changed(c: Ctx, was: Option<&Front>, now: &Front) {
+    if now.back_from_page(was) {
+        release_unread(c, &now.chat);
+    }
+    if now.shown_anew(was) {
+        read_in_sight(c);
+    }
+}
+
+/// Whether the user keeps chat `id` unread ([`Ctx::kept_unread`]).
+pub(super) fn kept_unread(c: Ctx, id: &ChatId) -> bool {
+    c.kept_unread.with_untracked(|k| k.contains_key(id))
+}
+
+/// The user is back in chat `id`, or read it: it is kept unread no more.
+pub(super) fn release_unread(c: Ctx, id: &ChatId) {
+    if kept_unread(c, id) {
+        c.kept_unread.update(|k| {
+            k.remove(id);
+        });
     }
 }
 
@@ -684,9 +773,7 @@ pub async fn pinned_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option
 
 /// "Mark as read" from the chat menu.
 pub fn mark_chat_read(c: Ctx, id: ChatId) {
-    if c.hold_unread.with_untracked(|h| h.as_ref() == Some(&id)) {
-        c.hold_unread.set(None);
-    }
+    release_unread(c, &id);
     c.snap.update(|s| s.read_chat(&id));
     mark_read(c, id);
 }
@@ -968,5 +1055,60 @@ mod tests {
         let secs: Vec<u64> = (1..=8).map(|n| older_retry_pause(n).as_secs()).collect();
         assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(older_retry_pause(u32::MAX).as_secs(), 30);
+    }
+
+    /// A message the latest page no longer has, within the page, was deleted while offline; one
+    /// older than the page is only out of it.
+    #[test]
+    fn a_message_missing_from_the_latest_page_was_deleted() {
+        let feed = vec![m(100, "a"), m(300, "c")];
+        let numbered = |ts, seq_no| Message { seq_no, ..m(ts, "") };
+        let before = [
+            numbered(50, 4),
+            numbered(100, 5),
+            numbered(200, 6),
+            numbered(300, 7),
+            numbered(250, 0),
+        ];
+        let seqs = |from| {
+            vanished(&before, &feed, from)
+                .iter()
+                .map(|m| m.seq_no)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs(Some(100)), [6]);
+        assert_eq!(seqs(Some(40)), [4, 6]);
+        assert!(seqs(None).is_empty());
+    }
+
+    #[test]
+    fn the_open_chat_is_read_once_its_messages_are_on_screen() {
+        let front = |chat: &str, covered, feed| Front {
+            chat: ChatId(chat.into()),
+            covered,
+            feed,
+        };
+        let (page, chat, files) = (
+            front("a", true, true),
+            front("a", false, true),
+            front("a", false, false),
+        );
+        let (pane, other) = (front("b", false, false), front("b", false, true));
+        // Back from "Threads" or "Drafts": a visit anew, its messages on screen again.
+        assert!(chat.back_from_page(Some(&page)) && chat.shown_anew(Some(&page)));
+        // To "Files" from a page: a visit anew, but no message is on screen to read.
+        assert!(files.back_from_page(Some(&page)) && !files.shown_anew(Some(&page)));
+        // Back to the messages from "Files", or from a thread over the whole column: read, though
+        // not a visit anew (a chat marked unread stays so).
+        assert!(chat.shown_anew(Some(&files)) && !chat.back_from_page(Some(&files)));
+        // Another chat selected: read if its messages show, not under a profile over the column.
+        assert!(other.shown_anew(Some(&chat)));
+        assert!(!pane.shown_anew(Some(&chat)));
+        assert!(other.shown_anew(Some(&pane)));
+        // From one page to another, or staying in the chat: nothing.
+        assert!(!page.back_from_page(Some(&page)) && !page.shown_anew(Some(&page)));
+        assert!(!chat.back_from_page(Some(&chat)) && !chat.shown_anew(Some(&chat)));
+        // The view has only started.
+        assert!(!chat.back_from_page(None) && !chat.shown_anew(None));
     }
 }
