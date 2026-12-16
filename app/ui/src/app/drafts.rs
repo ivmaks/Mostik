@@ -215,6 +215,15 @@ pub fn drop_draft(c: Ctx, key: &DraftKey) {
     }
 }
 
+/// The edit of field `key` was saved with the text `sent`: its draft goes, unless the user has typed on since.
+pub fn edit_saved(c: Ctx, key: &DraftKey, sent: &str) {
+    if c.drafts
+        .with_untracked(|d| d.get(key).is_some_and(|d| d.text.trim() == sent.trim()))
+    {
+        drop_draft(c, key);
+    }
+}
+
 /// The user left chat `chat`: its drafts go.
 pub fn forget_chat(c: Ctx, chat: &ChatId) {
     forget_chats(c, |id| id == chat);
@@ -327,6 +336,25 @@ pub fn save(d: &Drafts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edit saved takes its draft with it, but not what was typed while it was on its way, even emptied.
+    #[test]
+    fn an_edit_saved_keeps_what_was_typed_since() {
+        let c = crate::ops::test_ctx();
+        let key = DraftKey::Edit(ChatId("c".into()), 5);
+        let text = || c.drafts.with_untracked(|d| d.get(&key).map(|d| d.text.clone()));
+        for newer in ["C", ""] {
+            set_text(c, &key, newer, None);
+            edit_saved(c, &key, "B");
+            assert_eq!(text().as_deref(), Some(newer));
+        }
+        set_text(c, &key, "B ", None);
+        edit_saved(c, &key, "B");
+        assert_eq!(text(), None);
+        // Cancelled meanwhile.
+        edit_saved(c, &key, "B");
+        assert_eq!(text(), None);
+    }
 
     #[test]
     fn taking_a_draft_clears_only_its_place_and_accepts_the_next_text() {

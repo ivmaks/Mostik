@@ -119,24 +119,15 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
                 return close();
             }
             let m = base.msg;
-            let key = (msg.chat_id.clone(), msg.ts);
             let (close, edit_key) = (close.clone(), edit_key.clone());
             spawn_local(async move {
-                match ops::edit(c, m, t).await {
-                    // Only the editor that sent it closes: while the edit went, the user may have
-                    // closed it and opened another one, of this very message too. Its signals are
-                    // gone with it.
-                    Ok(()) if text.try_get_untracked().is_some() => close(),
-                    // Its draft is saved, unless an editor of the message is open again and
-                    // keeps what is typed in it.
-                    Ok(())
-                        if !c
-                            .editing
-                            .with_untracked(|e| e.as_ref().is_some_and(|e| (&e.chat_id, e.ts) == (&key.0, key.1))) =>
-                    {
-                        drafts::drop_draft(c, &edit_key)
-                    }
-                    Ok(()) => {}
+                match ops::edit(c, m, t.clone()).await {
+                    // Only the editor that sent it closes, and not with more typed in it since: while the
+                    // edit went, the user may have closed it and opened another one, of this very message
+                    // too. Its signals are gone with it.
+                    Ok(()) if text.try_get_untracked().is_some_and(|now| now.trim() == t) => close(),
+                    // What was typed since, here or in an editor built again, stays to be saved.
+                    Ok(()) => drafts::edit_saved(c, &edit_key, &t),
                     Err(e) => ops::failed(c, tr().err_not_sent, e),
                 }
             });
