@@ -284,10 +284,13 @@ pub(super) fn Photo(src: String, class: &'static str, #[prop(optional)] style: S
         };
         fails.update_value(|n| *n += 1);
         let (img, src) = (event_target::<web_sys::Element>(&e), again.clone());
-        // The same address set anew loads again.
+        // The same address set anew loads again. The view built again for another person has the same
+        // `<img>`: it has their address by now.
         set_timeout(
             move || {
-                let _ = img.set_attribute("src", &src);
+                if img.get_attribute("src").as_ref() == Some(&src) {
+                    let _ = img.set_attribute("src", &src);
+                }
             },
             std::time::Duration::from_secs(*pause),
         );
