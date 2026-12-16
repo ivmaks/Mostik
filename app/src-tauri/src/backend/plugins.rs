@@ -3764,9 +3764,11 @@ async fn install_module(
             return Err(why);
         }
         let installed = inner.entry(&m.id).map(|e| e.record.clone());
-        (installed, inner.unverified.contains(&m.id))
+        // Loaded with no problem: its module file is there and is the one approved.
+        let sound = inner.entry(&m.id).is_some_and(|e| e.problem.is_none());
+        (installed, inner.unverified.contains(&m.id), sound)
     };
-    let (installed, untrusted) = installed;
+    let (installed, untrusted, sound) = installed;
     // What is installed as far as Mostik can vouch for it: a record that did not verify counts as
     // none (its name, version, permissions and publisher are whatever wrote it), and its data do
     // not go over.
@@ -3777,6 +3779,26 @@ async fn install_module(
         && let Some((_, why)) = &old.withdrawn
     {
         return Err(catalog::withdrawn_text(app, why));
+    }
+    // The very module that is installed: an "update" to it would only end its grants. A module file
+    // missing or changed on disk is repaired by installing it again as before.
+    if let Some(old) = trusted
+        && sound
+        && old.sha256 == plugin.sha256
+    {
+        return Err(t(
+            app,
+            format!(
+                "«{}» {} уже установлен, и этот файл тот же: менять нечего.",
+                m.name,
+                shown_version(&m.version)
+            ),
+            format!(
+                "“{}” {} is already installed, and this file is the same: nothing to change.",
+                m.name,
+                shown_version(&m.version)
+            ),
+        ));
     }
     // A signed plugin is replaced only by its publisher.
     if let Some(key) = trusted.and_then(|r| r.publisher.as_ref())
