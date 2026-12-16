@@ -142,6 +142,7 @@ async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live)
         // connection is replaced under, after its check: a connection of an ended session
         // changes nothing of the next one's.
         if slot.as_ref().is_some_and(|l| l.me.0 != me) {
+            super::files::end_session(state);
             super::plugins::end_account(app);
         }
         if let Some(known) = &known {
@@ -272,14 +273,9 @@ async fn end_session(app: &AppHandle, state: &AppState) -> Option<Arc<Live>> {
     super::plugins::end_session(state);
     super::voice::forget();
     let live = state.live.lock().await.take();
+    super::files::end_session(state);
     call::shutdown_session(app).await;
     crate::ring::forget(app);
-    if let Ok(mut allowed) = state.allowed_files.lock() {
-        allowed.clear();
-    }
-    if let Ok(mut kept) = state.kept_files.lock() {
-        kept.clear();
-    }
     if let Ok(mut known) = state.known_files.lock() {
         known.clear();
     }

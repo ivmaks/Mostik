@@ -327,21 +327,29 @@ fn main() {
                 } else {
                     Err("attachments are served to the main window only".into())
                 };
-                let response = match served {
+                match served {
                     // Never a page: a picture keeps its type, anything else goes as bytes, the type
                     // is not guessed, and whatever opens it runs in a sandbox, without scripts.
-                    Ok((bytes, kind)) => tauri::http::Response::builder()
-                        .header("Content-Type", backend::served_type(&kind))
-                        .header("X-Content-Type-Options", "nosniff")
-                        .header("Content-Security-Policy", "sandbox")
-                        .header("Cache-Control", "max-age=3600")
-                        .body(bytes),
-                    Err(e) => tauri::http::Response::builder()
-                        .status(if main { 404 } else { 403 })
-                        .body(e.into_bytes()),
-                };
-                if let Ok(r) = response {
-                    responder.respond(r);
+                    Ok(file) => {
+                        let response = tauri::http::Response::builder()
+                            .header("Content-Type", backend::served_type(&file.kind))
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", "sandbox")
+                            .header("Cache-Control", if file.local { "no-store" } else { "max-age=3600" })
+                            // Tauri needs an owned Vec for a body whose bytes are shared with the cache.
+                            .body(Vec::from(file.bytes));
+                        if let Ok(r) = response {
+                            responder.respond(r);
+                        }
+                    }
+                    Err(e) => {
+                        let response = tauri::http::Response::builder()
+                            .status(if main { 404 } else { 403 })
+                            .body(e.into_bytes());
+                        if let Ok(r) = response {
+                            responder.respond(r);
+                        }
+                    }
                 }
             });
         })
@@ -411,10 +419,10 @@ fn main() {
                 }
                 tauri::DragDropEvent::Drop { paths, position } => {
                     let _ = app.emit(backend::DRAG_EVENT, None::<(f64, f64)>);
-                    let files = backend::allow_files(app, paths);
-                    if !files.is_empty() {
+                    let picked = backend::allow_files(app, paths);
+                    if !picked.files.is_empty() || !picked.unopened.is_empty() || picked.limited {
                         let (x, y) = logical(position);
-                        let dropped = backend::Dropped { files, x, y };
+                        let dropped = backend::Dropped { picked, x, y };
                         let _ = app.emit(backend::FILES_EVENT, &dropped);
                     }
                 }

@@ -261,6 +261,13 @@ pub async fn start_call(app: AppHandle, args: Args<cmd::StartCall>) -> Result<Ou
     open_call(&app, chat_id, label, url).await
 }
 
+fn validate_join_url(url: Option<&str>) -> Result<(), String> {
+    if url.is_some_and(|url| !call::is_meeting_url(url)) {
+        return Err(cmd::CALL_UNKNOWN.into());
+    }
+    Ok(())
+}
+
 /// See [`start_call`]. Joining a call that rings for the user answers it, but only once its window
 /// is open: with another call open, no connection or a window that does not start it goes on
 /// ringing, and the refusal comes back, rather than stopping on every device for a call that never
@@ -274,6 +281,7 @@ pub(crate) async fn open_call(
     label: String,
     url: Option<String>,
 ) -> Result<(), String> {
+    validate_join_url(url.as_deref())?;
     let state = app.state::<AppState>();
     let session = state.session.current();
     let info = call::CallInfo {
@@ -419,6 +427,16 @@ pub(crate) async fn end_for_both(app: &AppHandle, call: Personal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_meeting_links_can_be_joined_from_a_chat() {
+        assert!(validate_join_url(None).is_ok());
+        assert!(validate_join_url(Some("https://telemost.360.yandex.ru/j/1234")).is_ok());
+        assert_eq!(
+            validate_join_url(Some("https://example.org/j/1234")),
+            Err(cmd::CALL_UNKNOWN.into())
+        );
+    }
 
     fn note(chat: &str, call: CallNote) -> Message {
         Message {

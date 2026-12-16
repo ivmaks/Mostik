@@ -90,15 +90,19 @@ use state::show_demo;
 pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
     let snap = RwSignal::new(empty_snapshot());
     let org = RwSignal::new(storage::get(ORG_KEY).and_then(|v| v.parse().ok()));
+    let folder_edits = RwSignal::new(ops::FolderEdits::default());
     let folder_list = Memo::new(move |_| {
         let chosen = org.get();
         snap.with(|s| {
             let key = org_key(s, chosen);
-            s.folders
+            let mut list = s
+                .folders
                 .iter()
                 .filter(|f| f.org == key)
                 .map(folders::from_telemost)
-                .collect::<folders::Folders>()
+                .collect::<folders::Folders>();
+            folder_edits.with(|edits| edits.apply(&key, &mut list));
+            list
         })
     });
     let settings = RwSignal::new(Settings::load());
@@ -201,6 +205,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         hidden: RwSignal::new(hidden::load()),
         kept: RwSignal::new(hidden::load_kept()),
         folders: folder_list,
+        folder_edits,
         sections: Memo::new(move |_| snap.with(|s| folder_list.with(|f| folders::arrange(&s.sections, f)))),
         org_now: Memo::new(move |_| {
             let chosen = org.get();
@@ -324,25 +329,9 @@ pub fn App() -> impl IntoView {
             return;
         }
         migrated.set_value(true);
-        let local = folders::take_local();
+        let local = folders::local();
         if !local.is_empty() {
-            ops::change_folders(c, move |list| {
-                for f in local {
-                    match list.iter_mut().find(|x| x.name == f.name) {
-                        Some(x) => {
-                            for id in f.chats {
-                                if !x.chats.contains(&id) {
-                                    x.chats.push(id);
-                                }
-                            }
-                        }
-                        None => list.push(folders::Folder {
-                            id: folders::new_id(list, ops::random_u64()),
-                            ..f
-                        }),
-                    }
-                }
-            });
+            ops::migrate_folders(c, local);
         }
     });
     // A hidden chat that got something new is an ordinary chat again.

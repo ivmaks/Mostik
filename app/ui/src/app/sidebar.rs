@@ -763,9 +763,11 @@ pub(super) fn chat_drop(c: Ctx) {
     };
     // Into a folder, or out of one back home.
     if to != d.section {
-        let into = folders::is_folder(&to).then_some(to.as_str());
-        let anchor = anchor.as_ref().map(|(id, after)| (id, *after));
-        ops::change_folders(c, |f| folders::move_chat(f, &d.chat, into, anchor));
+        let into = folders::is_folder(&to).then_some(to);
+        ops::change_folders(c, move |f| {
+            let anchor = anchor.as_ref().map(|(id, after)| (id, *after));
+            folders::move_chat(f, &d.chat, into.as_deref(), anchor)
+        });
         return;
     }
     let Some((anchor, after)) = anchor else { return };
@@ -808,10 +810,17 @@ pub(super) fn chat_drop(c: Ctx) {
         .chain(shown)
         .partition(|(id, _, _)| folders::is_folder(id));
     if !in_folders.is_empty() {
-        ops::change_folders(c, |f| {
+        ops::change_folders(c, move |f| {
+            if in_folders
+                .iter()
+                .any(|(id, _, _)| !f.iter().any(|folder| folder.id == *id))
+            {
+                return false;
+            }
             for (id, order, _) in &in_folders {
                 folders::reorder(f, id, order);
             }
+            true
         });
     }
     c.chat_order.update(|o| {

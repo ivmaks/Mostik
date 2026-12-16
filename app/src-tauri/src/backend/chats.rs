@@ -13,7 +13,9 @@ use mostik_ipc::cmd::{
 use mostik_ipc::{ChatDetails, DirectoryHits, FoundMessages};
 use mostik_yandex::clock;
 use mostik_yandex::convert;
+use mostik_yandex::web::WebError;
 use mostik_yandex::wire::HistoryRequest;
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
@@ -526,13 +528,58 @@ fn note_chat(live: &Live, chat: &Chat) {
     }
 }
 
-/// Changes a synced setting (`set_bucket`): reads the current value and version,
-/// applies `change` and writes it back whole. Retries on a version conflict.
-async fn update_bucket(live: &Live, name: &str, change: impl Fn(&mut Value)) -> Result<Value, String> {
+enum BucketError {
+    Web(WebError),
+    Refused { reason: String, status: Option<StatusCode> },
+    Contended,
+}
+
+impl From<BucketError> for String {
+    fn from(error: BucketError) -> Self {
+        match error {
+            BucketError::Web(e) => e.to_string(),
+            BucketError::Refused { reason, .. } => reason,
+            BucketError::Contended => {
+                "Telemost did not accept the setting: it is being changed on another device at the same time".into()
+            }
+        }
+    }
+}
+
+fn folder_save_error(error: BucketError) -> String {
+    match error {
+        BucketError::Contended => cmd::FOLDERS_STALE.into(),
+        BucketError::Web(ref e)
+            if matches!(e, WebError::TooMany { .. } | WebError::Unauthorized)
+                || matches!(e, WebError::Http(http) if !http.is_builder())
+                || e.is_transient() =>
+        {
+            eprintln!("saving chat folders: {e}");
+            cmd::FOLDERS_RETRY.into()
+        }
+        BucketError::Refused {
+            reason,
+            status: Some(status),
+        } if status.is_server_error() => {
+            eprintln!("saving chat folders: HTTP {status}, {reason}");
+            cmd::FOLDERS_RETRY.into()
+        }
+        other => other.into(),
+    }
+}
+
+/// Reads a synced setting and its version, applies `change` and writes the bucket back whole.
+/// Retries on a version conflict.
+/// If the edit declines the current base, returns that fresh value without a write.
+async fn update_bucket(
+    live: &Live,
+    name: &str,
+    change: impl Fn(&mut Value) -> bool,
+) -> Result<(Value, bool), BucketError> {
     let mut web = live.web.clone_light();
     for _ in 0..3 {
-        let v = web.buckets().await.map_err(|e| e.to_string())?;
-        rpc_ok(&v)?;
+        let v = web.buckets().await.map_err(BucketError::Web)?;
+        rpc_ok(&v).map_err(|reason| BucketError::Refused { reason, status: None })?;
         let bucket = convert::bucket(&v, name);
         let mut value = bucket
             .and_then(|b| b.get("bucket_value"))
@@ -543,21 +590,35 @@ async fn update_bucket(live: &Live, name: &str, change: impl Fn(&mut Value)) -> 
             .and_then(|b| b.get("version"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        change(&mut value);
-        let r = web
-            .rpc(
+        if !change(&mut value) {
+            return Ok((value, false));
+        }
+        let (status, reply) = web
+            .rpc_with_status(
                 "set_bucket",
                 json!({ "bucket_name": name, "bucket_value": value, "version": version }),
             )
             .await
-            .map_err(|e| e.to_string())?;
-        if r.pointer("/data/code").and_then(Value::as_str) == Some("object_version_is_mismatch") {
+            .map_err(BucketError::Web)?;
+        if bucket_write_conflicted(status, &reply)? {
             continue;
         }
-        rpc_ok(&r)?;
-        return Ok(value);
+        return Ok((value, true));
     }
-    Err("Telemost did not accept the setting: it is being changed on another device at the same time".into())
+    Err(BucketError::Contended)
+}
+
+/// A version conflict allows another read of the bucket. Other server errors leave the
+/// outcome uncertain and let the caller decide when to try the edit again.
+fn bucket_write_conflicted(status: StatusCode, reply: &Value) -> Result<bool, BucketError> {
+    if reply.pointer("/data/code").and_then(Value::as_str) == Some("object_version_is_mismatch") {
+        return Ok(true);
+    }
+    rpc_ok(reply).map_err(|reason| BucketError::Refused {
+        reason,
+        status: Some(status),
+    })?;
+    Ok(false)
 }
 
 /// What a chat notifies about (the `chat_mutings` bucket).
@@ -587,35 +648,61 @@ pub(super) async fn put_notify_level(live: &Live, chat_id: &str, level: NotifyLe
     let id = chat_id.to_owned();
     let (mute, mute_mentions) = level.flags();
     update_bucket(live, "chat_mutings", move |v| {
-        v[&id] = json!({ "mute": mute, "mute_mentions": mute_mentions })
+        v[&id] = json!({ "mute": mute, "mute_mentions": mute_mentions });
+        true
     })
     .await
     .map(drop)
+    .map_err(String::from)
 }
 
 /// Writes the organization's chat folders (the sidebar sections) into Telemost.
-/// Returns the folders of every organization as they now are.
+/// Returns the organization's current folders if the editor was stale.
 #[tauri::command]
 pub async fn save_chat_folders(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     args: Args<cmd::SaveChatFolders>,
 ) -> Result<Out<cmd::SaveChatFolders>, String> {
-    let FoldersArgs { org, folders } = args;
+    let FoldersArgs { org, base, folders } = args;
     // One at a time: the answer of an earlier save does not come after that of a later one.
     static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = SAVING.lock().await;
     let live = live(&state).await?;
     // Looked at before: the change comes back as an event, which may be here first.
     let moved = super::plugins::chats_moved(&live, &org, &folders);
-    let value = update_bucket(&live, "folders", move |v| convert::put_chat_folders(v, &org, &folders)).await?;
+    let (value, saved) = update_bucket(&live, "folders", |v| edit_folders(v, &org, &base, &folders))
+        .await
+        .map_err(folder_save_error)?;
     let now = convert::chat_folders(&value);
     if let Ok(mut sh) = live.shared.lock() {
         let before = sh.folders.replace(now.clone());
         super::plugins::note_folders(&app, before.as_deref(), &now);
     }
-    super::plugins::note_moved(&app, moved);
-    Ok(now)
+    if saved {
+        super::plugins::note_moved(&app, moved);
+    }
+    Ok(cmd::FolderSave {
+        folders: now.into_iter().filter(|f| f.org == org).collect(),
+        stale: !saved,
+    })
+}
+
+fn edit_folders(
+    value: &mut Value,
+    org: &str,
+    base: &[mostik_core::ChatFolder],
+    folders: &[mostik_core::ChatFolder],
+) -> bool {
+    if !convert::chat_folders(value)
+        .into_iter()
+        .filter(|f| f.org == org)
+        .eq(base.iter().cloned())
+    {
+        return false;
+    }
+    convert::put_chat_folders(value, org, folders);
+    true
 }
 
 /// How many times the sections are asked for again, and how long after each other.
@@ -668,7 +755,7 @@ pub async fn set_starred(
         starred,
     } = args;
     let live = live(&state).await?;
-    let value = update_bucket(&live, "pinned_chats", move |v| {
+    let (value, _) = update_bucket(&live, "pinned_chats", move |v| {
         let mut list: Vec<Value> = v
             .get("pinned_chats")
             .and_then(Value::as_array)
@@ -679,6 +766,7 @@ pub async fn set_starred(
             list.push(json!(chat_id));
         }
         v["pinned_chats"] = json!(list);
+        true
     })
     .await?;
     Ok(value["pinned_chats"]
@@ -752,6 +840,65 @@ pub async fn join_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_save_reports_retryable_errors_separately_from_refusals() {
+        for error in [
+            WebError::Unavailable {
+                method: "set_bucket".into(),
+                status: 503,
+            },
+            WebError::TooMany {
+                method: "set_bucket".into(),
+                wait: Some(Duration::from_secs(30)),
+            },
+            WebError::Unauthorized,
+        ] {
+            assert_eq!(folder_save_error(BucketError::Web(error)), cmd::FOLDERS_RETRY);
+        }
+        let refused = json!({"status":"error","data":{"code":"access_denied"}});
+        assert_eq!(
+            bucket_write_conflicted(StatusCode::SERVICE_UNAVAILABLE, &refused).map_err(folder_save_error),
+            Err(cmd::FOLDERS_RETRY.into())
+        );
+        assert_eq!(
+            bucket_write_conflicted(StatusCode::FORBIDDEN, &refused).map_err(folder_save_error),
+            Err("Telemost: access_denied".into())
+        );
+        let conflict = json!({"status":"error","data":{"code":"object_version_is_mismatch"}});
+        assert_eq!(
+            bucket_write_conflicted(StatusCode::INTERNAL_SERVER_ERROR, &conflict).map_err(folder_save_error),
+            Ok(true)
+        );
+        assert_eq!(folder_save_error(BucketError::Contended), cmd::FOLDERS_STALE);
+    }
+
+    #[test]
+    fn folder_edits_decline_a_changed_base_without_replacing_the_list() {
+        let folder = |id: &str, name: &str| json!({ "id": id, "name": name, "included_chat_ids": [] });
+        let mut value = json!({
+            "7": { "custom_folders": [folder("a", "Work")] },
+            "8": { "custom_folders": [folder("b", "Other organization")] },
+        });
+        let base: Vec<_> = convert::chat_folders(&value)
+            .into_iter()
+            .filter(|f| f.org == "7")
+            .collect();
+        let mut renamed = base.clone();
+        renamed[0].name = "Project".into();
+        let mut first_attempt = value.clone();
+        assert!(edit_folders(&mut first_attempt, "7", &base, &renamed));
+        assert_eq!(first_attempt["7"]["custom_folders"][0]["name"], "Project");
+        assert_eq!(first_attempt["8"], value["8"]);
+
+        value["7"]["custom_folders"]
+            .as_array_mut()
+            .unwrap()
+            .push(folder("c", "Also here"));
+        let latest = value.clone();
+        assert!(!edit_folders(&mut value, "7", &base, &renamed));
+        assert_eq!(value, latest);
+    }
 
     #[test]
     fn search_keeps_successes_and_reports_failures_even_without_hits() {

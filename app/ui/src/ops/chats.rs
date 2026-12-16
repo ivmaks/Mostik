@@ -41,6 +41,8 @@ thread_local! {
     /// Group chats where an own message may have been read since its counters came: the
     /// latest page is asked again for them when the chat is open and in sight.
     static RECOUNT: std::cell::RefCell<std::collections::HashSet<ChatId>> = Default::default();
+    /// Revisions of incoming read markers, by chat.
+    static READ_REVISIONS: std::cell::RefCell<std::collections::HashMap<ChatId, u64>> = Default::default();
     /// A recount is due shortly.
     static RECOUNT_SOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -48,6 +50,7 @@ thread_local! {
 /// Someone else read a chat: the read receipts follow, and a group whose earlier own messages
 /// may have been read as well gets its counters again.
 pub(super) fn peer_seen(c: Ctx, chat: ChatId, user: UserId, ts: Timestamp, reads: Option<Reads>) {
+    READ_REVISIONS.with_borrow_mut(|r| *r.entry(chat.clone()).or_default() += 1);
     // Reads of chats with nothing of the user's to show change nothing: no update then.
     let change = c
         .snap
@@ -76,6 +79,47 @@ pub fn recount_soon(c: Ctx) {
     );
 }
 
+fn read_revision(chat: &ChatId) -> (u64, u64) {
+    (
+        CONNECTION.get(),
+        READ_REVISIONS.with_borrow(|r| r.get(chat).copied().unwrap_or_default()),
+    )
+}
+
+/// History can carry older counters than a push that arrived during the request.
+pub(super) async fn history_with_reads(c: Ctx, id: &ChatId, request: Page) -> Result<bridge::HistoryPage, String> {
+    let revision = read_revision(id);
+    let mut page = bridge::history(&id.0, request, None, None).await?;
+    protect_reads(c, id, revision, &mut page);
+    Ok(page)
+}
+
+fn protect_reads(c: Ctx, id: &ChatId, before: (u64, u64), page: &mut bridge::HistoryPage) -> bool {
+    let current = c
+        .snap
+        .with_untracked(|s| keep_current_reads(before, read_revision(id), &mut page.messages, &s.messages));
+    if !current {
+        RECOUNT.with_borrow_mut(|r| r.insert(id.clone()));
+        recount_soon(c);
+    }
+    current
+}
+
+fn keep_current_reads(before: (u64, u64), now: (u64, u64), messages: &mut [Message], loaded: &[Message]) -> bool {
+    if before == now {
+        return true;
+    }
+    for message in messages {
+        if loaded
+            .iter()
+            .any(|m| m.chat_id == message.chat_id && m.ts == message.ts && m.thread_parent == message.thread_parent)
+        {
+            message.reads = None;
+        }
+    }
+    false
+}
+
 /// The latest page of the open chat again, if its counters may be stale, for the counters only.
 fn recount(c: Ctx) {
     let id = c.current.get_untracked();
@@ -83,7 +127,7 @@ fn recount(c: Ctx) {
         return;
     }
     spawn_local(async move {
-        match bridge::history(&id.0, Page::Latest, None, None).await {
+        match history_with_reads(c, &id, Page::Latest).await {
             Ok(page) => {
                 c.snap
                     .try_maybe_update(|s| (s.take_reads(&id, &page.messages, page.peer_seen), ()));
@@ -97,6 +141,7 @@ fn recount(c: Ctx) {
 /// asked for before are asked again ([`load_latest`]).
 pub(super) fn forget_fresh(c: Ctx) {
     FRESH.with_borrow_mut(|f| f.clear());
+    READ_REVISIONS.with_borrow_mut(|r| r.clear());
     super::thread_check::forget_all();
     super::threads::forget_loaded(c);
     CONNECTION.set(CONNECTION.get() + 1);
@@ -370,6 +415,7 @@ pub(super) async fn load_latest(c: Ctx, id: &ChatId) {
         let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
         let had = feed_now(c, id);
         let mark = reactions_mark();
+        let revision = read_revision(id);
         let page = bridge::history(&id.0, Page::Latest, None, None).await;
         let answer = LATEST_LOADS.with_borrow_mut(|l| match l.get_mut(id) {
             Some(load) if load.number == number => {
@@ -389,7 +435,7 @@ pub(super) async fn load_latest(c: Ctx, id: &ChatId) {
         });
         match answer {
             Answer::Counts => {
-                apply_latest(c, id, page, &had, mark, read_on_open);
+                apply_latest(c, id, page, &had, mark, read_on_open, revision);
                 return done.finish();
             }
             Answer::AskAgain(again) => number = again,
@@ -581,17 +627,20 @@ fn apply_latest(
     had: &std::collections::HashMap<Timestamp, Message>,
     mark: u64,
     read_on_open: bool,
+    revision: (u64, u64),
 ) {
     // The user has left the chat while the page was on its way.
     if c.snap.with_untracked(|s| departed(s, id)) {
         return;
     }
     match page {
-        Ok(page) => {
+        Ok(mut page) => {
+            if protect_reads(c, id, revision, &mut page) {
+                RECOUNT.with_borrow_mut(|r| r.remove(id));
+            }
             super::call_activity::observe_latest(c, id, &page.messages);
             let full = !page.more;
             FRESH.with_borrow_mut(|f| f.insert(id.clone()));
-            RECOUNT.with_borrow_mut(|r| r.remove(id));
             let from = page_start(None, &page);
             set_cursor(id, from);
             let deleted = c.deleted.get_untracked();
@@ -1065,7 +1114,7 @@ fn ask_older(c: Ctx, id: ChatId, token: u64) {
     };
     let left = departures(&id);
     spawn_local(async move {
-        match bridge::history(&id.0, Page::Before(before), None, None).await {
+        match history_with_reads(c, &id, Page::Before(before)).await {
             // The user has left the chat meanwhile, and may be back: the load ended with it.
             _ if departures(&id) != left => {}
             // The page goes on from the list only if the list still starts where it was asked
@@ -1186,6 +1235,37 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_history_does_not_replace_a_live_receipt() {
+        let mut fresh = m(10, "hello");
+        fresh.reads = Some(Reads {
+            count: 1,
+            ..Reads::default()
+        });
+        let mut live = fresh.clone();
+        live.reads.as_mut().unwrap().count = 2;
+        let mut older = fresh.clone();
+        older.ts = 5;
+        let mut page = vec![fresh, older.clone()];
+        let before = (1, 4);
+        assert!(keep_current_reads(
+            before,
+            before,
+            &mut page,
+            std::slice::from_ref(&live)
+        ));
+        assert_eq!(page[0].reads.as_ref().unwrap().count, 1);
+        assert!(!keep_current_reads(
+            before,
+            (1, 5),
+            &mut page,
+            std::slice::from_ref(&live)
+        ));
+        page[0].keep_reads(&live);
+        assert_eq!(page[0].reads, live.reads);
+        assert_eq!(page[1].reads, older.reads);
+    }
 
     fn m(ts: Timestamp, text: &str) -> Message {
         Message {
@@ -1460,7 +1540,15 @@ mod tests {
         });
         let had = feed_now(c, &id);
         let late = || {
-            apply_latest(c, &id, Ok(page(vec![m(100, "a"), m(200, "b")])), &had, 0, true);
+            apply_latest(
+                c,
+                &id,
+                Ok(page(vec![m(100, "a"), m(200, "b")])),
+                &had,
+                0,
+                true,
+                read_revision(&id),
+            );
             add_page(c, vec![], vec![m(50, "older")]);
             super::super::snapshot::upsert(c, m(300, "push"), None);
         };

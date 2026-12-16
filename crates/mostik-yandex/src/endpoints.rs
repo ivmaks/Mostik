@@ -230,6 +230,8 @@ mod tests {
             assert!(!jar.has_session());
             jar.set_cookie("127.0.0.1", "/", "Session_id=fake; Path=/");
             assert!(jar.has_session());
+            assert!(crate::web::is_disk_address(&format!("{BASE}/disk-upload/1")));
+            assert!(!crate::web::is_disk_address("https://uploader1.disk.yandex.net/upload"));
         }
         #[cfg(not(debug_assertions))]
         {
@@ -241,6 +243,7 @@ mod tests {
             let mut jar = crate::session::CookieJar::default();
             jar.set_cookie("127.0.0.1", "/", "Session_id=fake; Path=/");
             assert!(!jar.has_session());
+            assert!(!crate::web::is_disk_address(&format!("{BASE}/disk-upload/1")));
         }
     }
 

@@ -462,7 +462,8 @@ pub(super) fn CreateChannelDialog(to: NewChannel) -> impl IntoView {
                     let id = chat.id.clone();
                     c.snap.update(|s| ops::add_channel(s, chat));
                     if let Some(folder) = folder {
-                        ops::change_folders(c, |f| folders::move_chat(f, &id, Some(&folder), None));
+                        let id = id.clone();
+                        ops::change_folders(c, move |f| folders::move_chat(f, &id, Some(&folder), None));
                     }
                     // Only the dialog that asked closes and opens the channel: the user may have
                     // closed it meanwhile and be filling in another one. Its signals are gone
@@ -1128,24 +1129,32 @@ pub(super) fn FolderDialog(edit: FolderEdit) -> impl IntoView {
         close();
         let emoji = emoji.get_untracked();
         match edit.clone() {
-            FolderEdit::Rename(id) => ops::change_folders(c, |f| {
+            FolderEdit::Rename(id) => ops::change_folders(c, move |f| {
                 if let Some(f) = f.iter_mut().find(|f| f.id == id) {
-                    f.name = text;
-                    f.emoji = emoji;
+                    f.name.clone_from(&text);
+                    f.emoji.clone_from(&emoji);
+                    true
+                } else {
+                    false
                 }
             }),
-            FolderEdit::New(chat) => ops::change_folders(c, |f| {
-                let id = folders::new_id(f, ops::random_u64());
-                f.push(folders::Folder {
-                    id: id.clone(),
-                    name: text,
-                    emoji,
-                    chats: vec![],
+            FolderEdit::New(chat) => {
+                let id = c.folders.with_untracked(|f| folders::new_id(f, ops::random_u64()));
+                ops::change_folders(c, move |f| {
+                    if !f.iter().any(|folder| folder.id == id) {
+                        f.push(folders::Folder {
+                            id: id.clone(),
+                            name: text.clone(),
+                            emoji: emoji.clone(),
+                            chats: vec![],
+                        });
+                    }
+                    if let Some(chat) = &chat {
+                        folders::move_chat(f, chat, Some(&id), None);
+                    }
+                    true
                 });
-                if let Some(chat) = chat {
-                    folders::move_chat(f, &chat, Some(&id), None);
-                }
-            }),
+            }
         }
     };
     let on_enter = submit.clone();

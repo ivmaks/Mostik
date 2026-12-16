@@ -33,9 +33,9 @@ pub use chats::{
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
 pub use messages::{
-    KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
-    forget_outgoing, forward, has_attachments, mark_unread, named_text, pin_message, remove_failed_file, retry_upload,
-    send, start_reply, toggle_important, toggle_reaction, typing, upload_progress,
+    KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete, detach_file,
+    drop_upload, edit, forget_outgoing, forward, has_attachments, mark_unread, named_text, picked_error, pin_message,
+    remove_failed_file, retry_upload, send, start_reply, toggle_important, toggle_reaction, typing, upload_progress,
 };
 pub use nav::{
     Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
@@ -48,8 +48,10 @@ pub use plugins::{
     take_outgoing, with_offer,
 };
 pub use session::{bootstrap, install_update, login, sign_out, subscribe};
+pub(crate) use sidebar::FolderEdits;
 pub use sidebar::{
-    add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
+    add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, migrate_folders, set_notify_level,
+    toggle_star,
 };
 pub use snapshot::add_channel;
 pub(crate) use snapshot::document_visible;
@@ -109,6 +111,16 @@ pub fn in_own_words(why: &str) -> String {
     }
     if why == mostik_ipc::cmd::DOWNLOADS_BUSY {
         return crate::i18n::tr().err_downloads_busy.to_owned();
+    }
+    match why {
+        mostik_ipc::cmd::EMOJI_IMAGE_TOO_LARGE => return crate::i18n::tr().emoji_image_too_large.to_owned(),
+        mostik_ipc::cmd::EMOJI_ORG_UNVERIFIED => return crate::i18n::tr().emoji_org_unverified.to_owned(),
+        mostik_ipc::cmd::FILE_NOT_SELECTED => return crate::i18n::tr().file_not_selected.to_owned(),
+        mostik_ipc::cmd::UPLOAD_BUSY => return crate::i18n::tr().upload_busy.to_owned(),
+        mostik_ipc::cmd::FILE_REATTACH => return crate::i18n::tr().file_reattach.to_owned(),
+        mostik_ipc::cmd::TOO_MANY_ATTACHMENTS => return crate::i18n::tr().attachment_limit.to_owned(),
+        mostik_ipc::cmd::FILE_CHANGED => return crate::i18n::tr().file_changed.to_owned(),
+        _ => {}
     }
     if why == mostik_ipc::cmd::CALL_BUSY {
         return crate::i18n::tr().err_call_busy.to_owned();

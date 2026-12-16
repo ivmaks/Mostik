@@ -200,7 +200,8 @@ fn section_menu_items(c: Ctx, id: String) -> impl IntoView {
             <div class="menu-sep"></div>
             <button class="danger" on:click=move |_| {
                 close_menus(c);
-                ops::change_folders(c, |f| f.retain(|f| f.id != delete_id));
+                let id = delete_id.clone();
+                ops::change_folders(c, move |f| { f.retain(|f| f.id != id); true });
                 c.collapsed.update(|set| { set.remove(&delete_id); });
             }>{tr().delete_section}</button>
         }
@@ -660,7 +661,8 @@ fn move_to_section_items(c: Ctx, id: ChatId, label: &'static str) -> impl IntoVi
                             if starred {
                                 ops::toggle_star(c, id.clone());
                             }
-                            ops::change_folders(c, |f| folders::move_chat(f, &id, to.as_deref(), None));
+                            let (id, to) = (id.clone(), to.clone());
+                            ops::change_folders(c, move |f| folders::move_chat(f, &id, to.as_deref(), None));
                         }
                     }
                 }>

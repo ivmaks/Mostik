@@ -1106,7 +1106,9 @@ fn failure_reason(why: &str) -> String {
         (mostik_ipc::cmd::UPLOAD_OFFLINE, tr().upload_offline),
         (mostik_ipc::cmd::UPLOAD_STALLED, tr().upload_stalled),
         (mostik_ipc::cmd::FILE_CHANGED, tr().file_changed),
+        (mostik_ipc::cmd::FILE_REATTACH, tr().file_reattach),
         (mostik_ipc::cmd::DISK_FULL, tr().disk_full),
+        (mostik_ipc::cmd::DISK_BAD_DESTINATION, tr().disk_bad_destination),
         (mostik_ipc::cmd::DISK_FILE_TOO_LARGE, tr().disk_file_too_large),
     ];
     known

@@ -24,11 +24,30 @@ pub type Folders = Vec<Folder>;
 const LOCAL_KEY: &str = "mostik.folders";
 const PREFIX: &str = "folder:";
 
-/// Sections kept by an earlier Mostik in `localStorage`; the key is cleared, they move to Telemost.
-pub fn take_local() -> Folders {
-    let list = crate::storage::load(LOCAL_KEY).unwrap_or_default();
+/// Sections kept by an earlier Mostik in `localStorage`.
+pub fn local() -> Folders {
+    crate::storage::load(LOCAL_KEY).unwrap_or_default()
+}
+
+pub fn clear_local() {
     crate::storage::remove(LOCAL_KEY);
-    list
+}
+
+pub fn merge_local(list: &mut Folders, local: &Folders, ids: &[u64]) {
+    for (f, id) in local.iter().zip(ids) {
+        if let Some(x) = list.iter_mut().find(|x| x.name == f.name) {
+            for chat in &f.chats {
+                if !x.chats.contains(chat) {
+                    x.chats.push(chat.clone());
+                }
+            }
+        } else {
+            list.push(Folder {
+                id: new_id(list, *id),
+                ..f.clone()
+            });
+        }
+    }
 }
 
 pub fn is_folder(section_id: &str) -> bool {
@@ -116,24 +135,29 @@ pub fn arrange(sections: &[Section], folders: &Folders) -> Vec<Section> {
 
 /// Takes the chat out of any folder and puts it into folder `to` (nowhere with `None`): next to
 /// `anchor` (after it with `true`) or at the end.
-pub fn move_chat(folders: &mut Folders, chat: &ChatId, to: Option<&str>, anchor: Option<(&ChatId, bool)>) {
+pub fn move_chat(folders: &mut Folders, chat: &ChatId, to: Option<&str>, anchor: Option<(&ChatId, bool)>) -> bool {
+    if to.is_some_and(|to| !folders.iter().any(|f| f.id == to)) {
+        return false;
+    }
     for f in folders.iter_mut() {
         f.chats.retain(|id| id != chat);
     }
     let Some(f) = to.and_then(|to| folders.iter_mut().find(|f| f.id == to)) else {
-        return;
+        return true;
     };
     let at = anchor
         .and_then(|(a, after)| f.chats.iter().position(|id| id == a).map(|i| i + usize::from(after)))
         .unwrap_or(f.chats.len());
     f.chats.insert(at, chat.clone());
+    true
 }
 
 /// Puts the folder's chats in the `shown` order; chats it has but does not show stay at the end.
 pub fn reorder(folders: &mut Folders, id: &str, shown: &[ChatId]) {
     if let Some(f) = folders.iter_mut().find(|f| f.id == id) {
-        let rest: Vec<ChatId> = f.chats.iter().filter(|c| !shown.contains(c)).cloned().collect();
-        f.chats = shown.iter().cloned().chain(rest).collect();
+        let mut order: Vec<_> = shown.iter().filter(|id| f.chats.contains(id)).cloned().collect();
+        order.extend(f.chats.iter().filter(|id| !shown.contains(id)).cloned());
+        f.chats = order;
     }
 }
 
@@ -236,6 +260,26 @@ mod tests {
         };
         assert_eq!(chat("0/58/g1").home_section(), "meetings");
         assert_eq!(chat("0/0/a").home_section(), "channels");
+    }
+
+    #[test]
+    fn replaying_migration_keeps_its_ids_and_merges_server_chats() {
+        let local = vec![folder("existing", &["mine"]), folder("new", &["new-chat"])];
+        let mut current = vec![folder("folder:server", &["theirs"])];
+        current[0].name.clone_from(&local[0].name);
+        merge_local(&mut current, &local, &[2, 3]);
+        let migrated = current.clone();
+        assert_eq!(current[0].chats, ids(&["theirs", "mine"]));
+        assert_eq!(current[1].id, "folder:0000-0000-0000-0003");
+        merge_local(&mut current, &local, &[2, 3]);
+        assert_eq!(current, migrated);
+    }
+
+    #[test]
+    fn replaying_a_move_to_a_removed_folder_keeps_the_chat_where_it_was() {
+        let mut folders = vec![folder("folder:1", &["a"])];
+        assert!(!move_chat(&mut folders, &ChatId("a".into()), Some("folder:gone"), None));
+        assert_eq!(folders[0].chats, ids(&["a"]));
     }
 
     #[test]

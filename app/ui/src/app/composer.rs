@@ -755,7 +755,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                             let (chat, thread_parent) = (c.current.get_untracked(), parent());
                             spawn_local(async move {
                                 match bridge::pick_files().await {
-                                    Ok(files) => ops::attach_files(c, chat, thread_parent, files),
+                                    Ok(picked) => ops::attach_picked(c, chat, thread_parent, picked),
                                     Err(e) => c.error.set(Some(e)),
                                 }
                             });
@@ -964,7 +964,7 @@ fn cards(files: Vec<bridge::PendingFile>) -> impl Iterator<Item = (bridge::Pendi
 #[component]
 fn FileThumb(file: bridge::PendingFile, thumb: bool) -> impl IntoView {
     let broken = RwSignal::new(false);
-    let url = format!("{}&size=thumb", bridge::local_file_url(&file));
+    let url = bridge::local_file_url(&file, Some("thumb"));
     move || {
         if thumb && !broken.get() {
             view! { <img class="file-thumb small" src=url.clone() alt="" decoding="async" on:error=move |_| broken.set(true)/> }.into_any()
@@ -1023,6 +1023,7 @@ mod tests {
     fn preview_budget_counts_only_small_images_and_keeps_all_cards() {
         let file = bridge::PendingFile {
             path: "a.png".into(),
+            source: None,
             name: "a.png".into(),
             size: 12,
             image: true,

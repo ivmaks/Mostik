@@ -139,7 +139,11 @@ pub struct Sent {
 /// be sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingFile {
+    /// Opaque approval for this specific selection.
     pub path: String,
+    /// Original path for replacing a duplicate in the composer; never used to open the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub name: String,
     pub size: u64,
     pub image: bool,
@@ -206,10 +210,24 @@ pub struct VoiceEnded {
     pub file_id: String,
 }
 
+/// Maximum attachments in one message or composer draft.
+pub const ATTACHMENTS_PER_MESSAGE: usize = 10;
+
+/// An approval batch, including names of files the picker could not open.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedFiles {
+    pub files: Vec<PendingFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
+}
+
 /// Files dropped onto the chat window and where, in logical pixels of the window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dropped {
-    pub files: Vec<PendingFile>,
+    #[serde(flatten)]
+    pub picked: PickedFiles,
     pub x: f64,
     pub y: f64,
 }
@@ -379,13 +397,17 @@ mod tests {
         );
         pinned(
             Dropped {
-                files: vec![PendingFile {
-                    path: "/tmp/a.png".into(),
-                    name: "a.png".into(),
-                    size: 5,
-                    image: true,
-                    modified: Some(1_700_000_000_000),
-                }],
+                picked: PickedFiles {
+                    files: vec![PendingFile {
+                        path: "/tmp/a.png".into(),
+                        source: None,
+                        name: "a.png".into(),
+                        size: 5,
+                        image: true,
+                        modified: Some(1_700_000_000_000),
+                    }],
+                    ..PickedFiles::default()
+                },
                 x: 1.5,
                 y: 2.0,
             },

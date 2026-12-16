@@ -33,6 +33,9 @@ pub enum WebError {
     /// the people asked about.
     #[error("{method}: not found (HTTP 404)")]
     NotFound { method: String },
+    /// The RPC answered with a body that was not JSON.
+    #[error("bad server response: {method}: HTTP {status}, not JSON")]
+    InvalidRpcBody { method: String, status: StatusCode },
     /// A gateway or server error (5xx): Telemost is overloaded or restarting.
     #[error("{method}: Telemost is not responding (HTTP {status})")]
     Unavailable { method: String, status: u16 },
@@ -59,6 +62,9 @@ pub enum WebError {
     Read(std::io::Error),
     #[error("disk upload: the file changed")]
     FileChanged,
+    /// An upload address points outside the approved Disk hosts.
+    #[error("the upload address is outside Yandex Disk")]
+    BadDiskAddress,
     /// Yandex Disk has no room left for a file sent through it (`507`, and `403` as the web
     /// client takes it).
     #[error("there is no room left on Yandex Disk")]
@@ -481,6 +487,11 @@ impl WebClient {
         let mut download = self.open(url, limit, stall).await?;
         let mut bytes = Vec::with_capacity(download.expected as usize);
         while let Some(chunk) = download.next().await? {
+            let needed = bytes.len() + chunk.len();
+            if needed > bytes.capacity() {
+                let capacity = bytes.capacity().saturating_mul(2).max(needed).min(limit as usize);
+                bytes.reserve_exact(capacity - bytes.len());
+            }
             bytes.extend_from_slice(&chunk);
         }
         Ok((bytes, download.kind))
@@ -768,19 +779,14 @@ impl WebClient {
                 sent: 0,
                 progress: Arc::new(move |sent| progress(from + sent)),
             }),
-            DiskFile::Open { file, .. } => {
-                use tokio::io::AsyncSeekExt;
-                // A cancelled request can still own its body. Never race it for the file cursor.
-                let mut f = file.clone().lock_owned().await;
-                f.seek(std::io::SeekFrom::Start(from)).await.map_err(WebError::Read)?;
-                reqwest::Body::wrap(FileBody {
-                    file: f,
-                    left: size - from,
-                    sent: from,
-                    buf: vec![0; UPLOAD_CHUNK],
-                    progress,
-                })
-            }
+            DiskFile::Open { file, cursor, .. } => reqwest::Body::wrap(FileBody {
+                file: file.clone(),
+                cursor: cursor.clone(),
+                reading: None,
+                left: size - from,
+                sent: from,
+                progress,
+            }),
         };
         let mut headers = self.anonymous_headers();
         if let Ok(range) = HeaderValue::from_str(&format!("bytes {from}-{}/{size}", size - 1)) {
@@ -908,6 +914,11 @@ impl WebClient {
     /// `POST /api/` call in the web client format. Returns the whole response JSON. A reading
     /// call that times out or gets a 5xx answer is repeated twice, after a pause.
     pub async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, WebError> {
+        self.rpc_with_status(method, params).await.map(|(_, reply)| reply)
+    }
+
+    /// The JSON reply and its HTTP status, including structured refusals to a write on 5xx.
+    pub async fn rpc_with_status(&mut self, method: &str, params: Value) -> Result<(StatusCode, Value), WebError> {
         let retries = if reads_only(method) { READ_RETRIES.len() } else { 0 };
         self.rpc_within(method, params, Some(retries)).await
     }
@@ -916,11 +927,16 @@ impl WebClient {
     /// Telemost did not take is asked again about. One request where there is a token
     /// ([`WebClient::fetch_token`]).
     pub async fn rpc_unrepeated(&mut self, method: &str, params: Value) -> Result<Value, WebError> {
-        self.rpc_within(method, params, None).await
+        self.rpc_within(method, params, None).await.map(|(_, reply)| reply)
     }
 
     /// `retries` repeats of a transient failure; `None`: asked once, whatever the answer.
-    async fn rpc_within(&mut self, method: &str, params: Value, retries: Option<usize>) -> Result<Value, WebError> {
+    async fn rpc_within(
+        &mut self,
+        method: &str,
+        params: Value,
+        retries: Option<usize>,
+    ) -> Result<(StatusCode, Value), WebError> {
         let request = RpcRequest::new(method, params).form_value()?;
         if crate::diag::traffic_logging() {
             let body = serde_json::from_str::<Value>(&request).unwrap_or_else(|_| Value::String(request.clone()));
@@ -942,7 +958,13 @@ impl WebClient {
 
     /// One attempt of [`WebClient::rpc`]; `attempt` counts the earlier ones. A token not taken is
     /// replaced and the call made again with `renew`.
-    async fn rpc_once(&mut self, method: &str, request: &str, attempt: usize, renew: bool) -> Result<Value, WebError> {
+    async fn rpc_once(
+        &mut self,
+        method: &str,
+        request: &str,
+        attempt: usize,
+        renew: bool,
+    ) -> Result<(StatusCode, Value), WebError> {
         let mut retried = false;
         loop {
             let csrf = match renew {
@@ -991,7 +1013,7 @@ impl WebClient {
                 retried = true;
                 continue;
             }
-            return parsed;
+            return parsed.map(|reply| (status, reply));
         }
     }
 }
@@ -1070,7 +1092,7 @@ fn media_upload_url(chat_id: &str, message_id: &str, filename: &str) -> Result<r
     .map_err(|e| WebError::BadResponse(e.to_string()))
 }
 
-/// The same destination policy for a page hop, file redirect and Disk upload.
+/// TLS and origin policy for Yandex requests.
 fn yandex_https(url: &reqwest::Url) -> bool {
     if stand_origin().is_some() {
         return url.scheme() == "http" && is_stand_url(url);
@@ -1098,17 +1120,22 @@ fn redirect_target(url: &reqwest::Url, headers: &HeaderMap) -> Result<reqwest::U
         .ok_or_else(|| WebError::BadResponse("redirect without a usable Location".into()))
 }
 
-fn is_disk_address(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|u| yandex_https(&u))
+/// Whether Disk may get the file at `url`: an https address on `disk.yandex.net`, or, while the debug test stand is
+/// active, its own origin (which [`yandex_https`] then accepts alone).
+pub(crate) fn is_disk_address(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        yandex_https(&u)
+            && (stand_origin().is_some()
+                || u.host_str()
+                    .is_some_and(|host| host == "disk.yandex.net" || host.ends_with(".disk.yandex.net")))
+    })
 }
 
 fn check_disk_address(url: &str) -> Result<(), WebError> {
     if is_disk_address(url) {
         Ok(())
     } else {
-        Err(WebError::BadResponse(
-            "upload_to_disk: the upload address is not one of Yandex".into(),
-        ))
+        Err(WebError::BadDiskAddress)
     }
 }
 
@@ -1176,7 +1203,10 @@ async fn rpc_body(method: &str, resp: reqwest::Response) -> Result<Value, WebErr
                     method: method.to_owned(),
                 }
             } else {
-                WebError::BadResponse(format!("{method}: HTTP {status}, not JSON"))
+                WebError::InvalidRpcBody {
+                    method: method.to_owned(),
+                    status,
+                }
             }
         })
     });
@@ -1286,42 +1316,62 @@ impl http_body::Body for UploadBody {
 
 /// What a file sent through Yandex Disk is read from: memory (a pasted file) or its place on the
 /// disk, read as it goes.
+#[derive(Clone)]
 pub enum DiskFile {
     Memory(bytes::Bytes),
     Open {
-        file: Arc<tokio::sync::Mutex<tokio::fs::File>>,
-        // Shares the open file but never moves its cursor. A previous body can still hold the lock.
-        metadata_handle: tokio::fs::File,
+        file: Arc<std::fs::File>,
+        // Blocking reads hold the cursor through the operation, even when the caller is cancelled.
+        cursor: Arc<Mutex<()>>,
         modified: std::time::SystemTime,
     },
 }
 
 impl DiskFile {
-    /// Keep this handle through retries, even if another file takes the original name.
-    pub async fn open(
-        path: &std::path::Path,
-        size: u64,
-        stamp: Option<std::time::SystemTime>,
-    ) -> Result<Self, WebError> {
-        let file = tokio::fs::File::open(path).await.map_err(WebError::Read)?;
-        let source = Self::Open {
-            metadata_handle: file.try_clone().await.map_err(WebError::Read)?,
-            file: Arc::new(tokio::sync::Mutex::new(file)),
-            modified: stamp.ok_or(WebError::FileChanged)?,
-        };
-        source.check(size).await?;
-        Ok(source)
+    /// Takes ownership of the file approved by the picker, along with its modification time.
+    pub fn from_open(file: std::fs::File, modified: std::time::SystemTime) -> Self {
+        Self::Open {
+            file: Arc::new(file),
+            cursor: Arc::new(Mutex::new(())),
+            modified,
+        }
     }
 
-    async fn check(&self, size: u64) -> Result<(), WebError> {
+    /// Reads the approved bytes within the caller's limit and checks for changes on the open handle.
+    pub async fn read(&self, size: u64, limit: u64) -> Result<bytes::Bytes, WebError> {
+        if size > limit {
+            return Err(WebError::TooLarge(limit));
+        }
+        self.check(size).await?;
+        match self {
+            Self::Memory(bytes) => Ok(bytes.clone()),
+            Self::Open { file, cursor, .. } => {
+                let (file, cursor) = (file.clone(), cursor.clone());
+                let bytes = read_file_at(file, cursor, 0, size as usize)
+                    .await
+                    .map_err(|e| WebError::Read(std::io::Error::other(e)))?
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                            WebError::FileChanged
+                        } else {
+                            WebError::Read(e)
+                        }
+                    })?;
+                self.check(size).await?;
+                Ok(bytes.into())
+            }
+        }
+    }
+
+    pub async fn check(&self, size: u64) -> Result<(), WebError> {
         let unchanged = match self {
             Self::Memory(bytes) => bytes.len() as u64 == size,
-            Self::Open {
-                metadata_handle,
-                modified,
-                ..
-            } => {
-                let meta = metadata_handle.metadata().await.map_err(WebError::Read)?;
+            Self::Open { file, modified, .. } => {
+                let file = file.clone();
+                let meta = tokio::task::spawn_blocking(move || file.metadata())
+                    .await
+                    .map_err(|e| WebError::Read(std::io::Error::other(e)))?
+                    .map_err(WebError::Read)?;
                 meta.is_file() && meta.len() == size && meta.modified().map_err(WebError::Read)? == *modified
             }
         };
@@ -1416,14 +1466,34 @@ fn disk_logged(status: StatusCode, step: &str) {
     }
 }
 
+fn read_file_at(
+    file: Arc<std::fs::File>,
+    cursor: Arc<Mutex<()>>,
+    at: u64,
+    len: usize,
+) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let _cursor = cursor
+            .lock()
+            .map_err(|_| std::io::Error::other("file cursor lock poisoned"))?;
+        let mut file = &*file;
+        file.seek(SeekFrom::Start(at))?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 /// The body of an upload read from a file as it goes, from where `sent` says on, `left` bytes;
 /// each piece tells `progress` how many bytes of the file have gone. A file shorter than that
 /// fails the upload.
 struct FileBody {
-    file: tokio::sync::OwnedMutexGuard<tokio::fs::File>,
+    file: Arc<std::fs::File>,
+    cursor: Arc<Mutex<()>>,
+    reading: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
     left: u64,
     sent: u64,
-    buf: Vec<u8>,
     progress: Arc<dyn Fn(u64) + Send + Sync>,
 }
 
@@ -1435,28 +1505,26 @@ impl http_body::Body for FileBody {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, Self::Error>>> {
+        use std::future::Future;
         use std::task::Poll;
-        use tokio::io::AsyncRead;
         let this = self.get_mut();
         if this.left == 0 {
             return Poll::Ready(None);
         }
-        let want = this.buf.len().min(usize::try_from(this.left).unwrap_or(usize::MAX));
-        let mut read = tokio::io::ReadBuf::new(&mut this.buf[..want]);
-        match std::pin::Pin::new(&mut *this.file).poll_read(cx, &mut read) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-            Poll::Ready(Ok(())) => {
-                let piece = bytes::Bytes::copy_from_slice(read.filled());
-                if piece.is_empty() {
-                    return Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())));
-                }
-                this.left -= piece.len() as u64;
-                this.sent += piece.len() as u64;
-                (this.progress)(this.sent);
-                Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
-            }
-        }
+        let job = this.reading.get_or_insert_with(|| {
+            let want = (UPLOAD_CHUNK as u64).min(this.left) as usize;
+            read_file_at(this.file.clone(), this.cursor.clone(), this.sent, want)
+        });
+        let result = std::task::ready!(std::pin::Pin::new(job).poll(cx));
+        this.reading = None;
+        let piece = match result.map_err(std::io::Error::other).and_then(|bytes| bytes) {
+            Ok(bytes) => bytes,
+            Err(e) => return Poll::Ready(Some(Err(e))),
+        };
+        this.left -= piece.len() as u64;
+        this.sent += piece.len() as u64;
+        (this.progress)(this.sent);
+        Poll::Ready(Some(Ok(http_body::Frame::data(piece.into()))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -1642,6 +1710,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_rpc_reply_with_no_json_is_distinct_from_an_outage() {
+        let reply = answer("403 Forbidden", "Forbidden").await;
+        assert!(matches!(
+            rpc_body("get_chats_info", reply).await,
+            Err(WebError::InvalidRpcBody {
+                status: StatusCode::FORBIDDEN,
+                ..
+            })
+        ));
+        let reply = answer("503 Unavailable", "Unavailable").await;
+        assert!(matches!(
+            rpc_body("get_chats_info", reply).await,
+            Err(WebError::Unavailable { status: 503, .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn a_json_server_error_is_transient_even_on_a_read() {
         for method in ["get_buckets", "set_bucket"] {
             let resp = answer("503 Unavailable", r#"{"data":{"code":"csrf_token_invalid"}}"#).await;
@@ -1786,11 +1871,11 @@ mod tests {
         let (url, log) = fake_disk(vec![DiskStep::Reply(CREATED)]).await;
         let web = client();
         let file = DiskFile::Memory(vec![1; 10].into());
-        assert!(matches!(web.disk_offset(&url).await, Err(WebError::BadResponse(_))));
+        assert!(matches!(web.disk_offset(&url).await, Err(WebError::BadDiskAddress)));
         for resume in [true, false] {
             assert!(matches!(
                 web.disk_put(&url, &file, 10, resume, Arc::new(|_| {})).await,
-                Err(WebError::BadResponse(_))
+                Err(WebError::BadDiskAddress)
             ));
         }
         assert!(log.lock().unwrap().is_empty());
@@ -1909,6 +1994,9 @@ mod tests {
         assert!(is_disk_address("https://uploader1.disk.yandex.net:443/upload-target/x"));
         for bad in [
             "http://uploader1.disk.yandex.net/x",
+            "https://telemost.360.yandex.ru/x",
+            "https://yandex.net/x",
+            "https://uploader1.disk.yandex.net.evil.example/x",
             "https://uploader1.disk.yandex.net:8443/x",
             "https://user:pass@uploader1.disk.yandex.net/x",
             "https://disk.example/x",
@@ -2150,6 +2238,17 @@ mod tests {
         assert_eq!(log.len(), 3);
     }
 
+    async fn open_disk_file(
+        path: &std::path::Path,
+        size: u64,
+        stamp: Option<std::time::SystemTime>,
+    ) -> Result<DiskFile, WebError> {
+        let file = std::fs::File::open(path).map_err(WebError::Read)?;
+        let source = DiskFile::from_open(file, stamp.ok_or(WebError::FileChanged)?);
+        source.check(size).await?;
+        Ok(source)
+    }
+
     /// A broken upload asks the Disk how much it has and sends the rest of the file from there.
     #[tokio::test]
     async fn a_broken_upload_to_yandex_disk_goes_on() {
@@ -2164,7 +2263,7 @@ mod tests {
         ])
         .await;
         let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let file = DiskFile::open(&path, size as u64, Some(stamp)).await.unwrap();
+        let file = open_disk_file(&path, size as u64, Some(stamp)).await.unwrap();
         let location = client()
             .disk_put_timed(&url, &file, size as u64, false, Arc::new(|_| {}), FAST_DISK)
             .await
@@ -2183,7 +2282,7 @@ mod tests {
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::write(&path, b"original").unwrap();
         let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let file = DiskFile::open(&path, 8, Some(stamp)).await.unwrap();
+        let file = open_disk_file(&path, 8, Some(stamp)).await.unwrap();
         let (url, log) = fake_disk(vec![
             DiskStep::Cut(1),
             DiskStep::Reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"),
@@ -2212,17 +2311,27 @@ mod tests {
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::write(&path, b"original").unwrap();
         let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let source = DiskFile::open(&path, 8, Some(stamp)).await.unwrap();
-        let DiskFile::Open { file, .. } = &source else {
+        let source = open_disk_file(&path, 8, Some(stamp)).await.unwrap();
+        let DiskFile::Open { cursor, .. } = &source else {
             unreachable!()
         };
-        let _busy = file.lock().await;
+        let busy = cursor.clone();
+        let (locked, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = busy.lock().unwrap();
+            let _ = locked.send(());
+            let _ = released.recv();
+        });
+        holding.await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), source.check(8))
             .await
             .unwrap()
             .unwrap();
         std::fs::write(&path, b"short").unwrap();
         assert!(matches!(source.check(8).await, Err(WebError::FileChanged)));
+        release.send(()).unwrap();
+        holder.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2232,10 +2341,10 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(matches!(
-            DiskFile::open(&path, 7, Some(stamp)).await,
+            open_disk_file(&path, 7, Some(stamp)).await,
             Err(WebError::FileChanged)
         ));
-        let file = DiskFile::open(&path, 8, Some(stamp)).await.unwrap();
+        let file = open_disk_file(&path, 8, Some(stamp)).await.unwrap();
         let (url, log) = fake_disk(vec![
             DiskStep::Reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"),
             DiskStep::Reply(CREATED),

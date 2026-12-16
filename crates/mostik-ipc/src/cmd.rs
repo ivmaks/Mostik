@@ -274,6 +274,10 @@ pub struct SendFilesArgs {
 pub const RECONNECTING: &str = "No connection to Telemost, reconnecting…";
 
 /// A network failure or server outage during upload, optionally after the file name.
+pub const UPLOAD_BUSY: &str = "the upload is already running";
+pub const FILE_REATTACH: &str = "the selected file changed; attach it again";
+pub const TOO_MANY_ATTACHMENTS: &str = "too many attachments";
+
 pub const UPLOAD_OFFLINE: &str = "no connection, retry";
 
 /// How [`SendFiles`] fails when an upload stops moving, after `<file name>: `. The UI shows it
@@ -283,6 +287,9 @@ pub const UPLOAD_STALLED: &str = "the upload stopped, check the connection";
 /// The largest file the Messenger storage takes: a larger one is refused with `HTTP 400 bad_file`
 /// after the whole of it has gone, so it goes through the user's Yandex Disk, as in the web client.
 pub const MAX_UPLOAD: u64 = 50 * 1024 * 1024;
+
+/// How [`SendFiles`] fails when the upload address is outside the approved Disk hosts.
+pub const DISK_BAD_DESTINATION: &str = "the upload address is outside Yandex Disk";
 
 /// How [`SendFiles`] fails, after `<file name>: `, when Yandex Disk has no room for a file over
 /// [`MAX_UPLOAD`]. The UI shows it in its own words.
@@ -299,7 +306,16 @@ pub const FILE_REFUSED: &str = "Telemost refused the file";
 /// The original message cannot be edited without losing content.
 pub const INVALID_ORIGINAL: &str = "invalid original message";
 
-/// A file being uploaded to Disk changed during the transfer.
+/// A selected file was removed or belonged to an ended session.
+pub const FILE_NOT_SELECTED: &str = "the file selection has expired";
+
+/// The input image exceeds the size limit for preparing custom emoji.
+pub const EMOJI_IMAGE_TOO_LARGE: &str = "the selected emoji image is too large";
+
+/// The destination chat's organization could not be established.
+pub const EMOJI_ORG_UNVERIFIED: &str = "could not verify the emoji chat for this organization";
+
+/// The selected file changed before or during the transfer.
 pub const FILE_CHANGED: &str = "the file changed during upload";
 
 /// How sending or editing a message fails when Telemost refuses its text as too big
@@ -446,8 +462,23 @@ pub struct StarArgs {
 #[serde(rename_all = "camelCase")]
 pub struct FoldersArgs {
     pub org: String,
+    /// The organization's folders as seen by the editor before the change.
+    pub base: Vec<ChatFolder>,
     pub folders: Vec<ChatFolder>,
 }
+
+/// The organization's folders after checking the base and attempting the write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSave {
+    pub folders: Vec<ChatFolder>,
+    pub stale: bool,
+}
+
+/// A folder edit waiting for Telemost after a network failure.
+pub const FOLDERS_RETRY: &str = "folder save interrupted";
+
+/// The folder bucket kept changing during the save.
+pub const FOLDERS_STALE: &str = "folder save conflict";
 
 // Presence.
 
@@ -947,7 +978,7 @@ commands! {
     CancelDownload = "cancel_download", DownloadArgs => ();
     OpenYandexId = "open_yandex_id", () => ();
     OpenUrl = "open_url", UrlArgs => ();
-    PickFiles = "pick_files", () => Vec<PendingFile>;
+    PickFiles = "pick_files", () => crate::PickedFiles;
     /// Keeps a pasted or dropped file to be sent like a picked one. Not called with JSON: its body
     /// is the raw bytes of the file and the name goes in the `x-file-name` header (URI-encoded),
     /// so its arguments are [`RawBody`], which no value has.
@@ -981,7 +1012,7 @@ commands! {
     /// Returns the starred chats after the change.
     SetStarred = "set_starred", StarArgs => Vec<ChatId>;
     /// Returns the folders of every organization after the change.
-    SaveChatFolders = "save_chat_folders", FoldersArgs => Vec<ChatFolder>;
+    SaveChatFolders = "save_chat_folders", FoldersArgs => FolderSave;
 
     // Presence.
     Presence = "presence", GuidsArgs => Vec<PresenceInfo>;
@@ -1008,7 +1039,7 @@ commands! {
 
     // Custom emoji.
     CustomEmoji = "custom_emoji", () => Vec<EmojiSet>;
-    PickEmojiImage = "pick_emoji_image", () => Option<PendingFile>;
+    PickEmojiImage = "pick_emoji_image", () => crate::PickedFiles;
     AddCustomEmoji = "add_custom_emoji", NewEmoji => Vec<EmojiSet>;
     DeleteCustomEmoji = "delete_custom_emoji", DeleteEmojiArgs => Vec<EmojiSet>;
 
@@ -1430,6 +1461,7 @@ mod tests {
         pinned(
             FoldersArgs {
                 org: "7".into(),
+                base: vec![],
                 folders: vec![ChatFolder {
                     id: "f1".into(),
                     org: "7".into(),
@@ -1439,6 +1471,7 @@ mod tests {
             },
             json!({
                 "org": "7",
+                "base": [],
                 "folders": [{ "id": "f1", "org": "7", "name": "Work", "chats": ["c1"] }],
             }),
         );

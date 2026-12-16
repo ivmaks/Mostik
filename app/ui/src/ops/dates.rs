@@ -260,7 +260,7 @@ async fn page_after(
         }
     }
     let left = departures(id);
-    let page = bridge::history(&id.0, Page::After(after), None, None).await;
+    let page = super::chats::history_with_reads(c, id, Page::After(after)).await;
     if !going(token) {
         return None;
     }
@@ -451,7 +451,7 @@ pub fn load_newer(c: Ctx) {
     NEWER_FAILS.set(fails);
     c.loading_newer.set(true);
     spawn_local(async move {
-        let page = bridge::history(&id.0, Page::After(to), None, None).await;
+        let page = super::chats::history_with_reads(c, &id, Page::After(to)).await;
         if !going(token) {
             return;
         }

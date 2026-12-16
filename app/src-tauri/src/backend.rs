@@ -41,7 +41,7 @@ pub mod voice;
 pub(crate) use calls::open_call;
 pub(crate) use connection::{probing, write_probe};
 pub(crate) use files::open_external;
-pub use files::{serve_file, served_type};
+pub use files::{allow_files, serve_file, served_type};
 pub use presence::clear_meeting_status_later;
 
 /// Live event for the UI.
@@ -278,51 +278,19 @@ pub struct TrayItems {
     pub quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 
-fn pending_file(path: &std::path::Path) -> Option<PendingFile> {
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    let image = mime_guess::from_path(path)
-        .first()
-        .is_some_and(|m| m.type_() == "image");
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64);
-    Some(PendingFile {
-        path: path.display().to_string(),
-        name,
-        size: meta.len(),
-        image,
-        modified,
-    })
-}
-
 /// Files dropped onto the window: the [`PendingFile`]s to attach.
 pub const FILES_EVENT: &str = "mostik://files";
 /// Files are dragged over the chat window: where, in logical pixels of the window; `None` when
 /// the drag leaves or ends.
 pub const DRAG_EVENT: &str = "mostik://drag";
 
-/// Allows sending the files (dialog, drag and drop) and returns their description for the UI.
-pub fn allow_files(app: &AppHandle, paths: &[std::path::PathBuf]) -> Vec<PendingFile> {
-    let files: Vec<PendingFile> = paths.iter().filter_map(|p| pending_file(p)).collect();
-    if let Some(state) = app.try_state::<AppState>()
-        && let Ok(mut allowed) = state.allowed_files.lock()
-    {
-        allowed.extend(files.iter().map(|f| f.path.clone()));
-    }
-    files
-}
-
 #[derive(Default)]
 pub struct AppState {
     pub prefs: StdMutex<Prefs>,
     /// The unread mark on the tray icon, kept to draw it again in another colour.
     pub tray_badge: StdMutex<mostik_core::UnreadBadge>,
-    allowed_files: StdMutex<BTreeSet<String>>,
-    /// Contents of the files pasted or dropped into the message field, by their [`KEPT`](files::KEPT) path.
-    kept_files: StdMutex<BTreeMap<String, bytes::Bytes>>,
+    /// Open files or pasted bytes, by the approval returned for each selection.
+    selected_files: StdMutex<BTreeMap<String, files::SelectedFile>>,
     /// The attachments the UI may save (see [`files::KnownFiles`]): kept across reconnections, as
     /// the UI keeps the messages it has loaded.
     known_files: StdMutex<files::KnownFiles>,

@@ -301,6 +301,7 @@ fn clear_account(c: Ctx) {
     c.drafts.set(Default::default());
     c.outbox.set(vec![]);
     c.pending_files.set(Default::default());
+    c.folder_edits.set(Default::default());
     c.hidden.set(Default::default());
     c.kept.set(Default::default());
     c.chat_order.set(Default::default());
@@ -406,7 +407,9 @@ pub fn subscribe(c: Ctx) {
         bridge::listen(bridge::FILES_EVENT, move |d: bridge::Dropped| {
             crate::compose::highlight_drop(None);
             if let Some(zone) = crate::compose::drop_zone_logical(c, d.x, d.y) {
-                super::attach_files(c, c.current.get_untracked(), zone.thread(c), d.files);
+                super::attach_picked(c, c.current.get_untracked(), zone.thread(c), d.picked);
+            } else {
+                super::messages::forget_dropped(c, d.picked);
             }
         })
         .await;
@@ -516,6 +519,7 @@ fn reconnected(c: Ctx, fresh: Snapshot) {
     }
     c.kept_unread
         .with_untracked(|kept| c.snap.update(|s| merge_fresh(s, fresh, &deleted, kept)));
+    super::sidebar::resume_folders(c);
     check_calls(c);
     refresh_presence(c);
     load_threads(c);

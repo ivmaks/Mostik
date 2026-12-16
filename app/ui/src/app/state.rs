@@ -174,6 +174,7 @@ pub struct Ctx {
     pub kept: RwSignal<hidden::Kept>,
     /// Own sidebar sections: the Telemost chat folders of the current organization.
     pub folders: Memo<folders::Folders>,
+    pub(crate) folder_edits: RwSignal<crate::ops::FolderEdits>,
     /// The sidebar sections: the Telemost ones with the folders.
     pub sections: Memo<Vec<Section>>,
     /// The current organization (see `org::current_org`): what depends on it does not follow

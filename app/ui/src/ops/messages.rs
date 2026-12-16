@@ -445,7 +445,7 @@ async fn upload(c: Ctx, id: String) {
         c.outbox.update(|o| {
             if let Some(sent) = take_pending(o, &id) {
                 for f in sent.files.into_iter().filter(|f| f.cancelled) {
-                    forget_pasted(c, f.file.path);
+                    forget_attachment(c, f.file.path);
                 }
             }
         });
@@ -567,7 +567,7 @@ fn discard(c: Ctx, gone: Outgoing) {
         return;
     }
     for f in gone.files {
-        forget_pasted(c, f.file.path);
+        forget_attachment(c, f.file.path);
     }
     spawn_local(async move {
         if let Err(e) = bridge::cancel_upload(&gone.id, None).await {
@@ -579,6 +579,15 @@ fn discard(c: Ctx, gone: Outgoing) {
 /// Drop sends to vanished destinations, including their saved copies. A reply
 /// outside a deleted thread keeps its own text but loses the deleted quotation.
 pub fn forget_outgoing(c: Ctx, gone: impl Fn(&ChatId, Option<Timestamp>) -> bool) {
+    let removed = c.pending_files.try_update(|drafts| {
+        drafts
+            .extract_if(|(chat, thread), _| gone(chat, *thread))
+            .flat_map(|(_, files)| files)
+            .collect::<Vec<_>>()
+    });
+    for file in removed.into_iter().flatten() {
+        forget_attachment(c, file.path);
+    }
     if c.outbox.with_untracked(Vec::is_empty) {
         return;
     }
@@ -614,6 +623,7 @@ pub fn remove_failed_file(c: Ctx, id: &str, path: &str) {
         return drop_upload(c, id);
     }
     cancel_file(c, id, path);
+    forget_attachment(c, path.to_owned());
 }
 
 /// A click on the upload circle of a file: the message goes without it.
@@ -649,51 +659,117 @@ pub fn upload_progress(c: Ctx, p: bridge::UploadProgress) {
     });
 }
 
-/// Attaches `files` to the message being written in `chat`, or in its thread of `thread`; a file
-/// already there is not added again (see [`add_files`]).
+/// Attaches the successful picks and reports any rejected files.
+pub fn attach_picked(c: Ctx, chat: ChatId, thread: Option<Timestamp>, picked: mostik_ipc::PickedFiles) {
+    let mut errors = pick_errors(&picked);
+    attach(c, chat, thread, picked.files, &mut errors);
+    if !errors.is_empty() {
+        c.error.set(Some(errors.join("\n")));
+    }
+}
+
+pub fn picked_error(picked: &mostik_ipc::PickedFiles) -> Option<String> {
+    let errors = pick_errors(picked);
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
+
+fn pick_errors(picked: &mostik_ipc::PickedFiles) -> Vec<String> {
+    let mut errors: Vec<_> = picked
+        .unopened
+        .iter()
+        .map(|name| {
+            tr().file_open_failed
+                .replace("{name}", &mostik_core::plain_file_name(name))
+        })
+        .collect();
+    if picked.limited {
+        errors.push(tr().attachment_limit.to_owned());
+    }
+    errors
+}
+
+pub(super) fn forget_dropped(c: Ctx, picked: mostik_ipc::PickedFiles) {
+    for file in picked.files {
+        forget_attachment(c, file.path);
+    }
+}
+
+/// Attaches a batch to the composer, replacing selections already there.
 pub fn attach_files(c: Ctx, chat: ChatId, thread: Option<Timestamp>, files: Vec<bridge::PendingFile>) {
+    let mut errors = Vec::new();
+    attach(c, chat, thread, files, &mut errors);
+    if !errors.is_empty() {
+        c.error.set(Some(errors.join("\n")));
+    }
+}
+
+fn attach(c: Ctx, chat: ChatId, thread: Option<Timestamp>, files: Vec<bridge::PendingFile>, errors: &mut Vec<String>) {
     if files.is_empty() {
         return;
     }
-    // Pasted or dropped where Telemost would refuse them: a pasted file is not kept either.
     if !c
         .snap
         .with_untracked(|s| s.chat(&chat).is_none_or(|ch| ch.can(Right::SendAttachments)))
     {
         for f in files {
-            forget_pasted(c, f.path);
+            forget_attachment(c, f.path);
         }
-        return c.error.set(Some(tr().no_files_here.into()));
+        errors.push(tr().no_files_here.into());
+        return;
     }
     // Telemost refuses an empty file (`bad_file`), and the whole message with it.
     let (empty, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size == 0);
     if let Some(first) = empty.first() {
-        c.error
-            .set(Some(tr().empty_file(&mostik_core::plain_file_name(&first.name))));
+        errors.push(tr().empty_file(&mostik_core::plain_file_name(&first.name)));
     }
     for f in empty {
-        forget_pasted(c, f.path);
+        forget_attachment(c, f.path);
     }
     if files.is_empty() {
         return;
     }
-    c.pending_files
-        .update(|all| add_files(all.entry((chat, thread)).or_default(), files));
-}
-
-/// Adds `files` to the attached `list`: one already there keeps its place and takes the size and
-/// time it has now, so its card shows the file as it is (#74).
-fn add_files(list: &mut Vec<bridge::PendingFile>, files: Vec<bridge::PendingFile>) {
-    for f in files {
-        match list.iter_mut().find(|x| x.path == f.path) {
-            Some(there) => *there = f,
-            None => list.push(f),
+    let replaced = c
+        .pending_files
+        .try_update(|all| add_files(all.entry((chat, thread)).or_default(), files));
+    if let Some((unused, limited)) = replaced {
+        for path in unused {
+            forget_attachment(c, path);
+        }
+        if limited && !errors.iter().any(|e| e == tr().attachment_limit) {
+            errors.push(tr().attachment_limit.into());
         }
     }
 }
 
+/// Adds `files` to the attached `list`: one already there keeps its place and takes the size and
+/// time it has now, so its card shows the file as it is (#74).
+fn add_files(list: &mut Vec<bridge::PendingFile>, files: Vec<bridge::PendingFile>) -> (Vec<String>, bool) {
+    let mut replaced = Vec::new();
+    let mut limited = false;
+    for f in files {
+        let room = list.len() < mostik_ipc::ATTACHMENTS_PER_MESSAGE;
+        match list
+            .iter_mut()
+            .find(|x| x.path == f.path || (f.source.is_some() && x.source == f.source))
+        {
+            Some(there) => {
+                if there.path != f.path {
+                    replaced.push(there.path.clone());
+                }
+                *there = f;
+            }
+            None if room => list.push(f),
+            None => {
+                limited = true;
+                replaced.push(f.path);
+            }
+        }
+    }
+    (replaced, limited)
+}
+
 /// Takes the file at `path` off the message being written in `chat` (in the thread of `thread`);
-/// a pasted file is no longer kept in memory.
+/// the file selection is revoked.
 pub fn detach_file(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, path: &str) {
     let key = (chat.clone(), thread);
     c.pending_files.update(|all| {
@@ -704,11 +780,11 @@ pub fn detach_file(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, path: &str)
             }
         }
     });
-    forget_pasted(c, path.to_owned());
+    forget_attachment(c, path.to_owned());
 }
 
-/// The bytes of a pasted file at `path`, kept in memory for its sending, are not needed any more.
-fn forget_pasted(c: Ctx, path: String) {
+/// Revokes a selection the composer or outbox no longer uses.
+fn forget_attachment(c: Ctx, path: String) {
     if c.live {
         spawn_local(async move {
             if let Err(e) = bridge::forget_file(&path).await {
@@ -1165,6 +1241,7 @@ mod tests {
     fn file(path: &str, size: u64, modified: u64) -> bridge::PendingFile {
         bridge::PendingFile {
             path: path.into(),
+            source: None,
             name: path.rsplit('/').next().unwrap_or(path).into(),
             size,
             image: true,
@@ -1213,6 +1290,29 @@ mod tests {
             );
         }
         assert_eq!(wire(&Picks::new()), format!("@Alex Smith, @{only}"));
+    }
+
+    #[test]
+    fn attaching_in_several_batches_respects_the_message_limit() {
+        let limit = mostik_ipc::ATTACHMENTS_PER_MESSAGE;
+        let mut list = (0..limit - 1).map(|i| file(&format!("{i}"), 1, 0)).collect();
+        let added = vec![file("fits", 1, 0), file("extra", 1, 0)];
+        assert_eq!(add_files(&mut list, added), (vec!["extra".into()], true));
+        assert_eq!(list.len(), limit);
+    }
+
+    #[test]
+    fn reselecting_a_file_replaces_and_releases_the_old_approval() {
+        let mut old = file("old-handle", 1, 0);
+        old.source = Some("/tmp/report.png".into());
+        let mut new = file("new-handle", 2, 1);
+        new.source.clone_from(&old.source);
+        let mut list = vec![old, file("pasted", 1, 0)];
+        assert_eq!(
+            add_files(&mut list, vec![new.clone()]),
+            (vec!["old-handle".to_owned()], false)
+        );
+        assert_eq!(list, vec![new, file("pasted", 1, 0)]);
     }
 
     #[test]
