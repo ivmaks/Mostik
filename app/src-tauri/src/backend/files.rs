@@ -758,7 +758,7 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("xdg-open");
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
-    command.arg(url);
+    command.arg(mostik_yandex::endpoints::service_url(url).as_ref());
     // With the AppImage's libraries xdg-open and the browser it starts would crash on startup.
     #[cfg(target_os = "linux")]
     crate::appimage::outside(&mut command);
@@ -786,7 +786,7 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{HSTRING, PCWSTR, w};
 
-    let target = HSTRING::from(url);
+    let target = HSTRING::from(mostik_yandex::endpoints::service_url(url).as_ref());
     // SAFETY: both strings are NUL-terminated UTF-16 that live until the call returns.
     let result = unsafe { ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     // Values above 32 mean success; the rest are error codes.

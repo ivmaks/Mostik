@@ -231,6 +231,10 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     let min = (config.min_width.unwrap_or(0.0), config.min_height.unwrap_or(0.0));
     let saved = window_size::load(app, min);
     let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+    #[cfg(debug_assertions)]
+    if let Some(origin) = mostik_yandex::endpoints::stand_origin() {
+        builder = builder.initialization_script(format!("window.__MOSTIK_STAND_ORIGIN__ = {origin:?};"));
+    }
     if let Some(size) = saved {
         builder = builder.inner_size(size.width, size.height);
     }
@@ -275,6 +279,29 @@ fn main() {
     spelling::install();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
+    let context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    let context = {
+        use tauri::utils::config::CspDirectiveSources;
+        let mut context = context;
+        if let Some(origin) = mostik_yandex::endpoints::stand_origin() {
+            let security = &mut context.config_mut().app.security;
+            let policy = security.csp.take().expect("stand requires a CSP");
+            let mut directives: std::collections::HashMap<_, CspDirectiveSources> = policy.into();
+            let images = directives.get_mut("img-src").expect("stand requires img-src");
+            let mut sources: Vec<String> = std::mem::take(images).into();
+            sources.retain(|source| {
+                !matches!(
+                    source.as_str(),
+                    "https://avatars.mds.yandex.net" | "https://files.messenger.yandex.net"
+                )
+            });
+            sources.push(origin.into());
+            *images = CspDirectiveSources::List(sources);
+            security.csp = Some(directives.into());
+        }
+        context
+    };
     let builder = tauri::Builder::default();
     // First, as the plugin asks: a second start goes no further (see instance.rs).
     #[cfg(target_os = "windows")]
@@ -533,7 +560,7 @@ fn main() {
             update::set_auto_update,
             update::check_update,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to start Mostik")
         .run(|app, event| {
             // A click on the Dock icon brings back the main window hidden by Cmd+W, also while

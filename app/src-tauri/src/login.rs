@@ -253,6 +253,9 @@ pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
 }
 
 fn is_return_url(url: &Url) -> bool {
+    if mostik_yandex::endpoints::stand_origin().is_some() {
+        return mostik_yandex::endpoints::is_stand_url(url) && url.path() == "/";
+    }
     url.scheme() == "https" && url.host_str() == Some(RETURN_HOST)
 }
 

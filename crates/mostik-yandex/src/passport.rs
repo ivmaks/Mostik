@@ -11,6 +11,7 @@ use std::time::Duration;
 use reqwest::Url;
 use reqwest::header::{COOKIE, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 
+use crate::endpoints::{is_stand_url, service_host, service_url, stand_origin, web_origin};
 use crate::session::CookieJar;
 use crate::web::WebError;
 
@@ -29,18 +30,25 @@ const HOPS: usize = 5;
 /// The sign-out address for a session, `None` without the `yandexuid` cookie.
 pub fn logout_url(jar: &CookieJar) -> Option<Url> {
     let uid = jar
-        .for_request("passport.yandex.ru", "/passport")
+        .for_request(service_host("passport.yandex.ru"), "/passport")
         .into_iter()
         .find(|c| c.name == YANDEXUID && !c.value.is_empty())?;
     Url::parse_with_params(
-        LOGOUT_PAGE,
-        [("mode", "logout"), ("retpath", RETURN_TO), ("yu", uid.value.as_str())],
+        &service_url(LOGOUT_PAGE),
+        [
+            ("mode", "logout"),
+            ("retpath", &service_url(RETURN_TO)),
+            ("yu", uid.value.as_str()),
+        ],
     )
     .ok()
 }
 
 /// Hosts of Yandex ID that the sign-out may pass through, never the page it returns to.
 fn is_passport(url: &Url) -> bool {
+    if stand_origin().is_some() {
+        return url.scheme() == "http" && is_stand_url(url) && url.path() != "/";
+    }
     url.scheme() == "https"
         && url
             .host_str()
@@ -52,7 +60,7 @@ fn is_passport(url: &Url) -> bool {
 /// returns to is not loaded.
 pub async fn logout(jar: &CookieJar, user_agent: &str) -> Result<(), WebError> {
     let mut url = logout_url(jar).ok_or(WebError::MissingParam("yandexuid cookie"))?;
-    let http = reqwest::Client::builder()
+    let http = crate::endpoints::http_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
@@ -64,7 +72,7 @@ pub async fn logout(jar: &CookieJar, user_agent: &str) -> Result<(), WebError> {
             .get(url.clone())
             .header(COOKIE, jar.header_for(&host, url.path()))
             .header(USER_AGENT, user_agent)
-            .header(REFERER, "https://telemost.360.yandex.ru/")
+            .header(REFERER, format!("{}/", web_origin()))
             .send()
             .await?;
         for header in resp.headers().get_all(SET_COOKIE) {

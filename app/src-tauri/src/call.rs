@@ -622,6 +622,7 @@ async fn open_locked(
     let title = window_title(app, &info.label);
     let english = crate::backend::text(app, "ru", "en") == "en";
     let page = meeting_page(url, english);
+    let page = mostik_yandex::endpoints::service_url(&page);
     let launched = imp::launch(app, &page, &title, jar, generation, cancel).await;
     if let Err(e) = &launched {
         eprintln!("call: {e}");

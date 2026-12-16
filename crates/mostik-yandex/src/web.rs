@@ -12,7 +12,9 @@ use reqwest::header::{
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::endpoints::{API_URL, CSRF_URL, FILES_HOST, WEB_ORIGIN, is_yandex_host};
+use crate::endpoints::{
+    API_URL, CSRF_URL, FILES_HOST, is_stand_url, is_yandex_host, service_host, service_url, stand_origin, web_origin,
+};
 use crate::rpc::{FORM_FIELD, RpcRequest};
 use crate::session::CookieJar;
 
@@ -290,7 +292,7 @@ const PAGE_REDIRECTS: usize = 8;
 
 impl WebClient {
     pub fn new(jar: CookieJar, user_agent: String) -> Result<Self, WebError> {
-        Self::with_http(jar, user_agent, reqwest::Client::builder().https_only(true))
+        Self::with_http(jar, user_agent, crate::endpoints::http_builder())
     }
 
     fn with_http(jar: CookieJar, user_agent: String, builder: reqwest::ClientBuilder) -> Result<Self, WebError> {
@@ -340,7 +342,7 @@ impl WebClient {
     /// old cookies would loop. The caller saves the jar if it changed.
     pub async fn load_page(&mut self) -> Result<PageParams, WebError> {
         let mut url =
-            reqwest::Url::parse(&format!("{WEB_ORIGIN}/")).map_err(|e| WebError::BadResponse(e.to_string()))?;
+            reqwest::Url::parse(&format!("{}/", web_origin())).map_err(|e| WebError::BadResponse(e.to_string()))?;
         self.page_hops.clear();
         for _ in 0..=PAGE_REDIRECTS {
             let host = url.host_str().unwrap_or_default().to_owned();
@@ -376,8 +378,8 @@ impl WebClient {
         }
         let resp = self
             .http
-            .post(CSRF_URL)
-            .headers(self.headers("messenger.360.yandex.ru", "/csrf-token/"))
+            .post(service_url(CSRF_URL).as_ref())
+            .headers(self.headers(service_host("messenger.360.yandex.ru"), "/csrf-token/"))
             .send()
             .await?;
         let status = resp.status();
@@ -519,8 +521,13 @@ impl WebClient {
 
     /// Only the files host gets cookies. Redirects to storage use the signed URL alone.
     fn file_headers(&self, url: &reqwest::Url) -> HeaderMap {
-        if url.host_str() == Some(FILES_HOST) {
-            self.headers(FILES_HOST, url.path())
+        let sends_cookies = if stand_origin().is_some() {
+            url.scheme() == "http" && is_stand_url(url)
+        } else {
+            url.host_str() == Some(FILES_HOST)
+        };
+        if sends_cookies {
+            self.headers(service_host(FILES_HOST), url.path())
         } else {
             self.anonymous_headers()
         }
@@ -556,7 +563,7 @@ impl WebClient {
         let mut retried = false;
         let (status, body) = loop {
             let csrf = self.csrf_token().await?;
-            let mut headers = self.headers(FILES_HOST, url.path());
+            let mut headers = self.headers(service_host(FILES_HOST), url.path());
             if let Ok(v) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-TOKEN", v);
             }
@@ -869,8 +876,11 @@ impl WebClient {
         if let Ok(v) = HeaderValue::from_str(&self.user_agent) {
             h.insert(USER_AGENT, v);
         }
-        h.insert(ORIGIN, HeaderValue::from_static(WEB_ORIGIN));
-        h.insert(REFERER, HeaderValue::from_static("https://telemost.360.yandex.ru/"));
+        h.insert(ORIGIN, HeaderValue::from_static(web_origin()));
+        h.insert(
+            REFERER,
+            HeaderValue::from_str(&format!("{}/", web_origin())).expect("valid web origin"),
+        );
         h
     }
 
@@ -943,7 +953,7 @@ impl WebClient {
                 })?,
             };
             let form = reqwest::multipart::Form::new().text(FORM_FIELD, request.to_owned());
-            let mut headers = self.headers("messenger.360.yandex.ru", "/api/");
+            let mut headers = self.headers(service_host("messenger.360.yandex.ru"), "/api/");
             if let Ok(v) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-TOKEN", v);
             }
@@ -955,7 +965,7 @@ impl WebClient {
             }
             let resp = self
                 .http
-                .post(API_URL)
+                .post(service_url(API_URL).as_ref())
                 .headers(headers)
                 .multipart(form)
                 .timeout(RPC_TIMEOUT)
@@ -1029,7 +1039,7 @@ fn file_url(file_id: &str, size: Option<&str>) -> Result<reqwest::Url, WebError>
     if !valid_file_id(file_id) {
         return Err(WebError::BadFileId);
     }
-    let mut url = reqwest::Url::parse(&format!("https://{FILES_HOST}/file_shortterm/"))
+    let mut url = reqwest::Url::parse(&service_url(&format!("https://{FILES_HOST}/file_shortterm/")))
         .map_err(|e| WebError::BadResponse(e.to_string()))?;
     url.path_segments_mut()
         .map_err(|()| WebError::BadFileId)?
@@ -1053,15 +1063,18 @@ fn media_upload_url(chat_id: &str, message_id: &str, filename: &str) -> Result<r
         "" | "." | ".." => "file",
         name => name,
     };
-    reqwest::Url::parse(&format!(
+    reqwest::Url::parse(&service_url(&format!(
         "https://{FILES_HOST}/media_upload/{chat_id}/{message_id}/{}",
         encode_uri_component(name)
-    ))
+    )))
     .map_err(|e| WebError::BadResponse(e.to_string()))
 }
 
 /// The same destination policy for a page hop, file redirect and Disk upload.
 fn yandex_https(url: &reqwest::Url) -> bool {
+    if stand_origin().is_some() {
+        return url.scheme() == "http" && is_stand_url(url);
+    }
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()

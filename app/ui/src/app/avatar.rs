@@ -253,7 +253,14 @@ pub(super) fn availability_label(u: &User) -> &'static str {
 /// Photo URL by `AvatarId`: the public file host of the Messenger (`publicAvatarUrl`).
 pub(super) fn avatar_url(id: &str, size: u32) -> String {
     let size = if size > 48 { "middle" } else { "small" };
-    format!("https://files.messenger.yandex.net/{id}?size={size}")
+    let base = "https://files.messenger.yandex.net";
+    #[cfg(debug_assertions)]
+    let stand = js_sys::Reflect::get(&js_sys::global(), &"__MOSTIK_STAND_ORIGIN__".into())
+        .ok()
+        .and_then(|value| value.as_string());
+    #[cfg(debug_assertions)]
+    let base = stand.as_deref().unwrap_or(base);
+    format!("{base}/{id}?size={size}")
 }
 
 #[component]

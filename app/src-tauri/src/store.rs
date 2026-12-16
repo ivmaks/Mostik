@@ -8,6 +8,8 @@
 use mostik_yandex::session::CookieJar;
 
 const SERVICE: &str = "dev.mostik.client";
+#[cfg(debug_assertions)]
+const STAND_SERVICE: &str = "dev.mostik.stand";
 const ACCOUNT: &str = "yandex-session";
 
 /// Lets a debug build keep its session under another service name, so that a test copy signs
@@ -20,8 +22,13 @@ const SERVICE_ENV: &str = "MOSTIK_KEYRING_SERVICE";
 #[cfg(any(windows, test))]
 const PART_LEN: usize = 1280;
 
-/// The service name the session is kept under: [`SERVICE`], or [`SERVICE_ENV`] in a debug build.
+/// The keyring service. A stand uses `dev.mostik.stand` even when [`SERVICE_ENV`] is set.
+/// Other debug sessions can select their service through [`SERVICE_ENV`].
 fn service() -> String {
+    #[cfg(debug_assertions)]
+    if mostik_yandex::endpoints::stand_origin().is_some() {
+        return STAND_SERVICE.to_owned();
+    }
     std::env::var(SERVICE_ENV)
         .ok()
         .filter(|s| cfg!(debug_assertions) && !s.is_empty())

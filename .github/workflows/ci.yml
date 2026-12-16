@@ -127,6 +127,15 @@ jobs:
           cargo test --locked --workspace --all-features
           cargo test --locked -p mostik-plugin-host -- --ignored the_example_plugin_runs
 
+      # The debug-only test stand override must be compiled out of release builds (cheap release profile).
+      - name: Release builds ignore the test stand
+        env:
+          CARGO_TARGET_DIR: target/release-config
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
+          CARGO_PROFILE_RELEASE_LTO: false
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: cargo test --locked --release -p mostik-yandex endpoints::tests::stand_environment -- --exact
+
   bundle:
     name: Bundle (${{ matrix.platform }})
     needs: [version, test]
