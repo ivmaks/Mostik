@@ -260,8 +260,13 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
     let text = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let field = NodeRef::<html::Input>::new();
+    let comment = NodeRef::<html::Textarea>::new();
     Effect::new(move |_| {
-        if let Some(el) = field.get() {
+        if target.with(Option::is_some) {
+            if let Some(el) = comment.get() {
+                let _ = el.focus();
+            }
+        } else if let Some(el) = field.get() {
             let _ = el.focus();
         }
     });
@@ -304,6 +309,9 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
         }
     };
     let send = move || {
+        if busy.get_untracked() {
+            return;
+        }
         let Some(to) = target.get_untracked() else { return };
         busy.set(true);
         let (m, text) = (msg.clone(), text.get_untracked());
@@ -324,13 +332,27 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
             busy.try_set(false);
         });
     };
+    let send_key = send.clone();
+    let on_key = move |e: ev::KeyboardEvent| {
+        if c.ring.with_untracked(Option::is_some) || crate::modal::holds_focus() {
+            return;
+        }
+        if crate::keys::command_enter(&e) {
+            e.prevent_default();
+            e.stop_propagation();
+            if !e.repeat() {
+                send_key();
+            }
+        }
+    };
     let target_title = move || {
         target
             .get()
             .and_then(|id| c.snap.with(|s| s.chat(&id).map(|ch| display_title(s, ch))))
     };
     view! {
-        <Modal class="forward-modal" on_close=Callback::new(move |_| close())>
+        <Modal class="message-preview-modal forward-modal" focusable=true
+            on_close=Callback::new(move |_| close()) on:keydown=on_key>
             <header>
                 <h2>{tr().forward_message}</h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
@@ -342,26 +364,24 @@ pub(super) fn ForwardDialog(msg: Message) -> impl IntoView {
                     </span></div>
                 }.into_any(),
                 None => view! {
-                    <div class="picker-field">
-                        <input class="text-input" node_ref=field placeholder=tr().forward_to_ph prop:value=move || query.get()
-                            on:input=move |e| query.set(event_target_value(&e))/>
-                        <div class="picker-results inline">
-                            {move || options.get().into_iter().map(|(id, title, kind, face)| view! {
-                                <button class="picker-row" on:click=move |_| { target.set(Some(id.clone())); query.set(String::new()); }>
-                                    {match face {
-                                        Some(u) => view! { <Avatar user=u size=24/> }.into_any(),
-                                        None => view! { <span class="sr-icon">{kind_icon(&kind, 16)}</span> }.into_any(),
-                                    }}
-                                    <span class="dm-name">{title}</span>
-                                </button>
-                            }).collect_view()}
-                        </div>
+                    <input class="text-input" node_ref=field placeholder=tr().forward_to_ph prop:value=move || query.get()
+                        on:input=move |e| query.set(event_target_value(&e))/>
+                    <div class="picker-results">
+                        {move || options.get().into_iter().map(|(id, title, kind, face)| view! {
+                            <button class="picker-row" on:click=move |_| { target.set(Some(id.clone())); query.set(String::new()); }>
+                                {match face {
+                                    Some(u) => view! { <Avatar user=u size=24/> }.into_any(),
+                                    None => view! { <span class="sr-icon">{kind_icon(&kind, 16)}</span> }.into_any(),
+                                }}
+                                <span class="dm-name">{title}</span>
+                            </button>
+                        }).collect_view()}
                     </div>
                 }.into_any(),
             }}
-            <textarea class="text-input area" placeholder=tr().forward_comment_ph prop:value=move || text.get()
+            <textarea class="text-input area" node_ref=comment placeholder=tr().forward_comment_ph prop:value=move || text.get()
                 on:input=move |e| text.set(event_target_value(&e))></textarea>
-            <ForwardedBlock f=preview/>
+            <div class="message-preview" tabindex="0"><ForwardedBlock f=preview/></div>
             <div class="modal-actions">
                 <button class="btn" on:click=move |_| close()>{tr().cancel}</button>
                 <button class="btn primary" disabled=move || target.get().is_none() || busy.get() on:click=move |_| send()>{tr().forward_btn}</button>
@@ -846,10 +866,10 @@ pub(super) fn DeleteDialog() -> impl IntoView {
         c.confirm_delete
             .get()
             .and_then(|m| c.snap.with(|s| delete_preview(s, &m)))
-            .map(|line| view! { <blockquote class="quote">{line}</blockquote> })
+            .map(|line| view! { <blockquote class="quote message-preview" tabindex="0">{line}</blockquote> })
     };
     view! {
-        <Modal on_close=Callback::new(move |_| close())>
+        <Modal class="message-preview-modal" on_close=Callback::new(move |_| close())>
             <header><h2>{tr().delete_message}</h2></header>
             <p>{tr().delete_message_warning}</p>
             {preview}

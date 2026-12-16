@@ -22,6 +22,58 @@
 .modal .muted { color: var(--text-muted); font-size: 13px; }
 .modal .meeting-address { max-height: 40vh; overflow-y: auto; padding-right: 10px; }
 
+/* A definite grid row keeps the panel within the window, including at a large UI zoom. */
+.modal-backdrop:has(> .message-preview-modal) {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  container-type: size;
+  padding: 8px 16px;
+}
+.modal.message-preview-modal {
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+}
+.message-preview-modal > :not(.message-preview, .outgoing-text) { flex-shrink: 0; }
+.message-preview-modal > .message-preview {
+  min-height: 24px;
+  max-height: 260px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding-right: 16px;
+}
+.forward-modal { gap: 12px; }
+.forward-modal .chips, .forward-modal .fwd, .forward-modal .modal-actions { margin: 0; }
+.forward-modal:has(.picker-row) > .message-preview { max-height: min(260px, 30cqh); }
+.forward-modal .picker-results {
+  position: static;
+  flex-shrink: 1;
+  min-height: 42px;
+  padding-right: 12px;
+  box-shadow: none;
+}
+.forward-modal .picker-results:not(:has(.picker-row)) { display: none; }
+.forward-modal .text-input.area {
+  flex-shrink: 1;
+  min-height: 60px;
+  max-height: max(60px, 30cqh);
+  padding-right: 16px;
+}
+.forward-modal .image { max-width: 100%; }
+
+@container (max-height: 380px) {
+  .modal.message-preview-modal { padding-block: 6px; }
+  .forward-modal { gap: 3px; }
+  .forward-modal > .text-input { height: 36px; }
+  .forward-modal .text-input.area { height: 60px; min-height: 38px; padding-block: 6px; }
+  .forward-modal .picker-results { min-height: 38px; }
+  .forward-modal .picker-row { padding-block: 6px; }
+  .forward-modal > .message-preview { min-height: 18px; }
+  .message-preview-modal > .modal-actions { margin-top: 8px; }
+  .forward-modal > .modal-actions { margin-top: 0; }
+}
+
 /* "Report a bug". Taller than a short window at a large zoom: it scrolls, so that its buttons stay
    in reach. The link, shown when the browser did not start, is selected whole on focus. */
 .modal.bug-report { max-height: calc(100vh - 32px); overflow-y: auto; }

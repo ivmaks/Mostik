@@ -16,6 +16,15 @@ pub fn command(e: &KeyboardEvent) -> bool {
     if on_mac() { e.meta_key() } else { e.ctrl_key() }
 }
 
+/// Cmd+Enter on macOS, Ctrl+Enter elsewhere, outside text composition.
+pub fn command_enter(e: &KeyboardEvent) -> bool {
+    is_command_enter(&e.key(), command(e), e.is_composing())
+}
+
+fn is_command_enter(key: &str, command: bool, composing: bool) -> bool {
+    key == "Enter" && command && !composing
+}
+
 /// Keys that cannot be changed, as this platform writes them. `keys` is written as on Windows and
 /// Linux, the key last: `"Ctrl+Enter"`, `"Shift+Enter"`; its Ctrl is the [`command`] modifier.
 pub fn label(keys: &str) -> String {
@@ -659,6 +668,14 @@ pub fn window_shortcut(e: &KeyboardEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_enter_requires_the_modifier_and_no_composition() {
+        assert!(is_command_enter("Enter", true, false));
+        assert!(!is_command_enter("Enter", false, false));
+        assert!(!is_command_enter("Enter", true, true));
+        assert!(!is_command_enter("Escape", true, false));
+    }
 
     #[test]
     fn keys_are_written_for_the_platform() {

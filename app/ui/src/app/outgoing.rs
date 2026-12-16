@@ -134,7 +134,7 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
     // In a larger window all of it may be in sight.
     scoped_window_listener(ev::resize, move |_| look());
     view! {
-        <Modal class="outgoing-modal" backdrop_class="ring-backdrop" holds=true alert=tr().outgoing_title>
+        <Modal class="outgoing-modal message-preview-modal" backdrop_class="ring-backdrop" holds=true alert=tr().outgoing_title>
             <header><h2>{tr().outgoing_title}</h2></header>
             <p class="outgoing-from">{tr().outgoing_from(&message.client, &message.plugin)}</p>
             <div class="outgoing-place">
@@ -143,7 +143,9 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
                 {org.map(|name| view! { <small>{bridge::cleaned(&name, false, 60)}</small> })}
             </div>
             {parent.map(|text| view! {
-                <div class="outgoing-thread">{tr().outgoing_thread}<blockquote class="quote">{text}</blockquote></div>
+                <div class="outgoing-thread message-preview" tabindex="0">
+                    {tr().outgoing_thread}<blockquote class="quote">{text}</blockquote>
+                </div>
             })}
             <div class="outgoing-text" node_ref=text tabindex="0" role="group" aria-label=tr().outgoing_text on:scroll=move |_| look()>
                 {message.text.clone()}
