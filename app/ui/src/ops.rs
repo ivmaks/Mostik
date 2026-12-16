@@ -163,7 +163,7 @@ mod tests {
         let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
         s.messages = messages;
         for ch in &mut s.chats {
-            (ch.unread, ch.mentions) = (0, 0);
+            (ch.unread, ch.mentions, ch.personal_mentions) = (0, 0, Default::default());
         }
         s
     }
@@ -185,6 +185,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -240,6 +241,210 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_page_keeps_older_group_mentions_until_an_exact_recount() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::All);
+        s.read_chat(&id);
+        let numbered = |seq_no, text| Message {
+            seq_no,
+            ..message(seq_no * 100, text)
+        };
+        s.messages = (1..=60)
+            .map(|seq| numbered(seq, if seq == 1 { "@all" } else { "news" }))
+            .collect();
+        s.chats[0].last_seq = 60;
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (60, 1));
+        s.messages.retain(|m| m.seq_no > 10);
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (60, 1));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        // The missing page reveals that the original mention was edited away.
+        s.messages.extend((1..=10).map(|seq| numbered(seq, "news")));
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (60, 0));
+    }
+
+    #[test]
+    fn a_recount_after_my_own_message_drops_the_earlier_personal_mention() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        s.read_chat(&id);
+        let mention = Message {
+            seq_no: 1,
+            personal_mention: true,
+            ..message(100, "@Ivan Petrov")
+        };
+        let mine = Message {
+            seq_no: 2,
+            author: s.me.clone(),
+            ..message(200, "forwarded")
+        };
+        assert!(add_new(&mut s, &mention, false, None));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert!(add_new(&mut s, &mine, false, None));
+        // A later gap still leaves enough information to remove the known read mention.
+        let mut partial = s.clone();
+        partial.chats[0].last_seq = 3;
+        snapshot::recount_chat(&mut partial, &id, &[]);
+        assert_eq!(counters(&partial), (1, 0));
+        assert!(partial.chats[0].personal_mentions.is_empty());
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(counters(&s), (0, 0));
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+    }
+
+    #[test]
+    fn edits_outside_the_loaded_page_count_only_changes_to_personal_mentions() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![message(900, "last")]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].seen_seq = Some(7);
+        s.chats[0].unread = 2;
+        let edit = |s: &mut Snapshot, text, personal_mention| {
+            let m = Message {
+                seq_no: 8,
+                edited: true,
+                personal_mention,
+                ..message(800, text)
+            };
+            snapshot::edit_mention(s, None, &m);
+            assert!(!add_new(s, &m, false, None));
+        };
+        for text in ["@all one", "@all two", "@all three"] {
+            edit(&mut s, text, false);
+        }
+        assert_eq!(counters(&s), (2, 0));
+        edit(&mut s, "@Ivan Petrov", true);
+        edit(&mut s, "@Ivan Petrov again", true);
+        assert_eq!(counters(&s), (2, 1));
+        assert_eq!(s.chats[0].personal_mentions, [800].into());
+        edit(&mut s, "@all", false);
+        assert_eq!(counters(&s), (2, 0));
+        assert!(s.chats[0].personal_mentions.is_empty());
+    }
+
+    #[test]
+    fn muted_feed_counts_personal_mentions_across_pushes_and_recounts() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        s.read_chat(&id);
+        let numbered = |seq_no, text| Message {
+            seq_no,
+            ..message(seq_no * 100, text)
+        };
+        let personal = Message {
+            personal_mention: true,
+            ..numbered(3, "@all **@Ivan Petrov**")
+        };
+        for m in [numbered(1, "@all"), numbered(2, "@general"), personal.clone()] {
+            assert!(add_new(&mut s, &m, false, None));
+        }
+        let reply = Message {
+            thread_parent: Some(100),
+            personal_mention: true,
+            ..numbered(4, "@Ivan Petrov")
+        };
+        assert!(add_new(&mut s, &reply, false, None));
+        assert_eq!(counters(&s), (3, 3));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        s.chats[0].personal_mentions.clear();
+        snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
+        // Startup or reconnect with a gap in history: the loaded message supplies the mention here.
+        s.chats[0].last_seq = 5;
+        s.chats[0].unread = 5;
+        s.chats[0].personal_mentions.clear();
+        snapshot::recount_loaded(&mut s);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        s.messages.retain(|m| m.ts != personal.ts);
+        snapshot::deleted_unseen(&mut s, &personal);
+        assert_eq!(counters(&s), (4, 2));
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+        assert!(s.chats[0].unread_muted());
+        s.chats[0].set_notify_level(NotifyLevel::All);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 2));
+    }
+
+    #[test]
+    fn editing_an_unread_mention_changes_only_its_attention_counts() {
+        let id = ChatId("general".into());
+        let mut s = snapshot(vec![]);
+        s.chats.retain(|ch| ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        s.read_chat(&id);
+        let typed = Message {
+            seq_no: 1,
+            ..message(100, "@Ivan Petrov")
+        };
+        assert!(add_new(&mut s, &typed, false, None));
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+        let edit = |s: &mut Snapshot, text, personal_mention| {
+            let m = Message {
+                edited: true,
+                personal_mention,
+                ..message(100, text)
+            };
+            snapshot::edit_mention(s, Some(0), &m);
+            s.messages[0].text = m.text;
+            s.messages[0].personal_mention = personal_mention;
+        };
+        edit(&mut s, "@Ivan Petrov", true);
+        edit(&mut s, "@Ivan Petrov", true);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert_eq!(counters(&s), (1, 1));
+        edit(&mut s, "removed", false);
+        assert_eq!(counters(&s), (1, 0));
+        assert!(s.chats[0].unread_muted());
+        edit(&mut s, "@all", false);
+        assert_eq!(counters(&s), (1, 1));
+        assert_eq!(s.chats[0].counted_mentions(), 0);
+        edit(&mut s, "@all and @Ivan Petrov", true);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
+        s.read_chat(&id);
+        edit(&mut s, "@Ivan Petrov", true);
+        assert_eq!(counters(&s), (0, 0));
+        assert_eq!(s.chats[0].counted_mentions(), 0);
+    }
+
+    #[test]
+    fn refused_mark_unread_restores_personal_mentions_and_counts_new_ones() {
+        let first = Message {
+            seq_no: 1,
+            personal_mention: true,
+            ..message(100, "@Ivan Petrov")
+        };
+        let second = Message {
+            seq_no: 2,
+            ..message(200, "@all")
+        };
+        let mut s = snapshot(vec![first.clone(), second.clone()]);
+        let id = &first.chat_id;
+        s.chats.retain(|ch| &ch.id == id);
+        s.chats[0].set_notify_level(NotifyLevel::Mentions);
+        let mut kept = KeptUnread::new();
+        messages::mark_unread_in(&mut s, &mut kept, &first, 1);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
+        messages::mark_unread_in(&mut s, &mut kept, &second, 2);
+        assert_eq!(s.chats[0].counted_mentions(), 0);
+        let new = Message {
+            seq_no: 3,
+            personal_mention: true,
+            ..message(300, "@Ivan Petrov")
+        };
+        assert!(add_new(&mut s, &new, false, None));
+        assert!(messages::unread_refused(&mut s, &mut kept, id, 2, &[]));
+        assert_eq!(counters(&s), (3, 3));
+        assert_eq!(s.chats[0].counted_mentions(), 2);
+    }
+
+    #[test]
     fn a_new_message_deleted_after_it_came_is_unread_no_more() {
         let general = ChatId("general".into());
         let numbered = |ts, seq_no, text| Message {
@@ -284,7 +489,7 @@ mod tests {
         let mut s = snapshot(vec![numbered(1100, 11)]);
         s.read_chat(&general);
         // Read on another device up to 12, which is not here yet.
-        assert!(s.read_chat_to(&general, 12, &[]));
+        assert!(s.read_chat_to(&general, 12, 1200, &[]));
         assert!(add_new(&mut s, &numbered(1200, 12), false, None));
         assert_eq!(counters(&s), (0, 0));
         assert!(add_new(&mut s, &numbered(1300, 13), false, None));

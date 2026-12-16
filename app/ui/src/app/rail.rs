@@ -26,7 +26,7 @@ pub(super) fn Rail() -> impl IntoView {
                 on:click=move |_| c.view.set(mode)>
                 <span class="rail-icon"><Icon icon=icon size=20/>
                     {(mode == ViewMode::Activity).then_some(move || {
-                        let n: u32 = c.snap.with(|s| s.chats.iter().map(|ch| ch.mentions).sum());
+                        let n: u32 = c.snap.with(|s| s.chats.iter().map(|ch| ch.counted_mentions()).sum());
                         (n > 0).then(|| view! { <span class="rail-badge">{n}</span> })
                     })}
                 </span>

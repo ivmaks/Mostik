@@ -40,13 +40,7 @@ pub fn count32(x: u64) -> u32 {
 /// client, "Notes" by `mostik-selftest --notes-thread`); channels have no threads. Which chats
 /// have them is [`ChatId::has_threads`].
 pub fn thread_chat_id(chat_id: &str, ts: Timestamp) -> Option<String> {
-    if let Some(rest) = chat_id.strip_prefix("0/") {
-        let (ns, uuid) = rest.split_once('/')?;
-        return (!uuid.is_empty() && !uuid.contains('/')).then(|| format!("100/{ns}/{uuid}_{ts}"));
-    }
-    ChatId(chat_id.to_owned())
-        .is_personal()
-        .then(|| format!("110/0/{chat_id}_{ts}"))
+    ChatId(chat_id.to_owned()).thread_id(ts).map(|id| id.0)
 }
 
 /// Inverse of [`thread_chat_id`]: `(parent chat, time of the parent message)`.
@@ -215,6 +209,17 @@ fn reaction_authors(sm: &Value) -> Vec<User> {
     recent_reactions(sm)
         .take(MAX_RECENT_REACTIONS)
         .filter_map(|r| r.get("UserInfo").and_then(user_from))
+        .collect()
+}
+
+/// The server lists unread personal mentions separately on each chat and thread.
+fn mention_times(chat: &Value) -> std::collections::BTreeSet<Timestamp> {
+    chat.get("MentionTsMcs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(uint)
+        .filter(|ts| *ts > 0)
         .collect()
 }
 
@@ -447,6 +452,12 @@ fn parse_server_message(sm: &Value, chat_hint: Option<&str>, me: Option<&UserId>
         } else {
             String::new()
         },
+        // ParticipantsChangedDiff also contributes names to mentioned_users, but never a mention.
+        personal_mention: me.is_some_and(|me| {
+            sm.get("MentionedUsers")
+                .and_then(Value::as_array)
+                .is_some_and(|users| users.iter().any(|u| s(u, &["Guid"]) == Some(me.0.as_str())))
+        }),
         thread_parent: parent,
         edited: info.get("LastEditTimestamp").is_some(),
         important: plain.get("IsImportant").and_then(Value::as_bool).unwrap_or(false),
@@ -550,6 +561,7 @@ fn system_note(chat: &str, ts: Timestamp, info: &Value) -> Message {
         call: None,
         system: None,
         media: None,
+        personal_mention: false,
         reads: None,
     }
 }
@@ -766,11 +778,14 @@ pub fn from_history(v: &Value, me: Option<&UserId>) -> HistoryData {
             .unwrap_or(0)
             .saturating_sub(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0));
         let kind = chat_kind(id, me, info.get("IsPublic").and_then(Value::as_bool).unwrap_or(false));
+        let personal_mentions = mention_times(chat);
         out.chats.push(Chat {
             name: s(info, &["Name"]).unwrap_or_default().to_owned(),
             description: s(info, &["Description"]).filter(|d| !d.is_empty()).map(str::to_owned),
             member_count: count32(n(info, &["MemberCount"]).unwrap_or(0)),
             unread: count32(unread.min(999)),
+            mentions: personal_mentions.len() as u32,
+            personal_mentions,
             muted: chat.get("Muted").and_then(Value::as_bool).unwrap_or(false),
             last_ts,
             peer_seen_ts: n(chat, &["LastSeenTsMcs"]).unwrap_or(0),
@@ -880,6 +895,8 @@ pub fn followed_threads(v: &Value, me: Option<&UserId>) -> (Vec<FollowedThread>,
         let last_seq = n(chat, &["LastSeqNo"]).unwrap_or(0);
         let unread = last_seq.saturating_sub(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0));
         out.push(FollowedThread {
+            level: NotifyLevel::from_flags(chat["Muted"].as_bool().unwrap_or(false), false),
+            personal_mentions: mention_times(chat),
             unread: count32(replies.map_or(unread, |r| unread.min(r))),
             last_ts: n(chat, &["LastTsMcs"]).unwrap_or(parent_ts),
             last_seq,
@@ -1220,6 +1237,7 @@ pub fn snapshot(me: User, organization: String, mut data: HistoryData) -> Snapsh
         ],
         messages: data.messages,
         folders: vec![],
+        thread_mutings: Default::default(),
         paused: None,
     }
 }
@@ -1523,7 +1541,9 @@ pub fn apply_buckets(snapshot: &mut Snapshot, buckets: &Value) {
     snapshot.paused = value("status").and_then(pause);
     if let Some(mutings) = value("chat_mutings") {
         for (id, level) in chat_mutings(mutings) {
-            if let Some(ch) = snapshot.chats.iter_mut().find(|ch| ch.id == id) {
+            if id.is_thread() {
+                snapshot.thread_mutings.insert(id, level);
+            } else if let Some(ch) = snapshot.chats.iter_mut().find(|ch| ch.id == id) {
                 ch.set_notify_level(level);
             }
         }
@@ -1588,6 +1608,7 @@ mod tests {
     fn followed_threads_with_unread() {
         let v = json!({"Chats": [
             {"ChatId": "100/0/abc_42", "LastSeqNo": 5, "LastSeenByMeSeqNo": 3, "LastTsMcs": 90,
+             "Muted": true, "MentionTsMcs": [80,80],
              "ThreadParentMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/abc", "Text": {"MessageText": "plan"}}},
                 "ServerMessageInfo": {"Timestamp": 42, "From": {"Guid": "u1", "DisplayName": "Anna"},
                     "ThreadState": {"LastSeqNo": 5, "LastTsMcs": 90}}}},
@@ -1612,6 +1633,10 @@ mod tests {
             ("0/0/abc", 42, "plan")
         );
         assert_eq!((t.unread, t.last_ts, t.last_seq), (2, 90, 5));
+        assert_eq!(t.level, NotifyLevel::Mentions);
+        assert_eq!(t.personal_mentions, [80].into());
+        assert_eq!(threads[0].level, NotifyLevel::All);
+        assert!(threads[0].personal_mentions.is_empty());
         assert_eq!(t.parent.thread.as_ref().map(|t| t.reply_count), Some(5));
         assert_eq!(users.len(), 2);
         let me = UserId("me".into());
@@ -2732,6 +2757,77 @@ mod tests {
         // An organization without folders yet.
         put_chat_folders(&mut value, "7", &new[..1]);
         assert_eq!(value["7"]["custom_folders"][0]["name"], "New");
+    }
+
+    #[test]
+    fn only_a_mentioned_users_entry_for_me_marks_a_live_personal_mention() {
+        let me = UserId("me".into());
+        let mut sm = json!({
+            "ClientMessage":{"Plain":{"ChatId":"0/0/c","Text":{"MessageText":"@Ivan Petrov"}}},
+            "ServerMessageInfo":{"From":{"Guid":"anna"},"Timestamp":7}
+        });
+        let personal = |sm: &Value| {
+            let Some(LiveEvent::Upsert { message, .. }) = from_push(sm, Some(&me)) else {
+                panic!()
+            };
+            message.personal_mention
+        };
+        assert!(!personal(&sm));
+        sm["MentionedUsers"] = json!([{"Guid":"other","DisplayName":"Ivan Petrov"}]);
+        assert!(!personal(&sm));
+        sm["ClientMessage"]["Plain"]["Text"]["MessageText"] = json!("@all");
+        assert!(!personal(&sm));
+        sm["ClientMessage"]["Plain"]["Text"]["MessageText"] = json!("@all and @me");
+        sm["MentionedUsers"] = json!([{"Guid":"other"},{"Guid":"me"}]);
+        assert!(personal(&sm));
+        sm["ClientMessage"]["Plain"]["ChatId"] = json!("100/0/c_3");
+        assert!(personal(&sm));
+        sm["MentionedUsers"] = json!([]);
+        sm["ClientMessage"]["SystemMessage"] = json!({"ParticipantsChangedDiff":{"AddedUsers":[{"Guid":"me"}]}});
+        assert_eq!(mentioned_users(&sm)[0].id, me);
+        assert!(!personal(&sm));
+    }
+
+    #[test]
+    fn history_and_web_mutes_apply_to_direct_chats_and_folder_members() {
+        let me = User::named(UserId("me".into()), "Me");
+        let history = json!({"Chats": [
+            {"ChatId": "me_anna", "LastSeqNo": 5, "LastSeenByMeSeqNo": 2, "Muted": true},
+            {"ChatId": "me_boris", "LastSeqNo": 1},
+            {"ChatId": "1/0/news", "LastSeqNo": 2, "MentionTsMcs": [7, 7], "Messages": [
+                {"ServerMessage": {
+                    "ClientMessage": {"Plain": {"ChatId": "1/0/news", "Text": {"MessageText": "@all news"}}},
+                    "ServerMessageInfo": {"Timestamp": 9, "SeqNo": 2, "From": {"Guid": "anna"}}
+                }}
+            ]}
+        ]});
+        let data = from_history(&history, Some(&me.id));
+        let mut snap = snapshot(me, "org".into(), data);
+        let buckets = json!({"data": {"buckets": [
+            {"bucket_name": "folders", "bucket_value": {"42": {"custom_folders": [
+                {"id": "work", "included_chat_ids": ["me_boris", "1/0/news"]}
+            ]}}},
+            {"bucket_name": "chat_mutings", "bucket_value": {
+                "me_boris": {"mute": true}, "1/0/news": {"mute": true},
+                "110/0/me_boris_42": {"mute": true, "mute_mentions": true}
+            }}
+        ]}});
+        apply_buckets(&mut snap, &buckets);
+        assert_eq!(snap.folders[0].chats.len(), 2);
+        assert_eq!(
+            snap.thread_mutings[&ChatId("110/0/me_boris_42".into())],
+            NotifyLevel::Nothing
+        );
+        for ch in &snap.chats {
+            assert_eq!(ch.notify_level(), NotifyLevel::Mentions);
+            assert_eq!(ch.unread_muted(), ch.id.is_personal());
+        }
+        let channel = ChatId("1/0/news".into());
+        // The list identifies a personal mention older than the one loaded message, an @all.
+        assert_eq!(snap.chat(&channel).unwrap().mentions, 1);
+        let count = snap.count_unread(&channel, &[]).unwrap();
+        assert_eq!((count.unread, count.mentions, count.personal_mentions.len()), (2, 2, 1));
+        assert_eq!(snap.unread_badge(), (UnreadBadge::Mention, 1));
     }
 
     #[test]

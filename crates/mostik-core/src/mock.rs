@@ -50,6 +50,7 @@ pub(crate) fn msg(chat: &str, ts: Timestamp, author: &str, text: &str) -> Messag
         call: None,
         system: None,
         media: None,
+        personal_mention: text.contains("@Ivan Petrov"),
         reads: None,
     }
 }
@@ -144,7 +145,7 @@ pub fn demo(now: Timestamp) -> Snapshot {
     let mut random = chat("random", ChatKind::Group { public: true }, "random", 41, 0, 0, today);
     random.muted = true;
     let news = chat("news", ChatKind::Broadcast, "company-news", 312, 1, 0, today);
-    let dm_anna = chat("dm-anna", ChatKind::Direct { peer: uid("anna") }, "", 2, 1, 1, today);
+    let mut dm_anna = chat("dm-anna", ChatKind::Direct { peer: uid("anna") }, "", 2, 1, 1, today);
     let mut dm_boris = chat("dm-boris", ChatKind::Direct { peer: uid("boris") }, "", 2, 0, 0, today);
     // Boris has read up to the user's question, not the message after it.
     dm_boris.peer_seen_ts = today + 5 * MIN;
@@ -400,6 +401,13 @@ pub fn demo(now: Timestamp) -> Snapshot {
         ),
     ];
 
+    for ch in [&mut dev, &mut dm_anna] {
+        ch.personal_mentions = messages
+            .iter()
+            .filter(|m| m.chat_id == ch.id && m.personal_mention)
+            .map(|m| m.ts)
+            .collect();
+    }
     Snapshot {
         me: uid("me"),
         organization: "Demo organization".into(),
@@ -416,6 +424,7 @@ pub fn demo(now: Timestamp) -> Snapshot {
         sections,
         messages,
         folders: vec![],
+        thread_mutings: Default::default(),
         paused: None,
     }
 }

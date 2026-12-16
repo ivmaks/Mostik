@@ -1,7 +1,7 @@
 //! Actions on messages: sending with mentions and replies, editing, deleting, reactions,
 //! marks, typing, "Mark unread", pins and forwarding.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -118,6 +118,7 @@ async fn send_text(c: Ctx, out: &Outgoing, send: TextSend) -> Result<Message, St
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     };
@@ -846,6 +847,7 @@ pub struct UnreadMark {
     op: u64,
     unread: u32,
     mentions: u32,
+    personal_mentions: BTreeSet<Timestamp>,
     seen_seq: Option<u64>,
     uncounted: Vec<u64>,
     /// The number of the latest message known then: those after it came meanwhile.
@@ -894,6 +896,7 @@ pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Messag
         op,
         unread: ch.unread,
         mentions: ch.mentions,
+        personal_mentions: ch.personal_mentions.clone(),
         seen_seq: ch.seen_seq,
         uncounted: ch.uncounted.clone(),
         latest,
@@ -941,34 +944,61 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
         kept.remove(chat);
     }
     // What came after it, as `add_new` counted it.
-    let came: Vec<&Message> = s
+    let came = s
         .messages
         .iter()
         .filter(|m| &m.chat_id == chat && m.thread_parent.is_none() && m.seq_no > mark.latest)
-        .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no))
-        .collect();
-    let mentions = came.iter().filter(|m| s.mentions_me(&m.text)).count() as u32;
-    let came = came.len() as u32;
+        .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no));
+    let (came, mentions, personal) = unread_counts(s, came);
     let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) else {
         return false;
     };
     ch.unread = mark.unread.saturating_add(came);
-    ch.mentions = mark.mentions.saturating_add(mentions);
+    ch.mentions = mark
+        .mentions
+        .saturating_add(mentions)
+        .saturating_add(personal.len() as u32);
+    ch.personal_mentions = mark.personal_mentions;
+    ch.personal_mentions.extend(personal);
     ch.seen_seq = mark.seen_seq;
     ch.uncounted = mark.uncounted;
     true
 }
 
+/// Messages, mentions and personal mentions covered by a change of the read position.
+fn unread_counts<'a>(s: &Snapshot, messages: impl Iterator<Item = &'a Message>) -> (u32, u32, BTreeSet<Timestamp>) {
+    let mut unread = 0;
+    let mut mentions = 0;
+    let mut personal = BTreeSet::new();
+    for m in messages {
+        unread += 1;
+        if m.author != s.me && !m.is_ringing() {
+            if m.personal_mention
+                || s.chat(&m.chat_id)
+                    .is_some_and(|ch| ch.personal_mentions.contains(&m.ts))
+            {
+                personal.insert(m.ts);
+            } else if s.mentions_me(&m.text) {
+                mentions += 1;
+            }
+        }
+    }
+    (unread, mentions, personal)
+}
+
 /// The chat of message `m` unread from it on: its read position just before it, as Telemost's
 /// goes, and every loaded message from it on counted.
 pub(super) fn unread_from(s: &mut Snapshot, m: &Message) {
-    let n = s
+    let unread = s
         .messages
         .iter()
-        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts)
-        .count() as u32;
+        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts);
+    let (unread, mentions, personal) = unread_counts(s, unread);
     if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-        ch.unread = n.max(1);
+        ch.unread = unread.max(1);
+        ch.personal_mentions.retain(|ts| *ts >= m.ts);
+        ch.personal_mentions.extend(personal);
+        ch.mentions = mentions.saturating_add(ch.personal_mentions.len() as u32);
         if m.seq_no > 0 {
             ch.seen_seq = Some(m.seq_no - 1);
         }
@@ -1045,6 +1075,7 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
         call: None,
         system: None,
         media: None,
+        personal_mention: false,
         reads: None,
     };
     upsert(c, message, None);
@@ -1080,6 +1111,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         };
         s.messages = vec![message(1000, 10), message(1100, 11), message(1200, 12)];
@@ -1094,8 +1126,8 @@ mod tests {
         unread_taken(&mut kept, &general, 1);
         assert_eq!(state(&s), Some((2, Some(10))));
         // The marker of the read when the chat was opened comes late; one that says nothing.
-        assert!(!own_seen(&mut s, &kept, &general, 12, &[]));
-        assert!(!own_seen(&mut s, &kept, &general, 0, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 12, 1200, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 0, 0, &[]));
         assert_eq!(state(&s), Some((2, Some(10))));
         // Marked unread again from 12; 13 comes meanwhile; Telemost refuses it: the chat is as the
         // first one left it, kept unread by it, with 13 counted.
@@ -1104,10 +1136,10 @@ mod tests {
         assert!(crate::ops::snapshot::add_new(&mut s, &message(1300, 13), false, None));
         assert!(unread_refused(&mut s, &mut kept, &general, 2, &[]));
         assert_eq!((state(&s), ops(&kept)), (Some((3, Some(10))), Some(vec![1])));
-        assert!(!own_seen(&mut s, &kept, &general, 13, &[]));
+        assert!(!own_seen(&mut s, &kept, &general, 13, 1300, &[]));
         // The user comes back (`chats::release_unread`): a read marker counts again.
         kept.remove(&general);
-        assert!(own_seen(&mut s, &kept, &general, 13, &[]));
+        assert!(own_seen(&mut s, &kept, &general, 13, 1300, &[]));
         assert_eq!(state(&s), Some((0, Some(13))));
         // From 11 and then from 12, both on their way; the first is refused: nothing changes yet,
         // and the second, refused too, puts back what was before both.

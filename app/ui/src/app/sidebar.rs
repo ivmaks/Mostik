@@ -21,10 +21,18 @@ use super::org::{in_current_org, org_name};
 use super::state::{ChatDrag, Ctx, CtxMenu, CtxTarget, DropAt, NewChannel, ViewMode, ctx};
 use super::views::{ActivityList, DmList};
 
+/// Count a followed thread once, respecting both its own settings and the parent chat's.
+fn unread_threads(s: &Snapshot, list: &[FollowedThread]) -> usize {
+    list.iter()
+        .filter(|t| t.counts_as_unread(s.chat(&t.parent.chat_id).map_or(NotifyLevel::All, Chat::notify_level)))
+        .count()
+}
+
 #[component]
 pub(super) fn Sidebar() -> impl IntoView {
     let c = ctx();
     let elsewhere = find_elsewhere(c);
+    let thread_count = Memo::new(move |_| c.snap.with(|s| c.threads.with(|list| unread_threads(s, list))));
     view! {
         <aside class="sidebar" style=move || format!("width:{:.0}px", c.sidebar_w.get())>
             <div class="sb-header">
@@ -70,7 +78,7 @@ pub(super) fn Sidebar() -> impl IntoView {
                 <div class="sb-quick" hidden=move || searching(c)>
                     {move || {
                         // Bold with the number of threads that have new replies, as in Slack.
-                        let unread = c.threads.with(|l| l.iter().filter(|t| t.unread > 0 && t.has_replies()).count());
+                        let unread = thread_count.get();
                         let mut cls = String::from("sb-row");
                         if c.view.get() == ViewMode::Threads {
                             cls.push_str(" selected");
@@ -848,6 +856,7 @@ fn keeps_found(ch: &Chat, filter: SidebarFilter, hide_muted: bool, now: Timestam
     let read = Chat {
         unread: 0,
         mentions: 0,
+        personal_mentions: Default::default(),
         ..ch.clone()
     };
     !shown_in_sidebar(&read, filter, hide_muted, now, has_draft, false)
@@ -857,7 +866,7 @@ fn keeps_found(ch: &Chat, filter: SidebarFilter, hide_muted: bool, now: Timestam
 /// A conversation without new messages for longer than this is inactive ("Active only" in Slack).
 const INACTIVE_AFTER_MCS: Timestamp = 30 * 24 * 3600 * 1_000_000;
 
-/// Whether to show a conversation in the sidebar with the selected filter. Mentions are always
+/// Whether to show a conversation in the sidebar with the selected filter. Counted mentions are always
 /// visible. Active includes chats with drafts or no known last message time, so an empty joined
 /// channel stays visible after a restart.
 /// A kept conversation passes "Active" and "Hide muted". "Unreads" and "Mentions" still show
@@ -870,7 +879,7 @@ fn shown_in_sidebar(
     has_draft: bool,
     kept: bool,
 ) -> bool {
-    if ch.mentions > 0 || ch.kind == ChatKind::Notes {
+    if ch.counted_mentions() > 0 || ch.kind == ChatKind::Notes {
         return true;
     }
     if hide_muted && ch.muted && !kept {
@@ -1178,6 +1187,53 @@ mod tests {
         for filter in [SidebarFilter::Unreads, SidebarFilter::Mentions] {
             assert!(!shown_in_sidebar(&channel, filter, false, now, false, false));
         }
+    }
+
+    #[test]
+    fn muted_chats_need_a_personal_mention_to_pass_unread_filters() {
+        let mut ch = Chat {
+            unread: 4,
+            mentions: 2,
+            ..Chat::new(ChatId("c".into()), ChatKind::Broadcast)
+        };
+        for filter in [SidebarFilter::Unreads, SidebarFilter::Mentions] {
+            let shown = |ch: &Chat| shown_in_sidebar(ch, filter, true, 0, false, false);
+            ch.set_notify_level(NotifyLevel::Mentions);
+            ch.personal_mentions.clear();
+            assert!(!shown(&ch));
+            ch.personal_mentions.insert(1);
+            assert!(shown(&ch));
+            ch.set_notify_level(NotifyLevel::Nothing);
+            assert!(!shown(&ch));
+            ch.set_notify_level(NotifyLevel::All);
+            assert!(shown(&ch));
+        }
+    }
+
+    #[test]
+    fn threads_total_skips_muted_chats_and_read_threads() {
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let thread = |id: &str, unread| FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
+            parent: Message {
+                chat_id: ChatId(id.into()),
+                thread: None,
+                ..s.messages[0].clone()
+            },
+            unread,
+            last_ts: 1,
+            last_seq: 3,
+            seen_seq: Some(0),
+        };
+        let list = [thread("general", 3), thread("random", 1), thread("dev", 0)];
+        assert_eq!(unread_threads(&s, &list), 1);
+        s.chats
+            .iter_mut()
+            .find(|ch| ch.id.0 == "general")
+            .unwrap()
+            .set_notify_level(NotifyLevel::Nothing);
+        assert_eq!(unread_threads(&s, &list), 0);
     }
 
     #[test]

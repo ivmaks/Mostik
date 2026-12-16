@@ -53,8 +53,15 @@ pub(super) fn apply_held_roles(chats: &mut [Chat]) {
 /// The user's own read marker of chat `chat` up to number `seq` (0: it did not say): the chat is
 /// read up to it, unless the user keeps it unread (`kept`, see `Ctx::kept_unread`). `deleted` are
 /// the numbers of the chat's deleted messages. Returns whether the snapshot changed.
-pub(super) fn own_seen(s: &mut Snapshot, kept: &super::KeptUnread, chat: &ChatId, seq: u64, deleted: &[u64]) -> bool {
-    !kept.contains_key(chat) && s.read_chat_to(chat, seq, deleted)
+pub(super) fn own_seen(
+    s: &mut Snapshot,
+    kept: &super::KeptUnread,
+    chat: &ChatId,
+    seq: u64,
+    ts: Timestamp,
+    deleted: &[u64],
+) -> bool {
+    !kept.contains_key(chat) && s.read_chat_to(chat, seq, ts, deleted)
 }
 
 pub fn handle_event(c: Ctx, ev: LiveEvent) {
@@ -111,20 +118,20 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             chat_id,
             parent,
             seq_no,
-            ..
+            ts,
         } => c.threads.update(|list| {
             if let Some(t) = list
                 .iter_mut()
                 .find(|t| t.parent.chat_id == chat_id && t.parent.ts == parent)
             {
-                t.read_to(seq_no);
+                t.read_to(seq_no, ts);
             }
         }),
-        LiveEvent::Seen { chat_id, seq_no, .. } => {
+        LiveEvent::Seen { chat_id, seq_no, ts } => {
             let deleted = super::snapshot::deleted_of(&chat_id);
             c.kept_unread.with_untracked(|kept| {
                 c.snap
-                    .try_maybe_update(|s| (own_seen(s, kept, &chat_id, seq_no, &deleted), ()));
+                    .try_maybe_update(|s| (own_seen(s, kept, &chat_id, seq_no, ts, &deleted), ()));
             });
         }
         LiveEvent::PeerSeen {
@@ -246,13 +253,23 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             }
         }
         LiveEvent::Mutings { chats } => c.snap.update(|s| {
-            for ch in &mut s.chats {
-                let level = chats
-                    .iter()
-                    .find(|(id, _)| id == &ch.id)
-                    .map_or(NotifyLevel::All, |(_, level)| *level);
-                ch.set_notify_level(level);
-            }
+            c.threads.update(|threads| apply_mutings(s, threads, chats));
         }),
+    }
+}
+
+/// A live bucket is a complete replacement. Keep settings even for threads still loading.
+pub(super) fn apply_mutings(s: &mut Snapshot, threads: &mut [FollowedThread], chats: Vec<(ChatId, NotifyLevel)>) {
+    let mut levels: std::collections::BTreeMap<_, _> = chats.into_iter().collect();
+    for ch in &mut s.chats {
+        ch.set_notify_level(levels.remove(&ch.id).unwrap_or(NotifyLevel::All));
+    }
+    levels.retain(|id, _| id.is_thread());
+    s.thread_mutings = levels;
+    for t in threads {
+        t.level = t
+            .id()
+            .and_then(|id| s.thread_mutings.get(&id).copied())
+            .unwrap_or(NotifyLevel::All);
     }
 }

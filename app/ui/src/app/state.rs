@@ -366,10 +366,7 @@ pub(super) fn selected_in_message(ts: Timestamp) -> Option<String> {
 #[cfg(feature = "demo")]
 pub(super) fn show_demo(c: Ctx) {
     let mut demo = mostik_core::mock::demo((js_sys::Date::now() * 1000.0) as Timestamp);
-    if let Some(ch) = demo.chats.iter_mut().find(|ch| ch.id.0 == "dev") {
-        ch.unread = 0;
-        ch.mentions = 0;
-    }
+    demo.read_chat(&ChatId("dev".into()));
     c.snap.set(demo);
     c.phase.set(Phase::Ready);
     ops::load_threads(c);
@@ -570,6 +567,7 @@ pub(super) fn empty_snapshot() -> Snapshot {
         sections: vec![],
         messages: vec![],
         folders: vec![],
+        thread_mutings: Default::default(),
         paused: None,
     }
 }

@@ -76,6 +76,8 @@ struct Shared {
     seen_sent: BTreeMap<String, (Timestamp, u64)>,
     /// What muted chats still notify about; chats not here notify about everything.
     muted: BTreeMap<String, NotifyLevel>,
+    /// Threads marked Muted by history, before the next complete chat_mutings update.
+    muted_threads: BTreeSet<ChatId>,
     titles: BTreeMap<String, String>,
     names: BTreeMap<String, String>,
     /// Public group chats the user is in: `@<name>` mentions them too.

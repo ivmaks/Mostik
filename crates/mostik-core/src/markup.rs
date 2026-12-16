@@ -1604,6 +1604,23 @@ mod tests {
     const IVAN: &str = "bbbb0002-0000-4000-8000-000000000002";
 
     #[test]
+    fn text_mentions_include_group_and_personal_references() {
+        let who = Mentionable {
+            people: &["Ivan", "here"],
+            channels: &["backend", "channel"],
+            ids: &[],
+        };
+        let user = Me { id: IVAN, name: "Ivan" };
+        for text in ["@ALL", "@backend", "@channel", "@all `@Ivan`", "@all **@Ivan**"] {
+            assert!(mentions_me(text, &who, user), "{text}");
+        }
+        assert!(mentions_me("@here", &who, me("here")));
+        assert!(!mentions_me("@here", &who, user));
+        assert!(!mentions_me(&format!("@{ANNA}"), &who, user));
+        assert!(mentions_me(&format!("[@{IVAN}](https://x.y) @all"), &who, user));
+    }
+
+    #[test]
     fn mentions_by_id() {
         let ids = [(ANNA, "Anna Smirnova")];
         let who = Mentionable {

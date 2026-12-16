@@ -315,6 +315,21 @@ pub(super) fn load_thread(c: Ctx, id: ChatId, parent: Timestamp, by_user: bool) 
     });
 }
 
+/// The thread list carries Muted. A synced setting can also silence personal mentions.
+fn apply_thread_settings(c: Ctx, threads: &mut [FollowedThread]) {
+    c.snap.with_untracked(|s| {
+        c.deleted.with_untracked(|deleted| {
+            for t in threads {
+                if let Some(level) = t.id().and_then(|id| s.thread_mutings.get(&id)) {
+                    t.level = *level;
+                }
+                t.personal_mentions
+                    .retain(|ts| !deleted.contains(&(t.parent.chat_id.clone(), *ts)));
+            }
+        })
+    });
+}
+
 /// Followed threads, once per connection; the pushes keep the list current after that.
 pub fn load_threads(c: Ctx) {
     if !c.live {
@@ -327,6 +342,8 @@ pub fn load_threads(c: Ctx) {
                     let replies = s.thread_replies(&p.chat_id, p.ts);
                     let mine = replies.iter().rposition(|r| r.author == s.me)?;
                     Some(FollowedThread {
+                        level: NotifyLevel::All,
+                        personal_mentions: Default::default(),
                         parent: p.clone(),
                         unread: replies[mine + 1..].iter().filter(|r| r.author != s.me).count() as u32,
                         last_ts: replies.last().map_or(p.ts, |r| r.ts),
@@ -346,6 +363,7 @@ pub fn load_threads(c: Ctx) {
             Ok(mut t) => {
                 c.snap.update(|s| s.learn_users(t.users));
                 settle_left(&mut t.threads, load);
+                apply_thread_settings(c, &mut t.threads);
                 c.threads.set(t.threads);
             }
             Err(e) => leptos::logging::warn!("threads: {e}"),
@@ -359,6 +377,7 @@ pub(super) fn merge_threads(c: Ctx, mut fresh: Vec<FollowedThread>) {
     // The backend checks the list against the threads left on its connection as it sends it:
     // it is newer than any departure the UI has seen.
     settle_left(&mut fresh, u64::MAX);
+    apply_thread_settings(c, &mut fresh);
     c.threads.update(|list| {
         let same =
             |a: &FollowedThread, b: &FollowedThread| a.parent.chat_id == b.parent.chat_id && a.parent.ts == b.parent.ts;
@@ -367,6 +386,11 @@ pub(super) fn merge_threads(c: Ctx, mut fresh: Vec<FollowedThread>) {
             if let Some(old) = list.iter().find(|o| same(o, t))
                 && old.last_ts > t.last_ts
             {
+                t.personal_mentions
+                    .extend(old.personal_mentions.iter().filter(|&&ts| ts > t.last_ts));
+                if old.unread == 0 {
+                    t.personal_mentions.clear();
+                }
                 (t.unread, t.last_ts, t.last_seq, t.seen_seq) = (old.unread, old.last_ts, old.last_seq, old.seen_seq);
                 // Its count too: a thread the list has with all replies deleted got one since.
                 t.parent.thread.clone_from(&old.parent.thread);
@@ -388,14 +412,14 @@ pub(super) fn merge_threads(c: Ctx, mut fresh: Vec<FollowedThread>) {
 /// subscribes them; when its parent is not loaded, the backend fetches the list again and
 /// sends it as [`LiveEvent::Threads`].
 pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
-    let (me, mentioned, parent_msg) = c.snap.with_untracked(|s| {
-        let mentioned = s.mentions_me(&m.text);
+    let mentioned = m.personal_mention;
+    let (me, parent_msg) = c.snap.with_untracked(|s| {
         let parent_msg = s
             .messages
             .iter()
             .find(|x| x.chat_id == m.chat_id && x.ts == parent)
             .cloned();
-        (s.me.clone(), mentioned, parent_msg)
+        (s.me.clone(), parent_msg)
     });
     let mine = m.author == me;
     let key = (m.chat_id.clone(), parent);
@@ -421,7 +445,15 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
                 i
             }
             (None, Some(p)) if mine || mentioned || (p.author == me && !left) => {
+                let level = c.snap.with_untracked(|s| {
+                    m.chat_id
+                        .thread_id(parent)
+                        .and_then(|id| s.thread_mutings.get(&id).copied())
+                        .unwrap_or(NotifyLevel::All)
+                });
                 list.push(FollowedThread {
+                    level,
+                    personal_mentions: Default::default(),
                     parent: p,
                     unread: 0,
                     last_ts: 0,
@@ -433,18 +465,8 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
             _ => return,
         };
         let t = &mut list[at];
-        if m.ts >= t.last_ts {
-            t.last_ts = m.ts;
-            t.last_seq = t.last_seq.max(m.seq_no);
-        }
-        if mine {
-            t.read();
-        } else if open {
-            read_now = t.unread > 0 || m.seq_no > 0;
-            t.read();
-        } else if past_seen(t.seen_seq, m.seq_no) {
-            t.unread = t.unread.saturating_add(1);
-        }
+        read_now = !mine && open && (t.unread > 0 || m.seq_no > 0);
+        t.receive_reply(m, mine || open);
         list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
     });
     if read_now && c.settings.with_untracked(|s| s.mark_read_on_open) {
@@ -524,6 +546,8 @@ mod tests {
 
     fn thread(ts: Timestamp) -> FollowedThread {
         FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
             parent: Message {
                 chat_id: ChatId("c".into()),
                 ts,
@@ -540,6 +564,7 @@ mod tests {
                 call: None,
                 system: None,
                 media: None,
+                personal_mention: false,
                 reads: None,
             },
             unread: 0,
@@ -554,6 +579,30 @@ mod tests {
             thread_parent: Some(1),
             ..thread(ts).parent
         }
+    }
+
+    #[test]
+    fn thread_mutings_apply_to_existing_and_future_threads() {
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let mut t = thread(42);
+        t.parent.chat_id = ChatId("0/0/c".into());
+        t.unread = 1;
+        let mut list = [t];
+        let id = ChatId("100/0/c_42".into());
+        let other = ChatId("110/0/anna_me_10".into());
+        super::super::events::apply_mutings(
+            &mut s,
+            &mut list,
+            vec![(id, NotifyLevel::Nothing), (other.clone(), NotifyLevel::Mentions)],
+        );
+        assert_eq!(s.thread_mutings[&other], NotifyLevel::Mentions);
+        assert!(!list[0].counts_as_unread(NotifyLevel::All));
+        list[0].personal_mentions.insert(44);
+        assert!(!list[0].counts_as_unread(NotifyLevel::All));
+        super::super::events::apply_mutings(&mut s, &mut list, vec![]);
+        assert!(s.thread_mutings.is_empty());
+        assert_eq!(list[0].level, NotifyLevel::All);
+        assert!(list[0].counts_as_unread(NotifyLevel::Mentions));
     }
 
     /// A latest page of a long thread keeps the older replies loaded before when it reaches back

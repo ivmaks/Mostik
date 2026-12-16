@@ -601,6 +601,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         };
         let reply = |chat_id: &str, ts, parent| Message {

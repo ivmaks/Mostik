@@ -60,6 +60,7 @@ fn apply_boot_result(c: Ctx, boot: Result<bridge::Boot, String>, auto_retry: boo
                 return;
             }
             super::events::apply_held_roles(&mut snapshot.chats);
+            recount_loaded(&mut snapshot);
             forget_gone_chats(c, &snapshot);
             // The chat open when Mostik closed, with its thread, if the user is still in it; else
             // the first one. Read before anything opens: opening saves what is open.
@@ -465,6 +466,8 @@ fn merge_fresh(
     // A role change that came while the snapshot was on its way is newer than the snapshot's.
     super::events::apply_held_roles(&mut fresh.chats);
     for ch in &mut fresh.chats {
+        ch.personal_mentions
+            .retain(|ts| !deleted.contains(&(ch.id.clone(), *ts)));
         if let Some(known) = s.chat(&ch.id).and_then(|k| k.role) {
             ch.keep_newer_role(known);
         }
@@ -549,8 +552,49 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
+    }
+
+    #[test]
+    fn unloaded_mentions_survive_startup_reconnect_and_partial_reads() {
+        let id = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.chats.retain(|ch| ch.id == id);
+        let ch = &mut s.chats[0];
+        ch.set_notify_level(NotifyLevel::Mentions);
+        (ch.unread, ch.last_seq, ch.seen_seq) = (20, 20, Some(0));
+        ch.personal_mentions = [1600].into();
+        ch.mentions = 1;
+        s.messages = vec![message(2000, 20, "last")];
+        recount_loaded(&mut s);
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert!(s.chats[0].shows_unread());
+        assert!(crate::hidden::came_back(&s.chats[0], 5));
+
+        let mut fresh = s.clone();
+        let ch = &mut fresh.chats[0];
+        (ch.unread, ch.last_seq) = (30, 30);
+        ch.personal_mentions.insert(2400);
+        ch.mentions = 2;
+        fresh.messages = vec![message(3000, 30, "@all")];
+        merge_fresh(&mut s, fresh, &Default::default(), &Default::default());
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 2));
+        assert_eq!(s.chats[0].mentions, 3);
+
+        // A partial page overlaps one server entry. It contributes exactly once.
+        let mut m = message(2400, 24, "@Ivan Petrov");
+        m.personal_mention = true;
+        s.messages.push(m);
+        crate::ops::snapshot::recount_chat(&mut s, &id, &[]);
+        assert_eq!(s.chats[0].counted_mentions(), 2);
+        // The marker is for an unloaded message between the two mentions.
+        assert!(s.read_chat_to(&id, 17, 1700, &[]));
+        assert_eq!(s.chats[0].personal_mentions, [2400].into());
+        s.read_chat(&id);
+        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+        assert!(s.chats[0].personal_mentions.is_empty());
     }
 
     /// A deleted unread message stays out of the count after a reconnection, whether the loaded

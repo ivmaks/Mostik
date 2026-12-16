@@ -203,6 +203,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -231,6 +232,7 @@ mod tests {
             sections: vec![],
             messages,
             folders: vec![],
+            thread_mutings: Default::default(),
             paused: None,
         }
     }

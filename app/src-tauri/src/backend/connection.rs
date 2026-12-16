@@ -771,6 +771,8 @@ async fn connect_inner(
         for (chat, at) in last {
             sh.advance_last(chat, at);
         }
+        sh.muted
+            .extend(snapshot.thread_mutings.iter().map(|(id, level)| (id.0.clone(), *level)));
         for ch in &snapshot.chats {
             if ch.muted {
                 sh.muted.insert(ch.id.0.clone(), ch.notify_level());

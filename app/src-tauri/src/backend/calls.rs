@@ -437,6 +437,7 @@ mod tests {
             call: Some(call),
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }

@@ -229,6 +229,7 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
             true
         }
         LiveEvent::Mutings { chats } => {
+            sh.muted_threads.clear();
             sh.muted = chats.iter().map(|(id, level)| (id.0.clone(), *level)).collect();
             true
         }

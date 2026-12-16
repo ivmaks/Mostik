@@ -477,8 +477,12 @@ pub(super) fn merge_page(
             (Some(known), Some(before)) if before != known => {
                 let known = known.clone();
                 let mut m = keep_known(m, &now);
-                if known.text != before.text || known.edited != before.edited {
+                if known.text != before.text
+                    || known.edited != before.edited
+                    || known.personal_mention != before.personal_mention
+                {
                     (m.text, m.edited) = (known.text, known.edited);
+                    m.personal_mention = known.personal_mention;
                 }
                 if known.reactions != before.reactions {
                     m.reactions = known.reactions;
@@ -560,11 +564,11 @@ fn apply_latest(
                 }
                 s.messages.extend(with_parent(feed, parent));
                 // The latest messages are in, without those deleted meanwhile: the chat in front
-                // is read up to them, another counts them if they are all its unread ones.
+                // is read up to them, another updates its unread messages and mentions.
                 if read {
                     s.read_chat(id);
                 } else {
-                    super::snapshot::count_exactly(s, id, &super::snapshot::deleted_of(id));
+                    super::snapshot::recount_chat(s, id, &super::snapshot::deleted_of(id));
                 }
             });
             c.exhausted.update(|e| {
@@ -1090,6 +1094,7 @@ mod tests {
             call: None,
             system: None,
             media: None,
+            personal_mention: false,
             reads: None,
         }
     }
@@ -1176,6 +1181,33 @@ mod tests {
             &[],
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_page_keeps_personal_mention_changes_from_edits_in_flight() {
+        let original = Message {
+            personal_mention: true,
+            edited: true,
+            ..m(20, "@Ivan")
+        };
+        let had = [(20, original.clone())].into();
+        // Even the same visible text can be changed to a manually typed name.
+        for text in ["removed", "@Ivan"] {
+            let edited = Message {
+                edited: true,
+                ..m(20, text)
+            };
+            let out = merge_page(
+                vec![original.clone()],
+                None,
+                vec![edited],
+                &had,
+                &Default::default(),
+                &[],
+            );
+            assert_eq!(out[0].text, text);
+            assert!(!out[0].personal_mention);
+        }
     }
 
     /// The latest page in place of the feed keeps the parent of the thread open, older than the
