@@ -224,7 +224,11 @@ fn add_older_page(c: Ctx, id: &ChatId, before: Timestamp, page: bridge::HistoryP
             e.insert(id.clone());
         });
     }
+    // By what is there before the page too: it may reach back past messages never shown.
+    settle_held(c, id);
     add_page(c, page.users, page.messages);
+    settle_held(c, id);
+    drop_phantom_unread(c, id);
 }
 
 /// The latest messages deleted this session ([`Ctx::deleted`]).
@@ -264,16 +268,17 @@ fn select_chat(c: Ctx, id: ChatId, record: bool) -> bool {
     }
     switch_to(c, id.clone(), record);
     // Another chat opened: back in this one, it is read at its bottom, as any chat opened.
-    HELD.with_borrow_mut(|h| _ = h.take_if(|(held, _)| *held != id));
+    HELD.with_borrow_mut(|h| _ = h.take_if(|held| held.chat != id));
     // Read once its messages are on screen ([`front_changed`]), not here: a profile over the whole
     // column may hide them still. Telemost hears of it then, even with nothing counted unread.
     READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
-    if c.live && FRESH.with_borrow(|f| f.contains(&id)) {
+    let load = c.live && !history_loaded(&id);
+    OPENING.set(load.then(|| id.clone()));
+    if c.live && !load {
         // What `load_latest` would do after loading.
         recount_soon(c);
-        return false;
     }
-    c.live
+    load
 }
 
 /// Makes chat `id` current, recording it in the navigation history if `record`. What the chat
@@ -638,6 +643,8 @@ fn apply_latest(
     if c.snap.with_untracked(|s| departed(s, id)) {
         return;
     }
+    // Opened by the user, for this page alone: one after a reconnection may miss what they have not seen.
+    let opening = OPENING.with_borrow_mut(|o| o.take_if(|of| of == id).is_some());
     match page {
         Ok(mut page) => {
             if protect_reads(c, id, revision, &mut page) {
@@ -662,18 +669,23 @@ fn apply_latest(
             // After a reconnection the page may not reach back to the first message unread: what is between
             // was never shown, and is not read till the feed reaches back to it. A chat just opened is read
             // at its bottom, as before.
-            let opening = READ_LATER.with_borrow(|r| r.as_ref() == Some(id));
             let seen = c.snap.with_untracked(|s| s.chat(id).and_then(|ch| ch.seen_seq));
-            let gap = !full && !opening && misses_unread(seen, &page.messages);
+            // A page of deleted records alone has no message to read up to: the read waits for one shown. Nor
+            // does it say how far back it reaches: the first older page with messages does.
+            let numbered = page.messages.iter().any(|m| m.thread_parent.is_none() && m.seq_no > 0);
+            let gap = !full && !opening && (!numbered || misses_unread(seen, &page.messages));
+            let current = c.current.with_untracked(|cur| cur == id);
             HELD.with_borrow_mut(|h| {
-                if gap {
-                    *h = Some((id.clone(), false));
-                } else if h.as_ref().is_some_and(|(held, _)| held == id) {
-                    *h = None;
+                if gap && current {
+                    *h = Some(Held {
+                        chat: id.clone(),
+                        apart: numbered,
+                        line_seen: false,
+                    });
+                } else {
+                    h.take_if(|held| held.chat == *id);
                 }
             });
-            // A page of deleted records alone has no message to read up to: the read waits for one shown.
-            let numbered = page.messages.iter().any(|m| m.thread_parent.is_none() && m.seq_no > 0);
             let read = read_on_open && at_end && reading(c, id) && !gap && numbered;
             if read {
                 super::unread::keep(c, (id.clone(), None));
@@ -736,6 +748,7 @@ fn apply_latest(
             // A date jumped to is gone with the rest of the history: the list goes back to the message
             // the user had at its top, as to a place left, not to the latest ones (see `MessageList`).
             super::dates::forget_stretch(c, id);
+            drop_phantom_unread(c, id);
             // Only what is in front of the user is read: not a chat in a hidden or unfocused
             // window after a reconnection, nor one the user marked unread. The window gets it read
             // when it comes back in front ([`read_end`]).
@@ -962,10 +975,22 @@ thread_local! {
     /// with no unread messages counted: one just selected, or whose latest page came while it was
     /// out of sight.
     static READ_LATER: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
-    /// The open chat whose latest page, after a reconnection, did not reach back to its first unread
-    /// message: it is not read at its bottom till the feed reaches back there and the user has had the line
-    /// "New" before it in view (`true` once they have, see [`held`]).
-    static HELD: std::cell::RefCell<Option<(ChatId, bool)>> = const { std::cell::RefCell::new(None) };
+    /// The chat the user has just opened, till its latest page comes or fails: read at its bottom with all
+    /// that is unread further up. Not a read that only waits ([`READ_LATER`]).
+    static OPENING: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
+    /// The chat not to be read at its bottom for now.
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The open chat whose latest page, after a reconnection, did not reach back to its first unread message:
+/// it is not read at its bottom till the feed reaches back there and the user has had the line "New" before
+/// it in view (see [`held`]).
+struct Held {
+    chat: ChatId,
+    /// Whether unread messages are known to be missing: not yet with a page of deleted records alone.
+    apart: bool,
+    /// The user has had the line "New" in view.
+    line_seen: bool,
 }
 
 /// Whether a feed with messages `messages` misses some of what came after the last message read, number
@@ -982,9 +1007,15 @@ fn misses_unread<'a>(seen: Option<u64>, messages: impl IntoIterator<Item = &'a M
 /// Whether chat `id` is not to be read at its bottom: its feed has not reached back to its first unread
 /// message since a reconnection left them apart ([`HELD`]).
 pub(super) fn held(c: Ctx, id: &ChatId) -> bool {
-    let Some(line_seen) = HELD.with_borrow(|h| h.as_ref().filter(|(held, _)| held == id).map(|(_, seen)| *seen)) else {
+    settle_held(c, id);
+    let Some(line_seen) = HELD.with_borrow(|h| h.as_ref().filter(|h| h.chat == *id).map(|h| h.apart && h.line_seen))
+    else {
         return false;
     };
+    // A stretch of history says nothing of what is missing before the latest messages.
+    if super::dates::detached(c, id) {
+        return true;
+    }
     // Read up to the latest meanwhile (the user's own message moves the read position past it).
     let caught_up = c.snap.with_untracked(|s| {
         let seen = s.chat(id).and_then(|ch| ch.seen_seq);
@@ -998,9 +1029,17 @@ pub(super) fn held(c: Ctx, id: &ChatId) -> bool {
     if !line_seen {
         return true;
     }
+    let missing = feed_misses_unread(c, id);
+    if !missing {
+        HELD.with_borrow_mut(|h| *h = None);
+    }
+    missing
+}
+
+/// Whether the loaded feed of chat `id` misses some of its unread messages ([`misses_unread`]).
+fn feed_misses_unread(c: Ctx, id: &ChatId) -> bool {
     let start = cursor(id);
-    let whole = c.exhausted.with_untracked(|e| e.contains(id));
-    let missing = !whole
+    !c.exhausted.with_untracked(|e| e.contains(id))
         && c.snap.with_untracked(|s| {
             let seen = s.chat(id).and_then(|ch| ch.seen_seq);
             let loaded = s
@@ -1008,21 +1047,69 @@ pub(super) fn held(c: Ctx, id: &ChatId) -> bool {
                 .iter()
                 .filter(|m| &m.chat_id == id && start.is_none_or(|from| m.ts >= from));
             misses_unread(seen, loaded)
-        });
-    if !missing {
-        HELD.with_borrow_mut(|h| *h = None);
+        })
+}
+
+/// Chat `id` held by a latest page of deleted records alone ([`Held::apart`]): the first messages of its
+/// feed, or its start, tell whether unread ones are missing.
+fn settle_held(c: Ctx, id: &ChatId) {
+    let unsettled = HELD.with_borrow(|h| h.as_ref().is_some_and(|h| h.chat == *id && !h.apart));
+    if !unsettled || super::dates::detached(c, id) {
+        return;
     }
-    missing
+    let whole = c.exhausted.with_untracked(|e| e.contains(id));
+    if !whole && c.snap.with_untracked(|s| latest_in_feed(s, id)).is_none() {
+        return;
+    }
+    let apart = feed_misses_unread(c, id);
+    HELD.with_borrow_mut(|h| match h {
+        Some(held) if apart => held.apart = true,
+        _ => *h = None,
+    });
+}
+
+/// A stretch of history opens in chat `id`: the feed it joins may reach back past messages the user has not
+/// been to, so if the chat is held, only the line "New" in view lets it be read ([`Held::apart`]).
+pub(super) fn stretch_opened(id: &ChatId) {
+    HELD.with_borrow_mut(|h| {
+        if let Some(held) = h.as_mut().filter(|h| h.chat == *id) {
+            held.apart = true;
+        }
+    });
+}
+
+/// With the whole history of chat `id` loaded and no message in it to read, those Telemost counts unread
+/// were deleted before they came: the chat is not unread here. Telemost hears nothing of it, and a chat the
+/// user keeps unread stays so.
+fn drop_phantom_unread(c: Ctx, id: &ChatId) {
+    // A page with no records at all says nothing of the chat.
+    let whole = c.exhausted.with_untracked(|e| e.contains(id)) && history_loaded(id) && cursor(id).is_some();
+    if !whole || super::dates::detached(c, id) || kept_unread(c, id) {
+        return;
+    }
+    c.snap.try_maybe_update(|s| {
+        let phantom = s.chat(id).is_some_and(|ch| ch.unread > 0 || ch.mentions > 0) && !has_unread(s, id);
+        if phantom {
+            s.read_chat(id);
+        }
+        (phantom, ())
+    });
+}
+
+/// Whether the loaded feed of chat `id` has a message of others after the last one read, or one not numbered.
+fn has_unread(s: &Snapshot, id: &ChatId) -> bool {
+    let seen = s.chat(id).and_then(|ch| ch.seen_seq).unwrap_or(0);
+    s.messages.iter().any(|m| {
+        &m.chat_id == id && m.thread_parent.is_none() && m.author != s.me && (m.seq_no == 0 || m.seq_no > seen)
+    })
 }
 
 /// The user has the line "New" of chat `id` in view: what comes after it is theirs to read as they get to
 /// the bottom, also after a reconnection that left it apart from the latest messages ([`held`]).
 pub fn saw_first_new(id: &ChatId) {
     HELD.with_borrow_mut(|h| {
-        if let Some((held, seen)) = h.as_mut()
-            && held == id
-        {
-            *seen = true;
+        if let Some(held) = h.as_mut().filter(|h| h.chat == *id) {
+            held.line_seen = true;
         }
     });
 }
@@ -1056,7 +1143,7 @@ fn read_feed(c: Ctx) {
     }
     // No message to read up to yet (the latest page had deleted records alone): the read waits for one.
     if c.live && c.snap.with_untracked(|s| latest_in_feed(s, &id)).is_none() {
-        return;
+        return drop_phantom_unread(c, &id);
     }
     // Taken only now: a chat under a page keeps it for when it is back in front.
     let later = READ_LATER.with_borrow_mut(Option::take);
@@ -1201,11 +1288,14 @@ pub fn mark_read(c: Ctx, id: ChatId) {
     }
 }
 
-/// The time and number of the latest message of the feed of chat `id` that Telemost has numbered.
+/// The time and number of the latest message of the feed of chat `id` that Telemost has numbered; not the
+/// parent of a thread kept from before the history loaded.
 fn latest_in_feed(s: &Snapshot, id: &ChatId) -> Option<(Timestamp, u64)> {
+    let start = cursor(id);
     s.messages
         .iter()
         .filter(|m| &m.chat_id == id && m.thread_parent.is_none() && m.seq_no > 0)
+        .filter(|m| start.is_none_or(|from| m.ts >= from))
         .map(|m| (m.ts, m.seq_no))
         .max()
 }
@@ -1787,15 +1877,31 @@ mod tests {
         for seq in [30, 31, 32] {
             add(seq);
         }
-        HELD.with_borrow_mut(|h| *h = Some((id.clone(), false)));
+        let hold = || {
+            HELD.with_borrow_mut(|h| {
+                *h = Some(Held {
+                    chat: id.clone(),
+                    apart: true,
+                    line_seen: false,
+                })
+            })
+        };
+        hold();
         assert!(held(c, &id));
         // Older pages come by themselves down to the first unread one: not seen yet.
         add(11);
         assert!(held(c, &id));
         saw_first_new(&id);
+        // In a stretch of history open: what is between it and the latest messages may be missing.
+        c.detached.set(Some(crate::app::Detached {
+            chat: id.clone(),
+            to: 110,
+        }));
+        assert!(held(c, &id));
+        c.detached.set(None);
         assert!(!held(c, &id));
         // Read up to the latest meanwhile.
-        HELD.with_borrow_mut(|h| *h = Some((id.clone(), false)));
+        hold();
         c.snap
             .update(|s| s.chats.iter_mut().find(|ch| ch.id == id).unwrap().seen_seq = Some(32));
         assert!(!held(c, &id));
@@ -1833,6 +1939,190 @@ mod tests {
         assert!(waiting());
         assert_eq!(unread(), 1);
         crate::ops::keep_feed_spot(&id, None);
+    }
+
+    /// Chat "c" open with messages up to 10 read and `unread` after them, and how its pages come: the latest
+    /// one, the next older one (with the time of its oldest record and whether there are more), of messages
+    /// with these numbers.
+    fn open_unread(unread: u32) -> (Ctx, ChatId) {
+        let c = crate::ops::test_ctx();
+        let id = ChatId("c".into());
+        c.snap.update(|s| {
+            let mut chat = Chat::new(id.clone(), ChatKind::Group { public: false });
+            (chat.unread, chat.seen_seq, chat.last_seq) = (unread, Some(10), 10 + u64::from(unread));
+            s.chats.push(chat);
+        });
+        c.current.set(id.clone());
+        (c, id)
+    }
+
+    fn page_of(seqs: std::ops::RangeInclusive<u64>, oldest: Timestamp, more: bool) -> bridge::HistoryPage {
+        bridge::HistoryPage {
+            oldest: Some(oldest),
+            more,
+            ..page(
+                seqs.map(|seq_no| Message {
+                    seq_no,
+                    ..m(seq_no as Timestamp * 10, "")
+                })
+                .collect(),
+            )
+        }
+    }
+
+    /// Deleted records alone.
+    const NONE: std::ops::RangeInclusive<u64> = std::ops::RangeInclusive::new(1, 0);
+
+    fn latest(c: Ctx, id: &ChatId, page: bridge::HistoryPage) {
+        let had = feed_now(c, id);
+        apply_latest(c, id, Ok(page), &had, 0, true, read_revision(id));
+    }
+
+    fn older(c: Ctx, id: &ChatId, page: bridge::HistoryPage) {
+        add_older_page(c, id, cursor(id).unwrap(), page);
+        read_end(c);
+    }
+
+    fn state(c: Ctx, id: &ChatId) -> (u32, Option<u64>) {
+        c.snap
+            .with_untracked(|s| s.chat(id).map(|ch| (ch.unread, ch.seen_seq)).unwrap())
+    }
+
+    /// After a reconnection a latest page of deleted records alone does not say whether messages were
+    /// skipped: the first older page with messages does, and the chat is read only if none were.
+    #[test]
+    fn a_latest_page_of_deleted_records_alone_holds_the_read_till_older_ones_tell() {
+        let (c, id) = open_unread(100);
+        // Messages 51 to 90 come next: 11 to 50 were never loaded.
+        latest(c, &id, page_of(NONE, 910, true));
+        read_end(c);
+        older(c, &id, page_of(51..=90, 510, true));
+        assert_eq!(state(c, &id), (100, Some(10)));
+        // Nor as the rest loads by itself.
+        older(c, &id, page_of(5..=50, 50, true));
+        assert_eq!(state(c, &id), (100, Some(10)));
+        saw_first_new(&id);
+        read_end(c);
+        assert_eq!(state(c, &id), (0, Some(110)));
+
+        // The first page with messages reaches back to the last one read.
+        let (c, id) = open_unread(20);
+        latest(c, &id, page_of(NONE, 210, true));
+        older(c, &id, page_of(NONE, 200, true));
+        assert!(held(c, &id));
+        older(c, &id, page_of(5..=19, 50, true));
+        assert_eq!(state(c, &id), (0, Some(30)));
+
+        // A date opened meanwhile: the feed it makes whole may have been read from its middle on.
+        let (c, id) = open_unread(20);
+        latest(c, &id, page_of(NONE, 210, true));
+        stretch_opened(&id);
+        older(c, &id, page_of(5..=19, 50, true));
+        assert_eq!(state(c, &id), (20, Some(10)));
+        saw_first_new(&id);
+        read_end(c);
+        assert_eq!(state(c, &id), (0, Some(30)));
+    }
+
+    /// The parent of a thread open, kept from before the page, is no message of the feed to read up to.
+    #[test]
+    fn a_thread_parent_kept_does_not_release_a_held_chat() {
+        let (c, id) = open_unread(100);
+        c.snap.update(|s| {
+            s.messages.push(Message {
+                seq_no: 3,
+                ..m(30, "parent")
+            })
+        });
+        c.panes.set(vec![crate::app::Pane::Thread(30)]);
+        latest(c, &id, page_of(NONE, 910, true));
+        assert_eq!(times(c), [30]);
+        assert!(held(c, &id));
+    }
+
+    /// A chat the user opens is read at its bottom though its page misses unread messages; a read left
+    /// waiting since does not have the page of a later reconnection read so.
+    #[test]
+    fn only_the_page_a_chat_was_opened_with_is_read_past_a_gap() {
+        let (c, id) = open_unread(100);
+        OPENING.set(Some(id.clone()));
+        latest(c, &id, page_of(91..=110, 910, true));
+        assert_eq!(state(c, &id), (0, Some(110)));
+
+        let (c, id) = open_unread(100);
+        OPENING.set(None);
+        READ_LATER.set(Some(id.clone()));
+        latest(c, &id, page_of(91..=110, 910, true));
+        read_end(c);
+        assert_eq!(state(c, &id), (100, Some(10)));
+        assert!(READ_LATER.with_borrow(Option::is_some) && OPENING.with_borrow(Option::is_none));
+        HELD.set(None);
+
+        // One whose page failed is opened no more.
+        OPENING.set(Some(id.clone()));
+        apply_latest(
+            c,
+            &id,
+            Err("offline".into()),
+            &feed_now(c, &id),
+            0,
+            true,
+            read_revision(&id),
+        );
+        assert!(OPENING.with_borrow(Option::is_none));
+    }
+
+    /// The page of a chat the user has gone from does not take the hold off the one open.
+    #[test]
+    fn a_page_of_another_chat_leaves_the_one_open_held() {
+        let (c, id) = open_unread(100);
+        latest(c, &id, page_of(91..=110, 910, true));
+        let other = ChatId("d".into());
+        c.snap.update(|s| {
+            let mut chat = Chat::new(other.clone(), ChatKind::Group { public: false });
+            chat.seen_seq = Some(10);
+            s.chats.push(chat);
+        });
+        let mut page = page_of(91..=110, 910, true);
+        page.messages.iter_mut().for_each(|m| m.chat_id = other.clone());
+        latest(c, &other, page);
+        assert!(held(c, &id) && !held(c, &other));
+    }
+
+    /// With the whole history in and nothing unread in it, what Telemost counts was deleted: the chat is
+    /// unread no more. Not while there may be more, nor with a message there, nor one kept unread.
+    #[test]
+    fn a_chat_with_its_unread_messages_deleted_is_not_unread() {
+        let (c, id) = open_unread(1);
+        latest(c, &id, page_of(NONE, 110, true));
+        assert_eq!(state(c, &id).0, 1);
+        // Not by a read, which would be for a message shown.
+        add_older_page(c, &id, 110, page_of(NONE, 50, false));
+        assert_eq!(state(c, &id), (0, Some(11)));
+        assert!(!held(c, &id));
+
+        let (c, id) = open_unread(1);
+        c.settings.update(|s| s.mark_read_on_open = false);
+        // No record at all says nothing.
+        latest(c, &id, page(vec![]));
+        assert_eq!(state(c, &id).0, 1);
+        c.kept_unread.update(|k| _ = k.insert(id.clone(), vec![]));
+        latest(c, &id, page_of(NONE, 110, false));
+        assert_eq!(state(c, &id).0, 1);
+        c.kept_unread.set(Default::default());
+        let had = feed_now(c, &id);
+        apply_latest(
+            c,
+            &id,
+            Ok(page_of(11..=11, 110, false)),
+            &had,
+            0,
+            false,
+            read_revision(&id),
+        );
+        assert_eq!(state(c, &id).0, 1);
+        drop_phantom_unread(c, &id);
+        assert_eq!(state(c, &id).0, 1);
     }
 
     /// A thread's parent asked for alone counts as deleted only when Telemost says it is not there, over

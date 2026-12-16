@@ -348,6 +348,7 @@ fn open_at(c: Ctx, id: &ChatId, after: Timestamp, page: bridge::HistoryPage) -> 
         }
     });
     let to = newest.unwrap_or(after);
+    super::chats::stretch_opened(id);
     c.detached.set(Some(Detached { chat: id.clone(), to }));
     Some(to)
 }

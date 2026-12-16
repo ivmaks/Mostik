@@ -264,6 +264,14 @@ pub(super) fn MessageList() -> impl IntoView {
         }
         id
     });
+    // The line "New" in view where the list has settled (not mid-way through a change, nor waiting for its
+    // place).
+    let note_line = move |el: &web_sys::Element| {
+        let settled = restoring.try_get_value() == Some(false) && waiting.try_get_value() == Some(false);
+        if settled && line_in_view(el) && ops::in_sight() {
+            ops::saw_first_new(&c.current.get_untracked());
+        }
+    };
     // Where the user is in this chat, for coming back to it: after their scroll and after the list
     // has moved by itself. Not in a stretch of history, which closes when they leave, nor while the
     // place left waits for its message.
@@ -279,10 +287,7 @@ pub(super) fn MessageList() -> impl IntoView {
                 .then(|| keep.try_get_value().flatten())
                 .flatten();
             let id = c.current.get_untracked();
-            // The line "New" in view where the list has settled (not mid-way through a change).
-            if restoring.try_get_value() == Some(false) && line_in_view(el) && ops::in_sight() {
-                ops::saw_first_new(&id);
-            }
+            note_line(el);
             ops::keep_feed_spot(&id, spot);
             // Near its bottom the list follows it, yet the last messages may still be out of view.
             ops::keep_short_of_end(&id, stick.try_get_untracked() == Some(true) && below(el) >= 2);
@@ -465,6 +470,7 @@ pub(super) fn MessageList() -> impl IntoView {
             el.set_scroll_top(el.scroll_top() + shift.round() as i32);
             last_top.try_set_value(Some(el.scroll_top()));
             keep.try_set_value(row_offset(el, row_ts).map(|offset| (row_ts, offset)));
+            note_line(el);
         };
         request_animation_frame(move || go(list_ref, ts, 0, done));
     };
@@ -510,6 +516,7 @@ pub(super) fn MessageList() -> impl IntoView {
                     el.set_scroll_top(0);
                     last_top.try_set_value(Some(el.scroll_top()));
                     keep.try_set_value(top_row(&el));
+                    note_line(&el);
                 });
             }
             ListPlace::Day(ts) => {
@@ -828,6 +835,10 @@ pub(super) fn MessageList() -> impl IntoView {
             return;
         }
         keep.set_value(top_row(&el));
+        // In a date open too, whose place is not kept: the user may read on from there to the latest ones.
+        if up || down {
+            note_line(&el);
+        }
         remember(&el);
         // Older messages load as the user scrolls up near the top. Not when the list moves by itself:
         // another chat is shorter or it goes to the bottom. Newer ones of a stretch of history, as
