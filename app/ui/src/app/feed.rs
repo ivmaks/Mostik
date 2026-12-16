@@ -388,8 +388,14 @@ pub(super) fn MessageList() -> impl IntoView {
         }
         if lost_place(&el) {
             // It stays where it is now as older pages come, the message kept before among them.
-            keep.try_set_value(top_row(&el));
+            let spot = top_row(&el);
+            keep.try_set_value(spot);
             adrift.try_set_value(true);
+            // Nor is it at the bottom, where the user may have been before the date: what comes till the
+            // jump is over is not read for that.
+            if stretch.try_get_untracked() == Some(false) {
+                ops::keep_feed_spot(&c.current.get_untracked(), spot);
+            }
             // After a place asked for, if any, has been gone to.
             request_animation_frame(move || request_animation_frame(settle));
         } else if stick.try_get_untracked() == Some(true) {
@@ -489,11 +495,22 @@ pub(super) fn MessageList() -> impl IntoView {
         restoring.set_value(true);
         request_animation_frame(restore);
     });
-    // Below a stretch of history are not the latest messages: the list never follows its bottom.
-    Effect::new(move |_| {
-        if stretch.get() {
+    // Below a stretch of history are not the latest messages: the list never follows its bottom. As it
+    // closes, the user is where it was, not where they were in the chat before it (at the bottom, to have
+    // what comes read), till `restore` tells where the list is.
+    Effect::new(move |was: Option<(ChatId, bool)>| {
+        let now = (c.current.get(), stretch.get());
+        if now.1 {
             stick.set(false);
+        } else if stretch_closed(was.as_ref(), &now)
+            && !stick.get_untracked()
+            && let Some(spot) = keep.get_value()
+        {
+            ops::keep_feed_spot(&now.0, Some(spot));
+            restoring.set_value(true);
+            request_animation_frame(restore);
         }
+        now
     });
     // A place asked for (a date jumped to, the latest messages): once the list has it, it goes
     // there, and keeps the message there as the list changes.
@@ -529,6 +546,8 @@ pub(super) fn MessageList() -> impl IntoView {
             keep.try_set_value(row_offset(el, row_ts).map(|offset| (row_ts, offset)));
             adrift.try_set_value(false);
             note_line(el);
+            // There already, the list sends no scroll event to tell where it is.
+            remember(el);
         };
         request_animation_frame(move || go(list_ref, ts, 0, done));
     };
@@ -577,6 +596,7 @@ pub(super) fn MessageList() -> impl IntoView {
                     keep.try_set_value(top_row(&el));
                     adrift.try_set_value(false);
                     note_line(&el);
+                    remember(&el);
                 });
             }
             ListPlace::Day(ts) => {
@@ -953,6 +973,12 @@ pub(super) fn line_in_view(list: &web_sys::Element) -> bool {
     };
     let (at, view) = (line.get_bounding_client_rect(), list.get_bounding_client_rect());
     at.bottom() > view.top() && at.top() < view.bottom()
+}
+
+/// Whether the stretch of history open in a chat has closed, going from `was` to `now` (the chat and
+/// whether one is open in it): not as the user goes to another chat.
+fn stretch_closed(was: Option<&(ChatId, bool)>, now: &(ChatId, bool)) -> bool {
+    was.is_some_and(|(chat, open)| *open && *chat == now.0) && !now.1
 }
 
 /// Whether a list `below` pixels above its bottom, scrolled `up` or not, follows its bottom, having
@@ -1642,6 +1668,18 @@ mod tests {
             day.set(2);
             assert_eq!(shown.get(), tr().yesterday);
         });
+    }
+
+    /// A date closed leaves the user where it was; one left with its chat does not.
+    #[test]
+    fn a_stretch_closes_only_in_its_own_chat() {
+        let of = |chat: &str, open| (ChatId(chat.into()), open);
+        assert!(stretch_closed(Some(&of("a", true)), &of("a", false)));
+        // Another one in its place, none before, another chat, the first look.
+        assert!(!stretch_closed(Some(&of("a", true)), &of("a", true)));
+        assert!(!stretch_closed(Some(&of("a", false)), &of("a", false)));
+        assert!(!stretch_closed(Some(&of("a", true)), &of("b", false)));
+        assert!(!stretch_closed(None, &of("a", false)));
     }
 
     fn m(ts: Timestamp) -> Message {
