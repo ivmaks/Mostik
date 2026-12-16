@@ -279,6 +279,10 @@ pub(super) fn MessageList() -> impl IntoView {
                 .then(|| keep.try_get_value().flatten())
                 .flatten();
             let id = c.current.get_untracked();
+            // The line "New" in view where the list has settled (not mid-way through a change).
+            if restoring.try_get_value() == Some(false) && line_in_view(el) && ops::in_sight() {
+                ops::saw_first_new(&id);
+            }
             ops::keep_feed_spot(&id, spot);
             // Near its bottom the list follows it, yet the last messages may still be out of view.
             ops::keep_short_of_end(&id, stick.try_get_untracked() == Some(true) && below(el) >= 2);
@@ -867,6 +871,15 @@ pub(super) fn MessageList() -> impl IntoView {
             <NewBar new=new list=list_ref off=Signal::derive(move || stretch.get() || c.jumping.with(Option::is_some))/>
         </div>
     }
+}
+
+/// Whether the line "New" of `list` is in its view.
+fn line_in_view(list: &web_sys::Element) -> bool {
+    let Ok(Some(line)) = list.query_selector(".new-line") else {
+        return false;
+    };
+    let (at, view) = (line.get_bounding_client_rect(), list.get_bounding_client_rect());
+    at.bottom() > view.top() && at.top() < view.bottom()
 }
 
 /// Whether a list `below` pixels above its bottom, scrolled `up` or not, follows its bottom, having
