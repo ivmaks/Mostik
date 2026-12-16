@@ -88,8 +88,11 @@ pub(super) struct Grant {
     pub generation: u64,
     /// The approval of the plugin it was given to: a new one ends it.
     pub install: u64,
-    /// Messages read so far, of a grant without an end since `since`.
+    /// Messages read so far, of a grant without an end since `since`: each once, however often it is
+    /// read again. Those being read now are in it too, as many as were asked for.
     pub read: u32,
+    /// Those of them the plugin got, by time.
+    pub given: BTreeSet<u64>,
     pub since: Instant,
     /// Its own number: a read counts against, and a page goes out under, the grant it began
     /// under only, not one given to the same chat again since.
@@ -139,7 +142,16 @@ impl Grant {
     pub(super) fn begin_budget(&mut self, now: Instant) {
         if self.until.is_none() && now.duration_since(self.since) >= GRANT_BUDGET_FOR {
             (self.read, self.since) = (0, now);
+            self.given.clear();
         }
+    }
+
+    /// Ends a read `taken` messages were taken from the budget for: it got the messages of times `got`.
+    /// Those the plugin had go back too: one that looks at a busy chat again and again would otherwise
+    /// spend the budget on the same messages and lose the chat for hours.
+    pub(super) fn settle(&mut self, taken: u32, got: &[u64]) {
+        let new = got.iter().filter(|ts| self.given.insert(**ts)).count() as u32;
+        self.read = self.read.saturating_sub(taken) + new;
     }
 }
 
@@ -391,6 +403,7 @@ impl Inner {
                     generation: s.generation,
                     install: s.install,
                     read: 0,
+                    given: BTreeSet::new(),
                     since: Instant::now(),
                     number: next_grant(),
                 });
@@ -1342,6 +1355,7 @@ pub async fn grant_plugin_chats(
                     generation,
                     install,
                     read: 0,
+                    given: BTreeSet::new(),
                     since: now,
                     number: next_grant(),
                 });
@@ -1712,9 +1726,35 @@ mod tests {
             generation: 3,
             install: 7,
             read: 0,
+            given: BTreeSet::new(),
             since: Instant::now(),
             number: next_grant(),
         }
+    }
+
+    #[test]
+    fn a_message_read_again_is_not_taken_from_the_budget_again() {
+        let mut g = grant("0/0/a", ChatRight::Read);
+        let mut read = |taken: u32, got: &[u64]| {
+            g.read += taken;
+            g.settle(taken, got);
+            g.read
+        };
+        assert_eq!(read(50, &[1, 2, 3]), 3);
+        // The chat looked at again: one new message.
+        assert_eq!(read(50, &[2, 3, 4]), 4);
+        // Nothing came of the read.
+        assert_eq!(read(50, &[]), 4);
+        // Another read is on its way: what it took stays taken.
+        g.read += 10;
+        g.read += 50;
+        g.settle(50, &[4, 5]);
+        assert_eq!(g.read, 15);
+        g.settle(10, &[5, 6]);
+        assert_eq!(g.read, 6);
+        // A new budget counts them all anew.
+        g.begin_budget(g.since + GRANT_BUDGET_FOR);
+        assert_eq!((g.read, g.given.len()), (0, 0));
     }
 
     fn known(chats: &[&str], folder: Option<&[&str]>) -> Known {

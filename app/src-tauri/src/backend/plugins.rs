@@ -1660,6 +1660,7 @@ async fn restore_grants_once(app: &AppHandle) -> bool {
                     generation,
                     install,
                     read: 0,
+                    given: BTreeSet::new(),
                     since: now,
                     number: next_grant(),
                 });
@@ -6605,14 +6606,14 @@ impl PluginHost {
         let (read, mut more) = match read {
             Ok(read) => read,
             Err(e) => {
-                self.give_back(r.number, r.take);
+                self.settle(r, &[]);
                 self.log("read", Some(&r.chat), "failed");
                 return HostReply::Denied { reason: e };
             }
         };
         let (held, granted) = self.still(&reserved);
         if !held.contains(&r.chat) {
-            self.give_back(r.number, r.take);
+            self.settle(r, &[]);
             self.log("read", Some(&r.chat), "denied");
             return self.denied("the chat is not granted");
         }
@@ -6635,7 +6636,7 @@ impl PluginHost {
         if after {
             messages.reverse();
         }
-        self.give_back(r.number, r.take.saturating_sub(messages.len() as u32));
+        self.settle(r, &messages.iter().map(|m| m.ts).collect::<Vec<_>>());
         self.log("read", Some(&r.chat), "ok");
         HostReply::Messages { messages, more }
     }
@@ -6681,7 +6682,7 @@ impl PluginHost {
             Ok(found) => found,
             Err(e) => {
                 for r in &asked {
-                    self.give_back(r.number, r.take);
+                    self.settle(r, &[]);
                 }
                 self.log("search", None, "failed");
                 return HostReply::Denied { reason: e };
@@ -6729,9 +6730,9 @@ impl PluginHost {
         failed.sort();
         failed.dedup();
         for r in &asked {
-            let given = messages.iter().filter(|m| m.chat == r.seen).count() as u32;
-            self.give_back(r.number, r.take.saturating_sub(given));
-            if given > 0 {
+            let given: Vec<u64> = messages.iter().filter(|m| m.chat == r.seen).map(|m| m.ts).collect();
+            self.settle(r, &given);
+            if !given.is_empty() {
                 self.log("read", Some(&r.chat), "ok");
             }
         }
@@ -6855,7 +6856,7 @@ impl PluginHost {
         // What was said of the message or its file is said only while the access holds.
         let (held, _) = self.still(&reserved);
         if !held.contains(&r.chat) {
-            self.give_back(r.number, r.take);
+            self.settle(r, &[]);
             self.log("file", Some(&r.chat), "denied");
             return self.denied("the chat is not granted");
         }
@@ -6863,15 +6864,18 @@ impl PluginHost {
             Ok(read) => read,
             Err(e) => {
                 // A message read is read, whatever its file: as a page of it would have been.
-                match e.looked {
-                    true => _ = lock(&self.read).insert(r.chat.clone()),
-                    false => self.give_back(r.number, r.take),
+                if e.looked {
+                    lock(&self.read).insert(r.chat.clone());
+                    self.settle(r, &[ts]);
+                } else {
+                    self.settle(r, &[]);
                 }
                 self.log("file", Some(&r.chat), "failed");
                 return HostReply::Denied { reason: e.reason };
             }
         };
         lock(&self.read).insert(r.chat.clone());
+        self.settle(r, &[ts]);
         self.log("file", Some(&r.chat), "ok");
         let (start, limit) = (offset as usize, limit.clamp(1, limits::MAX_FILE_TEXT) as usize);
         let text: String = read.text.text.chars().skip(start).take(limit).collect();
@@ -6886,16 +6890,16 @@ impl PluginHost {
         }
     }
 
-    /// Returns `n` messages of the budget of grant `number`, which the plugin did not get.
-    fn give_back(&self, number: u64, n: u32) {
+    /// Ends a read of `r`, which gave the plugin the messages of times `got` ([`Grant::settle`]).
+    fn settle(&self, r: &Reserved, got: &[u64]) {
         let state = self.app.state::<AppState>();
         let mut inner = lock(&state.plugins.inner);
         if let Some(g) = inner.grants.get_mut(&self.id).and_then(|grants| {
             grants
                 .iter_mut()
-                .find(|g| g.number == number && g.generation == self.generation && g.install == self.install)
+                .find(|g| g.number == r.number && g.generation == self.generation && g.install == self.install)
         }) {
-            g.read = g.read.saturating_sub(n);
+            g.settle(r.take, got);
         }
     }
 }
