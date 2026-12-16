@@ -316,6 +316,12 @@ pub const CALL_UNKNOWN: &str = "there is no such call in this chat now";
 /// A call refused in a chat the user is not in.
 pub const CALL_NOT_MEMBER: &str = "you are not in this chat";
 
+/// A call that did not open: its meeting page did not come up in the call window.
+pub const CALL_NOT_LOADED: &str = "the meeting page did not load";
+
+/// A call that did not open: its window was closed before the meeting was there.
+pub const CALL_CLOSED: &str = "the call window was closed";
+
 /// [`SaveFile`] refused: [`crate::SAVES_AT_ONCE`] downloads are going on. The UI says to wait,
 /// rather than show a failed download.
 pub const DOWNLOADS_BUSY: &str = "several files are downloading already";

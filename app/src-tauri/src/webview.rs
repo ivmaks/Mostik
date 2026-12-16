@@ -545,8 +545,8 @@ mod imp {
 
     pub fn harden(_pw: &PlatformWebview, _devtools: bool) {}
 
-    /// The main window of macOS never held the session: calls open in the default browser and
-    /// the login window has a profile of its own.
+    /// The main window of macOS never held the session: the call and login windows have profiles of
+    /// their own.
     pub fn forget_site_data(_pw: &PlatformWebview, _what: super::SiteData) {}
 }
 

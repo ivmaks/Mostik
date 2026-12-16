@@ -87,7 +87,7 @@ pub fn open_url(c: Ctx, url: String) {
     }
     spawn_local(async move {
         if let Err(e) = bridge::open_url(&url).await {
-            report(c, e);
+            report(c, super::in_own_words(&e));
         }
     });
 }

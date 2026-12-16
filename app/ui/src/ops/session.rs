@@ -308,6 +308,7 @@ fn sign_out_note(keep: bool) -> Option<String> {
 
 /// Subscriptions to backend events.
 pub fn subscribe(c: Ctx) {
+    super::calls::count_moves(c.current, c.view, c.phase);
     spawn_local(async move {
         bridge::listen(bridge::EVENT, move |ev: LiveEvent| handle_event(c, ev)).await;
         bridge::listen(bridge::OPEN_EVENT, move |t: bridge::OpenTarget| {
@@ -331,10 +332,7 @@ pub fn subscribe(c: Ctx) {
         })
         .await;
         bridge::listen(bridge::CALL_EVENT, move |call: Option<bridge::CallInfo>| {
-            if call.is_some() {
-                c.notice.set(None);
-            }
-            c.call.set(call);
+            super::calls::call_changed(c, call)
         })
         .await;
         if let Ok(call) = bridge::current_call().await {
