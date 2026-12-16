@@ -940,6 +940,11 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
     }
     match parse_server_message(sm, None, me) {
         Parsed::Message(message) => Some(LiveEvent::Upsert {
+            payload_id: if me == Some(&message.author) && !message.edited {
+                s(cm, &["Plain", "PayloadId"]).map(str::to_owned)
+            } else {
+                None
+            },
             author: sm.pointer("/ServerMessageInfo/From").and_then(user_from),
             mentioned: mentioned_users(sm),
             message,
@@ -2655,6 +2660,20 @@ mod tests {
             snap.chat(&ChatId("0/0/b".into())).unwrap().notify_level(),
             mostik_core::NotifyLevel::Nothing
         );
+    }
+
+    #[test]
+    fn only_own_pushes_confirm_an_outgoing_payload() {
+        let push = json!({"ServerMessage": {
+            "ClientMessage":{"Plain":{"ChatId":"c","PayloadId":"p","Text":{"MessageText":"hi"}}},
+            "ServerMessageInfo":{"From":{"Guid":"me"},"Timestamp":7}
+        }});
+        for (user, expected) in [("me", Some("p")), ("other", None)] {
+            let Some(LiveEvent::Upsert { payload_id, .. }) = from_push(&push, Some(&UserId(user.into()))) else {
+                panic!("expected a message")
+            };
+            assert_eq!(payload_id.as_deref(), expected);
+        }
     }
 
     #[test]

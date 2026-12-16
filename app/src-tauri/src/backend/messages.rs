@@ -213,6 +213,7 @@ pub async fn send_message(
     args: Args<cmd::SendMessage>,
 ) -> Result<Out<cmd::SendMessage>, String> {
     let SendArgs {
+        send,
         chat_id: ChatId(chat_id),
         text,
         thread,
@@ -227,11 +228,12 @@ pub async fn send_message(
     let parts = split_text(&live, &text);
     let mut messages = Vec::with_capacity(parts.len());
     for (i, part) in parts.iter().enumerate() {
+        let payload = send.as_ref().map_or_else(request_id, |send| send.payload(i));
         let msg = match (&reply, i) {
-            (Some(r), 0) => wire::reply(&target, &request_id(), part, &target, r.ts, r.quote.as_deref()),
-            _ => wire::plain_text(&target, &request_id(), part),
+            (Some(r), 0) => wire::reply(&target, &payload, part, &target, r.ts, r.quote.as_deref()),
+            _ => wire::plain_text(&target, &payload, part),
         };
-        let (notify, important) = sending_options(options, i == 0);
+        let (notify, important) = sending_options(options, i == 0 && !options.follows);
         let sent = match push(&live, wire::with_options(msg, notify, important))
             .await
             .and_then(|r| sent_from_reply(&r))
@@ -534,6 +536,23 @@ pub async fn forward_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_or_reply_retry_uses_the_original_payload_even_after_a_partial_send() {
+        let mut send = cmd::TextSend {
+            id: "one".into(),
+            part: 0,
+        };
+        let first = send.payload(0);
+        let second = send.payload(1);
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        assert_ne!(first, second);
+        assert_eq!(send.payload(0), first);
+        send.part = 1;
+        assert_eq!(send.payload(0), second);
+        send.id = "two".into();
+        assert_ne!(send.payload(0), second);
+    }
 
     #[test]
     fn a_page_towards_the_present_is_full_while_limit_records_follow_the_time() {

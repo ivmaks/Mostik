@@ -127,6 +127,9 @@ pub struct PendingFile {
     pub modified: Option<u64>,
 }
 
+/// Largest source for a composer thumbnail. Larger files still attach with an icon.
+pub const THUMB_MAX: u64 = 20 * 1024 * 1024;
+
 /// How far the upload of a file of a sending has gone (`mostik://upload`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadProgress {
@@ -156,6 +159,15 @@ pub struct DownloadProgress {
 pub struct SentText {
     pub messages: Vec<Message>,
     #[serde(default)]
+    pub unsent: Option<Unsent>,
+}
+
+/// What this attempt sent, even if a later push failed. A retry needs only the remaining
+/// text and the files whose paths were not acknowledged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentFiles {
+    pub messages: Vec<Message>,
+    pub sent_paths: Vec<String>,
     pub unsent: Option<Unsent>,
 }
 
@@ -279,6 +291,21 @@ mod tests {
         round_trip(Boot::Ready {
             snapshot: Box::new(mostik_core::mock::demo(1_000_000)),
         });
+    }
+
+    #[test]
+    fn a_partial_file_send_keeps_the_messages_and_the_remainder() {
+        let sent = SentFiles {
+            messages: vec![mostik_core::mock::demo(1_000_000).messages.remove(0)],
+            sent_paths: vec!["a.png".into()],
+            unsent: Some(Unsent {
+                text: "tail".into(),
+                why: cmd::UPLOAD_OFFLINE.into(),
+            }),
+        };
+        let json = round_trip(sent);
+        assert_eq!(json["sent_paths"], json!(["a.png"]));
+        assert_eq!(json["unsent"]["text"], "tail");
     }
 
     #[test]

@@ -119,14 +119,19 @@ fn reopen_thread(c: Ctx, chat: ChatId, parent: Timestamp) {
     });
 }
 
-/// Drops what the sidebar keeps in `localStorage` (hidden and kept chats, the custom order) about chats
-/// the user is no longer in.
+/// History can omit a newly opened personal chat until its first message arrives.
+pub(super) fn gone_at_startup(id: &ChatId, known: &std::collections::HashSet<&ChatId>) -> bool {
+    !id.is_personal() && !known.contains(id)
+}
+
+/// Drops drafts, outgoing messages and sidebar preferences for chats the user has left.
 fn forget_gone_chats(c: Ctx, s: &Snapshot) {
     // An empty chat list is more likely a failure than an account without chats.
     if s.chats.is_empty() {
         return;
     }
     let known: std::collections::HashSet<&ChatId> = s.chats.iter().map(|ch| &ch.id).collect();
+    crate::app::drafts::forget_chats(c, |id| gone_at_startup(id, &known));
     if c.hidden.with_untracked(|h| h.keys().any(|id| !known.contains(id))) {
         c.hidden.update(|h| h.retain(|id, _| known.contains(id)));
     }

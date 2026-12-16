@@ -146,7 +146,8 @@ pub fn App() -> impl IntoView {
         settings,
         status_dialog: RwSignal::new(false),
         pending_files: RwSignal::new(std::collections::HashMap::new()),
-        outbox: RwSignal::new(vec![]),
+        sending: RwSignal::new(HashSet::new()),
+        outbox: RwSignal::new(drafts::load_outbox()),
         new_message: RwSignal::new(false),
         creating_channel: RwSignal::new(None),
         details: RwSignal::new(None),
@@ -253,6 +254,9 @@ pub fn App() -> impl IntoView {
         ops::call_activity::CHECK_INTERVAL,
     );
     Effect::new(move |_| c.drafts.with(drafts::save));
+    // Upload progress alone should not write to local storage.
+    let texts = Memo::new(move |_| c.outbox.with(|o| ops::Outgoing::saved_texts(o)));
+    Effect::new(move |_| texts.with(|list| drafts::save_outbox(list)));
     Effect::new(move |_| c.chat_order.with(order::save));
     Effect::new(move |_| c.hidden.with(hidden::save));
     Effect::new(move |_| c.kept.with(hidden::save_kept));

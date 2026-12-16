@@ -30,8 +30,8 @@ pub use chats::{
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
 pub use messages::{
-    Outgoing, ReplyTarget, attach_files, attached, cancel_file, delete, detach_file, drop_upload, edit, forward,
-    mark_unread, pin_message, remove_failed_file, retry_upload, send, send_files, start_reply, toggle_important,
+    Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit, forget_outgoing, forward,
+    has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send, start_reply, toggle_important,
     toggle_reaction, typing, upload_progress,
 };
 pub use people::{expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
@@ -59,9 +59,18 @@ pub fn failed(c: Ctx, what: &str, e: impl std::fmt::Display) {
     report(c, format!("{what}: {}", in_own_words(&e.to_string())));
 }
 
+/// Stored in place of a missing acknowledgement, translated when displayed.
+const DELIVERY_UNKNOWN: &str = "delivery unconfirmed";
+
 /// A failure the backend names with a known phrase (see `mostik_ipc::cmd`), in the words of the
 /// interface; any other as it came.
 pub fn in_own_words(why: &str) -> String {
+    if why == mostik_ipc::cmd::RECONNECTING {
+        return crate::i18n::tr().offline.to_owned();
+    }
+    if why == DELIVERY_UNKNOWN {
+        return crate::i18n::tr().delivery_unknown.to_owned();
+    }
     if why == mostik_ipc::cmd::MESSAGE_TOO_LONG {
         return crate::i18n::tr().message_too_long.to_owned();
     }

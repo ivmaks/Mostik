@@ -34,7 +34,7 @@ bytes = "1"
 futures-util = "0.3"
 imagesize = "0.13"
 # Custom emoji: still images are scaled down to 128 px and posted as PNG; a GIF goes as is, undecoded.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "windows-native", "apple-native"] }
 mime_guess = "2"
 mostik-core.workspace = true
@@ -76,6 +76,7 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["s
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+uuid.workspace = true
 # Catalogs signed in the tests, with keys made there.
 minisign = "0.10"
 

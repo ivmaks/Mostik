@@ -306,7 +306,7 @@ async fn live(state: &AppState) -> Result<Arc<Live>, String> {
         .await
         .clone()
         .filter(|l| !l.xiva.is_closed())
-        .ok_or_else(|| "No connection to Telemost, reconnecting…".to_owned())
+        .ok_or_else(|| mostik_ipc::cmd::RECONNECTING.to_owned())
 }
 
 /// How a message of a sending goes, as the web client sends them: the first as the user chose

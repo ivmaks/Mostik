@@ -367,6 +367,7 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
             author,
             mentioned,
             alert,
+            ..
         } = &ev
         {
             learn_mentions(&app, &shared, message, mentioned);

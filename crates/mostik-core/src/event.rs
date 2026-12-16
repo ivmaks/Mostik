@@ -42,6 +42,9 @@ pub enum LiveEvent {
     /// for the names of the people it mentions.
     Upsert {
         message: Box<Message>,
+        /// The sender's id for an outgoing message, when echoed to its author.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_id: Option<String>,
         author: Option<User>,
         mentioned: Vec<User>,
         /// How the sender wants the members told of it.
@@ -270,6 +273,7 @@ mod tests {
         let author = snapshot.users.first().cloned();
         let json = round_trip(LiveEvent::Upsert {
             message: Box::new(message),
+            payload_id: Some("payload".into()),
             author,
             mentioned: vec![],
             alert: Alert::Quiet,

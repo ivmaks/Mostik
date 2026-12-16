@@ -90,7 +90,7 @@ pub(super) fn Sidebar() -> impl IntoView {
                         <span class="sb-icon"><Icon icon=I::Send size=15/></span>
                         <span class="sb-name">{tr().drafts_and_sent}</span>
                         {move || {
-                            let n = c.drafts.with(super::drafts::listed);
+                            let n = super::drafts::listed(&c.snap.read(), &c.drafts.read(), &c.outbox.read());
                             (n > 0).then(|| view! { <span class="sb-draft-count"><Icon icon=I::Compose size=13/>{n}</span> })
                         }}
                     </button>

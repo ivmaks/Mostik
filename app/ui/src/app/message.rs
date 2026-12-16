@@ -926,6 +926,47 @@ fn menu_item(icon: I, label: &'static str) -> impl IntoView {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pending_row_tracks_its_id_through_updates_and_removals() {
+        Owner::new().with(|| {
+            let mut first: ops::Outgoing = serde_json::from_value(serde_json::json!({
+                "id": "a", "chat": "chat", "text": "first", "text_part": 0,
+                "attempts": 1, "ts": 1, "options": {}
+            }))
+            .unwrap();
+            let second = first.clone();
+            first.id = "before".into();
+            let outbox = RwSignal::new(vec![first, second.clone()]);
+            let row = outgoing_row(outbox, second.id.clone());
+            let rendered = Memo::new(move |count: Option<&usize>| {
+                row.track();
+                count.copied().unwrap_or(0) + 1
+            });
+            assert_eq!(rendered.get_untracked(), 1);
+            outbox.update(|o| o[0].failed = Some("offline".into()));
+            outbox.update(|o| {
+                o.remove(0);
+            });
+            assert_eq!(rendered.get_untracked(), 1);
+            assert_eq!(row.get_untracked(), Some(second));
+            outbox.update(|o| o[0].text = "remaining".into());
+            assert_eq!(rendered.get_untracked(), 2);
+            assert_eq!(row.get_untracked().unwrap().text, "remaining");
+            outbox.update(Vec::clear);
+            assert!(row.get_untracked().is_none());
+        });
+    }
+
+    #[test]
+    fn connection_failure_names_the_file_in_the_ui_language() {
+        assert_eq!(failure_reason(mostik_ipc::cmd::UPLOAD_OFFLINE), tr().upload_offline);
+        assert_eq!(failure_reason(mostik_ipc::cmd::RECONNECTING), tr().upload_offline);
+        assert_eq!(ops::in_own_words(mostik_ipc::cmd::RECONNECTING), tr().offline);
+        assert_eq!(failure_reason("session expired"), "session expired");
+        let why = format!("a: b.png: {}", mostik_ipc::cmd::UPLOAD_OFFLINE);
+        assert_eq!(failure_reason(&why), format!("a: b.png: {}", tr().upload_offline));
+    }
+
     fn message(text: &str, attachments: Vec<Attachment>, forwarded: Vec<Forwarded>) -> Message {
         Message {
             chat_id: ChatId("general".into()),
@@ -1001,7 +1042,7 @@ mod tests {
     }
 }
 
-/// The messages with files on their way in the open chat, or in its open thread for the thread
+/// Messages on their way in the open chat, or in its open thread for the thread
 /// pane, at the end of the feed: the sender, the text and each file with how far its upload has
 /// got, as the official client shows them. A click on the circle of a file cancels it; a message
 /// that failed says so, with "Retry" and "Remove".
@@ -1017,20 +1058,22 @@ pub(super) fn Outbox(#[prop(optional)] in_thread: bool) -> impl IntoView {
         c.outbox.with(|o| {
             o.iter()
                 .filter(|m| m.chat == chat && m.thread == thread)
-                .cloned()
+                .map(|m| m.id.clone())
                 .collect::<Vec<_>>()
         })
     });
-    move || {
-        here.get()
-            .into_iter()
-            .map(|m| view! { <OutgoingRow out=m/> })
-            .collect_view()
+    view! {
+        <For each=move || here.get() key=|id| id.clone() children=move |id| {
+            view! { <OutgoingRow id=id/> }
+        }/>
     }
 }
 
 /// Why a sending failed, in the interface's language where the backend's words are known.
 fn failure_reason(why: &str) -> String {
+    if matches!(why, mostik_ipc::cmd::UPLOAD_OFFLINE | mostik_ipc::cmd::RECONNECTING) {
+        return tr().upload_offline.to_owned();
+    }
     // Telemost refused the file itself (empty, or of a kind it does not take): a retry cannot help.
     if let Some(name) = why
         .strip_suffix(mostik_ipc::cmd::FILE_REFUSED)
@@ -1039,6 +1082,7 @@ fn failure_reason(why: &str) -> String {
         return tr().file_refused(name);
     }
     let known = [
+        (mostik_ipc::cmd::UPLOAD_OFFLINE, tr().upload_offline),
         (mostik_ipc::cmd::UPLOAD_STALLED, tr().upload_stalled),
         (mostik_ipc::cmd::DISK_FULL, tr().disk_full),
         (mostik_ipc::cmd::DISK_FILE_TOO_LARGE, tr().disk_file_too_large),
@@ -1052,14 +1096,41 @@ fn failure_reason(why: &str) -> String {
         .unwrap_or_else(|| ops::in_own_words(why))
 }
 
+/// A progress event for another row need not clone this one's text, reply or attachments.
+fn outgoing_row(outbox: RwSignal<Vec<ops::Outgoing>>, id: String) -> Memo<Option<ops::Outgoing>> {
+    Memo::new_owning(move |previous: Option<Option<ops::Outgoing>>| {
+        let previous = previous.flatten();
+        outbox.with(|rows| {
+            let current = rows.iter().find(|m| m.id == id);
+            if previous.as_ref() == current {
+                (previous, false)
+            } else {
+                (current.cloned(), true)
+            }
+        })
+    })
+}
+
 /// One [`ops::Outgoing`] message.
 #[component]
-fn OutgoingRow(out: ops::Outgoing) -> impl IntoView {
+fn OutgoingRow(id: String) -> impl IntoView {
     let c = ctx();
     let me = c.snap.with_untracked(|s| s.user(&s.me).cloned());
     let name = me.as_ref().map(|u| u.display_name.clone()).unwrap_or_default();
     let face = me.map(|u| view! { <Avatar user=u size=36/> });
-    let failed = out.failed.clone();
+    let row = outgoing_row(c.outbox, id);
+    view! {
+        <div class="msg outgoing">
+            <div class="msg-row">
+                <div class="msg-gutter">{face}</div>
+                {move || row.get().map(|out| outgoing_content(c, out, &name))}
+            </div>
+        </div>
+    }
+}
+
+fn outgoing_content(c: Ctx, out: ops::Outgoing, name: &str) -> impl IntoView + use<> {
+    let failed = out.failed;
     let status = match &failed {
         Some(_) => view! { <span class="out-status failed">{tr().not_sent}</span> }.into_any(),
         None => view! { <span class="out-status">{tr().sending}</span> }.into_any(),
@@ -1067,7 +1138,7 @@ fn OutgoingRow(out: ops::Outgoing) -> impl IntoView {
     let text = (!out.text.trim().is_empty()).then(|| {
         let who = c.snap.with_untracked(|s| s.mention_names());
         let me = c.snap.with_untracked(|s| s.me.clone());
-        let body = who.with(|who| render_text(&out.text, who, Me { id: &me.0, name: &name }, false));
+        let body = who.with(|who| render_text(&out.text, who, Me { id: &me.0, name }, false));
         view! { <div class="msg-text">{body}</div> }
     });
     let id = out.id.clone();
@@ -1133,19 +1204,14 @@ fn OutgoingRow(out: ops::Outgoing) -> impl IntoView {
         }
     });
     view! {
-        <div class="msg outgoing">
-            <div class="msg-row">
-                <div class="msg-gutter">{face}</div>
-                <div class="msg-content">
-                    <div class="msg-head">
-                        <span class="msg-author">{name.clone()}</span>
-                        {status}
-                    </div>
-                    {text}
-                    <div class="attachments">{files}</div>
-                    {actions}
-                </div>
+        <div class="msg-content">
+            <div class="msg-head">
+                <span class="msg-author">{name.to_owned()}</span>
+                {status}
             </div>
+            {text}
+            <div class="attachments">{files}</div>
+            {actions}
         </div>
     }
 }

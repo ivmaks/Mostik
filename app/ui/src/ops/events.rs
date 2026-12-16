@@ -56,6 +56,7 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             message,
             author,
             mentioned,
+            payload_id,
             ..
         } => {
             if !mentioned.is_empty() {
@@ -66,6 +67,10 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 let meeting = calls.get(&message.chat_id).and_then(|call| call.meeting());
                 with_call_length(*message, meeting)
             });
+            if let Some(payload) = payload_id {
+                let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
+                super::messages::acknowledge(c, &key, &payload);
+            }
             upsert(c, message, author)
         }
         LiveEvent::Deleted {

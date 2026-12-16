@@ -1,11 +1,15 @@
 //! Actions on messages: sending with mentions and replies, editing, deleting, reactions,
 //! marks, typing, "Mark unread", pins and forwarding.
 
+use std::collections::{HashSet, VecDeque};
+
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use mostik_core::*;
+use mostik_ipc::cmd::TextSend;
 
 use crate::app::Ctx;
+use crate::app::drafts::{self, DraftKey};
 use crate::bridge;
 use crate::i18n::tr;
 
@@ -70,36 +74,35 @@ impl ReplyTarget {
 pub fn start_reply(c: Ctx, msg: Message, quote: Option<String>) {
     c.editing.set(None);
     let quote = quote.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty());
-    let key = crate::app::drafts::DraftKey::field(msg.chat_id.clone(), msg.thread_parent);
-    crate::app::drafts::set_reply(c, &key, Some(ReplyTarget { msg, quote }));
+    let key = DraftKey::field(msg.chat_id.clone(), msg.thread_parent);
+    drafts::set_reply(c, &key, Some(ReplyTarget { msg, quote }));
 }
 
-/// Sends a text message, with `reply` a reply; a text longer than Telemost takes goes as several
-/// messages, the reply with the first of them. `field` is the text as the field held it (`//text`
-/// for a `/text` that goes as text).
-pub async fn send(
-    c: Ctx,
-    chat: ChatId,
-    text: String,
-    field: &str,
-    thread: Option<Timestamp>,
-    reply: Option<ReplyTarget>,
-    options: bridge::SendOptions,
-) -> Result<(), String> {
-    super::dates::to_recent_for(c, &chat, thread);
-    let text = with_mention_ids(c, &text);
+/// Send exactly one frozen part. Its echo may arrive before the command answers.
+async fn send_text(c: Ctx, out: &Outgoing, send: TextSend) -> Result<Message, String> {
+    let (chat, thread, options) = (&out.chat, out.thread, out.options);
+    let reply = &out.reply;
+    let Some(text) = out
+        .parts
+        .front()
+        .filter(|s| split::utf16_len(s) <= split::MESSAGE_LIMIT)
+    else {
+        return Err(mostik_ipc::cmd::MESSAGE_TOO_LONG.into());
+    };
     let me = c.snap.with_untracked(|s| s.me.clone());
     let reply_ref = reply.as_ref().map(|r| bridge::ReplyRef {
         ts: r.msg.ts,
         quote: r.quote.clone(),
     });
-    let mut unsent = None;
-    let mut messages = if c.live {
-        let sent = bridge::send_message(&chat.0, &text, thread, reply_ref, options).await?;
-        unsent = sent.unsent;
-        sent.messages
+    let mut message = if c.live {
+        bridge::send_message(send, &chat.0, text, thread, reply_ref, options)
+            .await?
+            .messages
+            .into_iter()
+            .next()
+            .ok_or(super::DELIVERY_UNKNOWN)?
     } else {
-        vec![Message {
+        Message {
             chat_id: chat.clone(),
             ts: now_mcs(),
             author: me,
@@ -116,63 +119,43 @@ pub async fn send(
             system: None,
             media: None,
             reads: None,
-        }]
-    };
-    if let (Some(r), Some(first)) = (&reply, messages.first_mut()) {
-        first.forwarded = vec![r.forwarded(c)];
-    }
-    for message in messages {
-        upsert(c, message, None);
-    }
-    match unsent {
-        Some(rest) => {
-            keep_unsent(c, &chat, thread, field, reply.as_ref(), &rest.text);
-            Err(tr().partly_sent(&super::in_own_words(&rest.why)))
         }
-        None => Ok(()),
+    };
+    if let Some(r) = reply {
+        message.forwarded = vec![r.forwarded(c)];
     }
+    Ok(message)
 }
 
-/// After a long text went only in part, its field keeps only the parts that did not go, and not the
-/// reply the first part carried: sending again does not repeat what went. Not if the user has
-/// changed the text meanwhile (the field no longer holds `field`, what it held when sent); a reply
-/// they picked meanwhile stays.
-fn keep_unsent(c: Ctx, chat: &ChatId, thread: Option<Timestamp>, field: &str, reply: Option<&ReplyTarget>, rest: &str) {
-    let key = crate::app::drafts::DraftKey::field(chat.clone(), thread);
-    let draft = crate::app::drafts::get(c, &key);
-    if with_mention_ids(c, draft.text.trim()) != with_mention_ids(c, field.trim()) {
-        return;
-    }
+fn named_text(c: Ctx, rest: &str) -> String {
     let (rest, named) = c.snap.with_untracked(|s| {
         s.mention_names()
             .with(|who| mostik_core::markup::ids_to_names(rest, who))
     });
-    // The rest goes as a text too: a `/` it starts with would make it a plugin's command.
-    let rest = super::plugins::escaped(&rest, |name| super::plugins::is_command(c, name));
     c.picked.update(|p| {
         for (name, id) in named {
             p.insert(name, UserId(id));
         }
     });
-    crate::app::drafts::set_text(c, &key, &rest, None);
-    if reply.is_some() && draft.reply.as_ref() == reply {
-        crate::app::drafts::set_reply(c, &key, None);
-    }
+    rest
 }
 
-/// Sends the files attached in `chat` (in the thread of `thread`) with a caption; not available in
-/// demo mode.
-/// A message with files on its way, shown in the feed at once, as the official client does: each
-/// file with how far its upload has got, and a click on it cancels it. On an error it stays, "not
-/// sent", with a retry. The sent messages take its place.
-#[derive(Clone, Debug, PartialEq)]
+/// One pending or failed send. Only text sends are saved across restarts.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outgoing {
-    /// The id of the sending for the backend: its progress and cancels name it.
+    /// Stable across retries. Identifies text parts, upload progress and cancellations.
     pub id: String,
     pub chat: ChatId,
     pub thread: Option<Timestamp>,
     pub text: String,
+    #[serde(skip)]
     pub files: Vec<OutFile>,
+    /// First unsent text part. None for the upload stage, including its captions.
+    text_part: Option<u32>,
+    /// Exact wire parts remaining. Display text may have different separators and mentions.
+    #[serde(default)]
+    parts: VecDeque<String>,
+    reply: Option<ReplyTarget>,
     /// Why it was not sent.
     pub failed: Option<String>,
     /// Tries so far: a retry that fails as the one before shows that it did try.
@@ -199,51 +182,219 @@ impl OutFile {
     }
 }
 
-/// Sends the files attached to the field of `chat` (or of its thread of `thread`) with `text` as
-/// an [`Outgoing`] message: the field gives them up at once and the feed shows the message while
-/// the files go.
-pub fn send_files(
-    c: Ctx,
-    chat: ChatId,
-    text: String,
-    thread: Option<Timestamp>,
-    options: bridge::SendOptions,
-) -> Result<(), String> {
-    if !c.live {
-        return Err(tr().only_in_app_files.into());
-    }
+/// Take the files now, including when a text reply must go first. A file attached while
+/// waiting for that reply belongs to the next message.
+pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft: drafts::Draft) {
     super::dates::to_recent_for(c, &chat, thread);
-    let files = attached(c, &chat, thread);
-    c.pending_files.update(|all| {
-        all.remove(&(chat.clone(), thread));
+    let files = c
+        .pending_files
+        .try_update(|all| all.remove(&(chat.clone(), thread)))
+        .flatten()
+        .unwrap_or_default();
+    let text_first = files.is_empty() || draft.reply.is_some();
+    let retry = draft.retry.filter(|_| files.is_empty());
+    let drafts::TextRetry {
+        send: TextSend { id, part },
+        parts,
+    } = retry.unwrap_or_else(|| drafts::TextRetry {
+        send: TextSend {
+            id: format!("up-{:x}", super::random_u64()),
+            part: 0,
+        },
+        parts: VecDeque::new(),
     });
-    let id = format!("up-{:x}", super::random_u64());
-    c.outbox.update(|o| {
-        o.push(Outgoing {
-            id: id.clone(),
-            chat,
-            thread,
-            text,
-            files: files
-                .into_iter()
-                .map(|file| OutFile {
-                    file,
-                    sent: 0,
-                    cancelled: false,
-                })
-                .collect(),
-            failed: None,
-            attempts: 1,
-            ts: super::now_mcs(),
-            options,
-        })
-    });
-    run_upload(c, id);
-    Ok(())
+    let out = Outgoing {
+        id,
+        text_part: text_first.then_some(part),
+        parts,
+        chat,
+        thread,
+        text,
+        files: files
+            .into_iter()
+            .map(|file| OutFile {
+                file,
+                sent: 0,
+                cancelled: false,
+            })
+            .collect(),
+        reply: draft.reply,
+        failed: None,
+        attempts: 1,
+        ts: super::now_mcs(),
+        options: draft.options,
+    };
+    start_send(c, out);
 }
 
-/// Uploads and sends [`Outgoing`] message `id`: its files that are not cancelled, with its text.
-fn run_upload(c: Ctx, id: String) {
+/// Show each text immediately. Only one worker sends text in each chat or thread.
+fn enqueue_text(outbox: &mut Vec<Outgoing>, sending: &mut HashSet<DraftKey>, out: Outgoing) -> Option<DraftKey> {
+    let key = out.key();
+    outbox.push(out);
+    sending.insert(key.clone()).then_some(key)
+}
+
+fn next_text(outbox: &[Outgoing], key: &DraftKey) -> Option<(Outgoing, TextSend)> {
+    outbox
+        .iter()
+        .filter(|m| m.failed.is_none() && m.key() == *key)
+        .find_map(|m| m.text_send().map(|send| (m.clone(), send)))
+}
+
+fn start_send(c: Ctx, mut out: Outgoing) {
+    // Uploads can take minutes. Keep their rows in the outbox without claiming a text worker.
+    if out.text_part.is_none() {
+        let id = out.id.clone();
+        c.outbox.update(|o| o.push(out));
+        spawn_local(upload(c, id));
+        return;
+    }
+    out.prepare_parts(
+        |text| with_mention_ids(c, text),
+        || c.snap.with_untracked(Snapshot::mention_names),
+    );
+    let Some(key) = enqueue_text(&mut c.outbox.write(), &mut c.sending.write(), out) else {
+        return;
+    };
+    spawn_local(async move {
+        while let Some((out, send)) = c.outbox.with_untracked(|o| next_text(o, &key)) {
+            let payload = send.payload(0);
+            let result = send_text(c, &out, send).await;
+            // An echo may already have confirmed this part while we waited.
+            if !c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(&key, &payload))) {
+                continue;
+            }
+            match result {
+                Ok(message) => {
+                    acknowledge(c, &key, &payload);
+                    upsert(c, message, None);
+                }
+                Err(why) => fail_text(c, &key, &out, why),
+            }
+        }
+        c.sending.update(|busy| {
+            busy.remove(&key);
+        });
+    });
+}
+
+fn fail_text(c: Ctx, key: &DraftKey, out: &Outgoing, why: String) {
+    if out.can_restore(&drafts::get(c, key), has_attachments(c, &out.chat, out.thread)) {
+        let Some(pending) = c.outbox.try_update(|o| take_pending(o, &out.id)).flatten() else {
+            return;
+        };
+        let text = escaped_text(c, &pending.text);
+        let reason = super::in_own_words(&why);
+        let reason = if pending.options.follows {
+            tr().partly_sent(&reason)
+        } else {
+            reason
+        };
+        report_unsent(c, &out.chat, Some(&reason));
+        c.drafts.update(|all| {
+            all.insert(key.clone(), pending.into_draft(text));
+        });
+    } else {
+        report_unsent(c, &out.chat, None);
+        c.outbox.update(|o| {
+            if let Some(m) = o.iter_mut().find(|m| m.id == out.id) {
+                m.failed = Some(why);
+            }
+        });
+    }
+}
+
+fn escaped_text(c: Ctx, text: &str) -> String {
+    super::plugins::escaped(text, |name| super::plugins::is_command(c, name))
+}
+
+/// The first of the command answer and the author's echo confirms a part. A late echo
+/// after a timeout may also confirm an unchanged retry in the composer.
+pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
+    if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(key, payload))) {
+        let upload_id = c
+            .outbox
+            .try_update(|o| confirm_pending(o, key, payload, |s| named_text(c, s)))
+            .flatten();
+        if let Some(id) = upload_id {
+            spawn_local(upload(c, id));
+        }
+    } else if c
+        .drafts
+        .with_untracked(|all| all.get(key).is_some_and(|d| d.retry.is_some()))
+    {
+        c.drafts
+            .update(|all| confirm_restored(all, key, payload, |s| escaped_text(c, &named_text(c, s))));
+    }
+}
+
+/// Hand off the files exactly once, when the final part of a pending reply is confirmed.
+/// A late echo for a failed send leaves its files for an explicit retry.
+fn confirm_pending(
+    outbox: &mut Vec<Outgoing>,
+    key: &DraftKey,
+    payload: &str,
+    display: impl FnOnce(&str) -> String,
+) -> Option<String> {
+    let i = outbox.iter().position(|m| m.matches(key, payload))?;
+    let out = &mut outbox[i];
+    out.parts.pop_front();
+    if out.parts.is_empty() && out.files.is_empty() {
+        outbox.remove(i);
+        return None;
+    }
+    out.reply = None;
+    out.options.follows = true;
+    if out.parts.is_empty() {
+        out.text_part = None;
+        out.text.clear();
+        return out.failed.is_none().then(|| out.id.clone());
+    }
+    out.text_part = out.text_part.map(|n| n + 1);
+    out.text = display(&out.parts.make_contiguous().join("\n"));
+    None
+}
+
+fn confirm_restored(all: &mut drafts::Drafts, key: &DraftKey, payload: &str, display: impl FnOnce(&str) -> String) {
+    let Some(draft) = all.get_mut(key) else { return };
+    let Some(retry) = draft.retry.as_mut().filter(|r| r.send.payload(0) == payload) else {
+        return;
+    };
+    retry.parts.pop_front();
+    if retry.parts.is_empty() {
+        all.remove(key);
+        return;
+    }
+    retry.send.part += 1;
+    draft.reply = None;
+    draft.options.follows = true;
+    draft.caret = None;
+    draft.text = display(&retry.parts.make_contiguous().join("\n"));
+}
+
+fn take_pending(outbox: &mut Vec<Outgoing>, id: &str) -> Option<Outgoing> {
+    let i = outbox.iter().position(|m| m.id == id && m.failed.is_none())?;
+    Some(outbox.remove(i))
+}
+
+fn failure_toast(snapshot: &Snapshot, chat: &ChatId, reason: Option<&str>) -> String {
+    let title = snapshot
+        .chat(chat)
+        .map(|ch| crate::app::display_title(snapshot, ch))
+        .unwrap_or_else(|| chat.0.clone());
+    let message = tr().not_sent_to(&title);
+    match reason {
+        Some(why) => format!("{message}: {why}"),
+        None => message,
+    }
+}
+
+fn report_unsent(c: Ctx, chat: &ChatId, reason: Option<&str>) {
+    super::report(c, c.snap.with_untracked(|s| failure_toast(s, chat, reason)));
+}
+
+/// Send just the files that have not been cancelled.
+async fn upload(c: Ctx, id: String) {
     let Some(out) = c.outbox.with_untracked(|o| o.iter().find(|m| m.id == id).cloned()) else {
         return;
     };
@@ -254,61 +405,190 @@ fn run_upload(c: Ctx, id: String) {
         .map(|f| f.file.path.clone())
         .collect();
     let text = with_mention_ids(c, &out.text);
-    spawn_local(async move {
-        match bridge::send_files(&out.chat.0, out.thread, paths, &text, Some(&id), out.options).await {
-            Ok(sent) => {
-                // A file cancelled before a retry was not asked for again: the pasted bytes the
-                // app kept for it go here.
-                let cancelled: Vec<String> = c.outbox.with_untracked(|o| {
-                    o.iter()
-                        .filter(|m| m.id == id)
-                        .flat_map(|m| m.files.iter().filter(|f| f.cancelled).map(|f| f.file.path.clone()))
-                        .collect()
-                });
-                c.outbox.update(|o| o.retain(|m| m.id != id));
-                for m in sent {
-                    upsert(c, m, None);
+    let (chat, thread, options) = (out.chat, out.thread, out.options);
+    let result = bridge::send_files(&chat.0, thread, paths, &text, Some(&id), options).await;
+    if !c.outbox.with_untracked(|o| o.iter().any(|m| m.id == id)) {
+        return;
+    }
+    let failure = match result {
+        Ok(sent) => {
+            for message in sent.messages {
+                upsert(c, message, None);
+            }
+            sent.unsent
+                .map(|rest| (rest.why, Some((named_text(c, &rest.text), sent.sent_paths))))
+        }
+        Err(why) => Some((why, None)),
+    };
+    if let Some((why, rest)) = failure {
+        c.outbox.update(|o| {
+            if let Some(m) = o.iter_mut().find(|m| m.id == id) {
+                if let Some((text, paths)) = rest {
+                    m.keep_remaining(text, &paths);
                 }
-                for path in cancelled {
-                    if let Err(e) = bridge::forget_file(&path).await {
-                        leptos::logging::warn!("forget_file: {e}");
-                    }
+                m.failed = Some(why);
+            }
+        });
+        report_unsent(c, &chat, None);
+    } else {
+        // A file cancelled before a retry was not asked for again.
+        c.outbox.update(|o| {
+            if let Some(sent) = take_pending(o, &id) {
+                for f in sent.files.into_iter().filter(|f| f.cancelled) {
+                    forget_pasted(c, f.file.path);
                 }
             }
-            Err(e) => c.outbox.update(|o| {
-                if let Some(m) = o.iter_mut().find(|m| m.id == id) {
-                    m.failed = Some(e);
-                }
-            }),
-        }
-    });
+        });
+    }
 }
 
-/// "Retry" on a message that was not sent: what has not gone goes again, its files from the start.
-pub fn retry_upload(c: Ctx, id: &str) {
-    c.outbox.update(|o| {
-        if let Some(m) = o.iter_mut().find(|m| m.id == id) {
-            m.failed = None;
-            m.attempts += 1;
-            for f in &mut m.files {
-                f.sent = 0;
-            }
+impl Outgoing {
+    /// Freeze mention ids and split once, before the first push. Older saved drafts have no parts.
+    fn prepare_parts(&mut self, wire: impl FnOnce(&str) -> String, names: impl FnOnce() -> markup::MentionNames) {
+        if !self.parts.is_empty() {
+            return;
         }
-    });
-    run_upload(c, id.to_owned());
+        let text = wire(&self.text);
+        let len = split::utf16_len(&text);
+        if len <= split::MESSAGE_LIMIT {
+            self.parts.push_back(text);
+        } else if len <= split::TEXT_MAX {
+            self.parts = names().with(|who| split::split_long(&text, split::MESSAGE_LIMIT, who).into());
+        }
+    }
+
+    fn key(&self) -> DraftKey {
+        DraftKey::field(self.chat.clone(), self.thread)
+    }
+
+    fn matches(&self, key: &DraftKey, payload: &str) -> bool {
+        self.key() == *key && self.text_send().is_some_and(|send| send.payload(0) == payload)
+    }
+
+    fn text_send(&self) -> Option<TextSend> {
+        self.text_part.map(|part| TextSend {
+            id: self.id.clone(),
+            part,
+        })
+    }
+
+    fn into_draft(self, text: String) -> drafts::Draft {
+        drafts::Draft {
+            text,
+            retry: self.text_send().map(|send| drafts::TextRetry {
+                send,
+                parts: self.parts,
+            }),
+            options: self.options,
+            reply: self.reply,
+            caret: None,
+        }
+    }
+
+    pub fn saved_texts(outbox: &[Self]) -> Vec<Self> {
+        outbox
+            .iter()
+            .filter(|m| m.text_part.is_some() && m.files.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// The app may have closed before delivery was confirmed. Never resend automatically.
+    pub fn recover(&mut self) {
+        if self.failed.is_none() {
+            self.failed = Some(super::DELIVERY_UNKNOWN.into());
+        }
+    }
+
+    fn can_restore(&self, draft: &drafts::Draft, has_files: bool) -> bool {
+        self.attempts == 1 && self.files.is_empty() && draft.is_empty() && !has_files
+    }
+
+    fn keep_remaining(&mut self, text: String, sent_paths: &[String]) {
+        self.text = text;
+        self.files.retain(|f| !sent_paths.contains(&f.file.path));
+        self.options.follows = true;
+    }
+
+    pub fn draft_preview(&self) -> Option<String> {
+        self.failed.as_ref()?;
+        let files = self
+            .files
+            .iter()
+            .filter(|f| !f.cancelled)
+            .map(|f| plain_file_name(&f.file.name));
+        Some(
+            std::iter::once(self.text.clone())
+                .filter(|t| !t.is_empty())
+                .chain(files)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        )
+    }
+}
+
+/// A second press cannot start another attempt while one is already running.
+fn take_failed(outbox: &mut Vec<Outgoing>, id: &str) -> Option<Outgoing> {
+    let i = outbox.iter().position(|m| m.id == id && m.failed.is_some())?;
+    Some(outbox.remove(i))
+}
+
+pub fn retry_upload(c: Ctx, id: &str) {
+    if let Some(mut out) = c.outbox.try_update(|o| take_failed(o, id)).flatten() {
+        out.failed = None;
+        out.attempts += 1;
+        for f in &mut out.files {
+            f.sent = 0;
+        }
+        start_send(c, out);
+    }
 }
 
 /// "Remove" on a message that was not sent: it goes, and so do the pasted files it kept.
 pub fn drop_upload(c: Ctx, id: &str) {
-    let gone = c.outbox.with_untracked(|o| o.iter().find(|m| m.id == id).cloned());
-    c.outbox.update(|o| o.retain(|m| m.id != id));
-    for f in gone.into_iter().flat_map(|m| m.files) {
-        spawn_local(async move {
-            if let Err(e) = bridge::forget_file(&f.file.path).await {
-                leptos::logging::warn!("forget_file: {e}");
-            }
-        });
+    if let Some(gone) = c.outbox.try_update(|o| take_failed(o, id)).flatten() {
+        discard(c, gone);
     }
+}
+
+fn discard(c: Ctx, gone: Outgoing) {
+    if gone.text_part.is_some() && gone.files.is_empty() {
+        return;
+    }
+    for f in gone.files {
+        forget_pasted(c, f.file.path);
+    }
+    spawn_local(async move {
+        if let Err(e) = bridge::cancel_upload(&gone.id, None).await {
+            leptos::logging::warn!("cancel_upload: {e}");
+        }
+    });
+}
+
+/// Drop sends to vanished destinations, including their saved copies. A reply
+/// outside a deleted thread keeps its own text but loses the deleted quotation.
+pub fn forget_outgoing(c: Ctx, gone: impl Fn(&ChatId, Option<Timestamp>) -> bool) {
+    if c.outbox.with_untracked(Vec::is_empty) {
+        return;
+    }
+    let removed = prune_outbox(&mut c.outbox.write(), gone);
+    for out in removed {
+        discard(c, out);
+    }
+}
+
+fn prune_outbox(outbox: &mut Vec<Outgoing>, gone: impl Fn(&ChatId, Option<Timestamp>) -> bool) -> Vec<Outgoing> {
+    outbox
+        .extract_if(.., |out| {
+            if gone(&out.chat, out.thread) {
+                return true;
+            }
+            if out.reply.as_ref().is_some_and(|r| gone(&r.msg.chat_id, Some(r.msg.ts))) {
+                out.reply = None;
+            }
+            false
+        })
+        .collect()
 }
 
 /// "×" on a file of a message that was not sent: the retry goes without it, as a file Telemost
@@ -338,7 +618,7 @@ pub fn cancel_file(c: Ctx, id: &str, path: &str) {
     });
     let (id, path) = (id.to_owned(), path.to_owned());
     spawn_local(async move {
-        if let Err(e) = bridge::cancel_upload(&id, &path).await {
+        if let Err(e) = bridge::cancel_upload(&id, Some(&path)).await {
             leptos::logging::warn!("cancel_upload: {e}");
         }
     });
@@ -427,10 +707,10 @@ fn forget_pasted(c: Ctx, path: String) {
     }
 }
 
-/// Files attached to the message being written in `chat` (in the thread of `thread`), untracked.
-pub fn attached(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> Vec<bridge::PendingFile> {
+/// Whether the field has files, without cloning every attachment on submit.
+pub fn has_attachments(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool {
     c.pending_files
-        .with_untracked(|all| all.get(&(chat.clone(), thread)).cloned().unwrap_or_default())
+        .with_untracked(|all| all.get(&(chat.clone(), thread)).is_some_and(|files| !files.is_empty()))
 }
 
 /// Replaces the text of `m`. The new text goes over the message as it is now: `m` is the copy
@@ -660,6 +940,7 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    use super::super::session::gone_at_startup;
     use super::*;
 
     fn file(path: &str, size: u64, modified: u64) -> bridge::PendingFile {
@@ -670,6 +951,427 @@ mod tests {
             image: true,
             modified: Some(modified),
         }
+    }
+
+    fn outgoing() -> Outgoing {
+        Outgoing {
+            id: "one".into(),
+            text_part: Some(0),
+            parts: ["same".into()].into(),
+            chat: ChatId("c".into()),
+            thread: Some(5),
+            text: "same".into(),
+            files: vec![],
+            reply: None,
+            failed: None,
+            attempts: 1,
+            ts: 1,
+            options: bridge::SendOptions::default(),
+        }
+    }
+
+    #[test]
+    fn one_text_worker_per_place_keeps_parts_in_order_and_retries_at_the_end() {
+        let mut first = outgoing();
+        first.parts = ["first".into(), "tail".into()].into();
+        let mut rows = Vec::new();
+        let mut busy = HashSet::new();
+        let key = enqueue_text(&mut rows, &mut busy, first).unwrap();
+        let mut second = outgoing();
+        second.id = "two".into();
+        assert_eq!(enqueue_text(&mut rows, &mut busy, second), None);
+        let mut chat = outgoing();
+        chat.thread = None;
+        chat.id = "three".into();
+        let other = enqueue_text(&mut rows, &mut busy, chat).unwrap();
+        let mut elsewhere = outgoing();
+        elsewhere.chat = ChatId("different".into());
+        elsewhere.id = "four".into();
+        let elsewhere = enqueue_text(&mut rows, &mut busy, elsewhere).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(next_text(&rows, &other).unwrap().1.id, "three");
+        assert_eq!(next_text(&rows, &elsewhere).unwrap().1.id, "four");
+        let (_, send) = next_text(&rows, &key).unwrap();
+        assert_eq!(send.id, "one");
+        assert_eq!(send.part, 0);
+        assert_eq!(confirm_pending(&mut rows, &key, &send.payload(0), str::to_owned), None);
+        let (_, tail) = next_text(&rows, &key).unwrap();
+        assert_eq!(tail.id, "one");
+        assert_eq!(tail.part, 1);
+        rows[0].failed = Some("offline".into());
+        assert_eq!(next_text(&rows, &key).unwrap().1.id, "two");
+        let mut retry = take_failed(&mut rows, "one").unwrap();
+        retry.failed = None;
+        assert_eq!(enqueue_text(&mut rows, &mut busy, retry), None);
+        assert_eq!(next_text(&rows, &key).unwrap().1.id, "two");
+        take_pending(&mut rows, "two").unwrap();
+        assert_eq!(next_text(&rows, &key).unwrap().1, tail);
+        take_pending(&mut rows, "one").unwrap();
+        assert!(next_text(&rows, &key).is_none());
+        busy.remove(&key);
+        assert!(busy.contains(&other) && busy.contains(&elsewhere));
+        assert_eq!(enqueue_text(&mut rows, &mut busy, outgoing()), Some(key));
+    }
+
+    fn video() -> OutFile {
+        OutFile {
+            file: bridge::PendingFile {
+                image: false,
+                ..file("video.mp4", 500_000_000, 0)
+            },
+            sent: 1,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn a_running_upload_does_not_hold_up_text_in_its_chat_or_thread() {
+        for thread in [None, Some(5)] {
+            let mut upload = outgoing();
+            upload.thread = thread;
+            upload.text_part = None;
+            upload.parts.clear();
+            upload.files.push(video());
+            let mut rows = vec![upload.clone()];
+            let mut text = outgoing();
+            text.id = "two".into();
+            text.thread = thread;
+            let key = enqueue_text(&mut rows, &mut HashSet::new(), text).unwrap();
+            let (_, send) = next_text(&rows, &key).unwrap();
+            assert_eq!(send.id, "two");
+            assert_eq!(confirm_pending(&mut rows, &key, &send.payload(0), str::to_owned), None);
+            assert!(next_text(&rows, &key).is_none());
+            assert_eq!(rows, [upload]);
+        }
+    }
+
+    #[test]
+    fn reply_hands_off_files_once_and_releases_the_next_text() {
+        let mut reply = outgoing();
+        reply.parts = ["reply".into(), "tail".into()].into();
+        reply.files.push(video());
+        let key = reply.key();
+        let send = reply.text_send().unwrap();
+        let mut second = outgoing();
+        second.id = "two".into();
+        let mut rows = vec![reply, second];
+        assert_eq!(confirm_pending(&mut rows, &key, &send.payload(0), str::to_owned), None);
+        assert_eq!(next_text(&rows, &key).unwrap().1.id, "one");
+        let mut timed_out = rows.clone();
+        let last = send.payload(1);
+        assert_eq!(
+            confirm_pending(&mut rows, &key, &last, str::to_owned).as_deref(),
+            Some("one")
+        );
+        assert_eq!(confirm_pending(&mut rows, &key, &last, str::to_owned), None);
+        assert!(rows[0].text.is_empty() && rows[0].text_part.is_none() && rows[0].options.follows);
+        assert_eq!(rows[0].files, [video()]);
+        assert_eq!(next_text(&rows, &key).unwrap().1.id, "two");
+
+        timed_out[0].failed = Some("timeout".into());
+        assert_eq!(confirm_pending(&mut timed_out, &key, &last, str::to_owned), None);
+        let retry = take_failed(&mut timed_out, "one").unwrap();
+        assert!(retry.text_part.is_none() && retry.text.is_empty());
+        assert_eq!(retry.files, [video()]);
+    }
+
+    #[test]
+    fn retry_after_a_blank_line_keeps_exact_payloads_through_restart_and_restore() {
+        let mut out = outgoing();
+        out.parts.clear();
+        let b = "b".repeat(3000);
+        out.text = format!(
+            "{}\n\n{b}\n\n{}\n{}\n{}",
+            "a".repeat(3200),
+            "c".repeat(500),
+            "d".repeat(500),
+            "e".repeat(2200)
+        );
+        out.prepare_parts(str::to_owned, Default::default);
+        let original = out.parts.clone();
+        assert_eq!(original[1], b);
+        let key = out.key();
+        let send = out.text_send().unwrap();
+        let mut rows = vec![out];
+        confirm_pending(&mut rows, &key, &send.payload(0), str::to_owned);
+        // Joining for display loses a blank line and would move the next split.
+        let again = split::split_long(&rows[0].text, split::MESSAGE_LIMIT, &Default::default());
+        assert_ne!(again[0], b);
+        let mut saved: Vec<Outgoing> =
+            serde_json::from_str(&serde_json::to_string(&Outgoing::saved_texts(&rows)).unwrap()).unwrap();
+        let mut remaining = saved.remove(0);
+        remaining.recover();
+        remaining.prepare_parts(|_| panic!("retry re-resolved mentions"), || panic!("retry split text"));
+        let shown = remaining.text.clone();
+        let draft = remaining.into_draft(shown);
+        let loaded: drafts::Draft = serde_json::from_str(&serde_json::to_string(&draft).unwrap()).unwrap();
+        let retry = loaded.retry.unwrap();
+        assert_eq!(retry.parts.len(), original.len() - 1);
+        for (i, part) in retry.parts.iter().enumerate() {
+            assert_eq!(part, &original[i + 1]);
+            assert_eq!(retry.send.payload(i), send.payload(i + 1));
+        }
+    }
+
+    #[test]
+    fn splitting_a_send_preserves_the_total_limit() {
+        let mut out = outgoing();
+        out.parts.clear();
+        out.prepare_parts(|_| "a".repeat(split::TEXT_MAX + 1), Default::default);
+        assert!(out.parts.is_empty());
+    }
+
+    #[test]
+    fn echo_before_answer_confirms_only_the_matching_part_once() {
+        let mut out = outgoing();
+        out.parts = ["first".into(), "second".into()].into();
+        let key = out.key();
+        let send = out.text_send().unwrap();
+        let mut other = outgoing();
+        other.id = "other".into();
+        let mut rows = vec![out.clone(), other.clone()];
+        confirm_pending(
+            &mut rows,
+            &DraftKey::Chat(out.chat.clone()),
+            &send.payload(0),
+            str::to_owned,
+        );
+        confirm_pending(&mut rows, &key, &send.payload(1), str::to_owned);
+        assert_eq!(rows[0], out);
+        for _ in 0..2 {
+            confirm_pending(&mut rows, &key, &send.payload(0), str::to_owned);
+            assert_eq!(rows[0].text, "second");
+            assert!(!rows.iter().any(|m| m.matches(&key, &send.payload(0))));
+        }
+        confirm_pending(&mut rows, &key, &send.payload(1), str::to_owned);
+        assert_eq!(rows, [other]);
+    }
+
+    #[test]
+    fn late_echo_after_timeout_updates_only_an_unchanged_retry() {
+        let mut out = outgoing();
+        out.parts = ["first".into(), "second".into()].into();
+        let key = out.key();
+        let send = out.text_send().unwrap();
+        let mut drafts = drafts::Drafts::from([(key.clone(), out.into_draft("first\nsecond".into()))]);
+        confirm_restored(&mut drafts, &key, &send.payload(0), str::to_owned);
+        assert_eq!(drafts[&key].text, "second");
+        let mut edited = drafts.clone();
+        edited.insert(
+            key.clone(),
+            drafts::Draft {
+                text: "new".into(),
+                ..Default::default()
+            },
+        );
+        confirm_restored(&mut edited, &key, &send.payload(1), str::to_owned);
+        assert_eq!(edited[&key].text, "new");
+        confirm_restored(&mut drafts, &key, &send.payload(1), str::to_owned);
+        assert!(drafts.is_empty());
+    }
+
+    #[test]
+    fn forgotten_chats_and_threads_leave_no_saved_text_or_quoted_copy() {
+        let mut thread = outgoing();
+        thread.failed = Some("offline".into());
+        let mut reply = thread.clone();
+        reply.thread = None;
+        reply.id = "reply".into();
+        let mut msg = mostik_core::mock::demo(1_794_300_000_000_000).messages.remove(0);
+        msg.chat_id = thread.chat.clone();
+        msg.ts = 5;
+        reply.reply = Some(ReplyTarget { msg, quote: None });
+        let mut other = thread.clone();
+        other.id = "other".into();
+        other.chat = ChatId("known".into());
+        let mut rows = vec![thread.clone(), reply, other.clone()];
+        assert_eq!(
+            prune_outbox(&mut rows, |id, parent| *id == thread.chat && parent == Some(5)),
+            [thread.clone()]
+        );
+        assert!(rows[0].reply.is_none());
+        assert_eq!(rows[0].text, "same");
+        rows.push(thread.clone());
+        let mut boot = rows.clone();
+        assert_eq!(prune_outbox(&mut rows, |id, _| *id == thread.chat).len(), 2);
+        let known = HashSet::from([&other.chat]);
+        prune_outbox(&mut boot, |id, _| gone_at_startup(id, &known));
+        assert_eq!(boot, rows);
+        assert_eq!(Outgoing::saved_texts(&rows), [other]);
+    }
+
+    #[test]
+    fn startup_preserves_personal_drafts_and_failed_texts_missing_from_history() {
+        let group = ChatId("0/0/known".into());
+        let known = HashSet::from([&group]);
+        let gone = |id: &ChatId| gone_at_startup(id, &known);
+        let mut drafts = drafts::Drafts::new();
+        let mut rows = Vec::new();
+        for id in ["me_peer", "me_me", "0/0/known", "0/0/left", "1/2/left"] {
+            let mut out = outgoing();
+            out.id = id.into();
+            out.chat = ChatId(id.into());
+            out.thread = None;
+            out.failed = Some("offline".into());
+            drafts.insert(out.key(), out.clone().into_draft("new text".into()));
+            rows.push(out);
+        }
+        drafts.retain(|k, _| !gone(k.chat()));
+        prune_outbox(&mut rows, |id, _| gone(id));
+        let saved = Outgoing::saved_texts(&rows);
+        assert_eq!(
+            saved.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["me_peer", "me_me", "0/0/known"]
+        );
+        assert_eq!(drafts.len(), saved.len());
+        for out in saved {
+            assert_eq!(drafts[&out.key()].text, "new text");
+        }
+        // Explicit removal is independent of the startup list.
+        assert_eq!(prune_outbox(&mut rows, |id, _| id.0 == "me_peer").len(), 1);
+    }
+
+    #[test]
+    fn concurrent_text_answers_remove_only_their_own_pending_row() {
+        let first = outgoing();
+        let mut second = first.clone();
+        second.id = "two".into();
+        let mut pending = vec![first.clone(), second.clone()];
+        assert_eq!(take_pending(&mut pending, "two"), Some(second));
+        assert_eq!(take_pending(&mut pending, "two"), None);
+        assert_eq!(pending, std::slice::from_ref(&first));
+        assert_eq!(take_pending(&mut pending, "one"), Some(first));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn recovery_keeps_failed_and_interrupted_texts_separate_from_files() {
+        let mut failed = outgoing();
+        failed.failed = Some("offline".into());
+        failed.options.important = true;
+        failed.reply = Some(ReplyTarget {
+            msg: mostik_core::mock::demo(1_794_300_000_000_000).messages.remove(0),
+            quote: Some("quote".into()),
+        });
+        let mut pending = outgoing();
+        pending.id = "two".into();
+        let mut with_files = failed.clone();
+        with_files.files.push(OutFile {
+            file: file("a", 1, 0),
+            sent: 0,
+            cancelled: false,
+        });
+        let mut caption = failed.clone();
+        caption.text_part = None;
+        let saved = Outgoing::saved_texts(&[failed.clone(), pending, with_files, caption]);
+        let mut loaded: Vec<Outgoing> = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        for message in &mut loaded {
+            message.recover();
+        }
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], failed);
+        assert_eq!(loaded[1].failed.as_deref(), Some(super::super::DELIVERY_UNKNOWN));
+        assert_eq!(take_failed(&mut loaded, "two").unwrap().text_send().unwrap().id, "two");
+    }
+
+    #[test]
+    fn restored_text_keeps_its_options_reply_and_retry_position() {
+        let mut out = outgoing();
+        out.options.important = true;
+        out.options.silent = true;
+        out.reply = Some(ReplyTarget {
+            msg: mostik_core::mock::demo(1_794_300_000_000_000).messages.remove(0),
+            quote: None,
+        });
+        let draft = out.clone().into_draft(out.text.clone());
+        assert_eq!(draft.options, out.options);
+        assert_eq!(draft.reply, out.reply);
+        assert_eq!(draft.retry.map(|r| r.send), out.text_send());
+        out.parts = ["first", "second", "rest", "last"].map(str::to_owned).into();
+        let key = out.key();
+        let send = out.text_send().unwrap();
+        let mut rows = vec![out];
+        for i in 0..3 {
+            confirm_pending(&mut rows, &key, &send.payload(i), str::to_owned);
+        }
+        assert_eq!(rows[0].text, "last");
+        let draft = rows.remove(0).into_draft("last".into());
+        assert!(draft.reply.is_none() && draft.options.follows);
+        assert_eq!(
+            draft.retry.map(|r| r.send),
+            Some(TextSend {
+                id: "one".into(),
+                part: 3
+            })
+        );
+    }
+
+    #[test]
+    fn drafts_count_and_failure_toast_use_the_destination_chat() {
+        let s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let chat = &s.chats[0];
+        let mut out = outgoing();
+        out.chat = chat.id.clone();
+        let notice = failure_toast(&s, &out.chat, Some("offline"));
+        assert!(notice.contains(&crate::app::display_title(&s, chat)) && notice.contains("offline"));
+        let mut list = drafts::Drafts::new();
+        assert_eq!(drafts::listed(&s, &list, std::slice::from_ref(&out)), 0);
+        out.failed = Some("offline".into());
+        let draft = drafts::Draft {
+            text: "draft".into(),
+            ..drafts::Draft::default()
+        };
+        list.insert(DraftKey::Chat(out.chat.clone()), draft.clone());
+        assert_eq!(drafts::listed(&s, &list, std::slice::from_ref(&out)), 2);
+        out.chat = ChatId("missing".into());
+        list.insert(DraftKey::Chat(out.chat.clone()), draft);
+        assert_eq!(drafts::listed(&s, &list, &[out]), 1);
+    }
+
+    #[test]
+    fn failed_text_never_replaces_newer_work() {
+        let mut out = outgoing();
+        let mut draft = drafts::Draft::default();
+        assert!(out.can_restore(&draft, false));
+        draft.options.silent = true;
+        assert!(!out.can_restore(&draft, false));
+        draft.options.silent = false;
+        assert!(!out.can_restore(&draft, true));
+        draft.text = out.text.clone();
+        assert!(!out.can_restore(&draft, false));
+        draft.text.clear();
+        draft.reply = Some(ReplyTarget {
+            msg: mostik_core::mock::demo(1_794_300_000_000_000).messages.remove(0),
+            quote: None,
+        });
+        assert!(!out.can_restore(&draft, false));
+        out.attempts = 2;
+        assert!(!out.can_restore(&drafts::Draft::default(), false));
+    }
+
+    #[test]
+    fn only_failed_sends_are_listed_and_retryable_once_with_the_remaining_parts() {
+        let mut out = outgoing();
+        out.files = ["sent", "left", "cancelled"]
+            .map(|name| OutFile {
+                file: file(name, 10, 0),
+                sent: 10,
+                cancelled: name == "cancelled",
+            })
+            .into();
+        assert_eq!(out.draft_preview(), None);
+        out.keep_remaining("tail".into(), &["sent".into()]);
+        assert!(out.options.follows);
+        assert_eq!(out.files.len(), 2);
+        out.failed = Some("failed".into());
+        assert_eq!(out.draft_preview().as_deref(), Some("tail · left"));
+        out.text.clear();
+        assert_eq!(out.draft_preview().as_deref(), Some("left"));
+        let mut list = vec![out.clone()];
+        assert_eq!(take_failed(&mut list, "one"), Some(out));
+        assert_eq!(take_failed(&mut list, "one"), None);
+        list.push(outgoing());
+        assert_eq!(take_failed(&mut list, "one"), None);
     }
 
     /// A file attached again after it was overwritten keeps one card, which shows it as it is now.

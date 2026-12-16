@@ -182,6 +182,7 @@ pub async fn mark_thread_read(chat_id: &str, parent: Timestamp, ts: Timestamp, s
 
 /// Sends a text message; a text longer than Telemost takes goes as several messages, in order.
 pub async fn send_message(
+    send: cmd::TextSend,
     chat_id: &str,
     text: &str,
     thread: Option<Timestamp>,
@@ -189,6 +190,7 @@ pub async fn send_message(
     options: cmd::SendOptions,
 ) -> Result<mostik_ipc::SentText, String> {
     let args = cmd::SendArgs {
+        send: Some(send),
         chat_id: ChatId(chat_id.into()),
         text: text.into(),
         thread,
@@ -482,7 +484,7 @@ pub async fn send_files(
     text: &str,
     upload: Option<&str>,
     options: cmd::SendOptions,
-) -> Result<Vec<Message>, String> {
+) -> Result<mostik_ipc::SentFiles, String> {
     let args = cmd::SendFilesArgs {
         chat_id: ChatId(chat_id.into()),
         thread,
@@ -494,11 +496,11 @@ pub async fn send_files(
     call::<cmd::SendFiles>(args).await
 }
 
-/// Stops the upload of the file at `path` of sending `upload`.
-pub async fn cancel_upload(upload: &str, path: &str) -> Result<(), String> {
+/// Stops a file, or forgets the retry state of a failed sending removed by the user.
+pub async fn cancel_upload(upload: &str, path: Option<&str>) -> Result<(), String> {
     let args = cmd::UploadFileArgs {
         upload: upload.into(),
-        path: path.into(),
+        path: path.map(str::to_owned),
     };
     call::<cmd::CancelUpload>(args).await
 }

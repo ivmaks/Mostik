@@ -20,7 +20,7 @@ use crate::session::CookieJar;
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
     #[error("network: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("session expired: please sign in again")]
     Unauthorized,
     #[error("the Telemost page has no {0} parameter")]
@@ -65,6 +65,23 @@ pub enum WebError {
     /// Not a file id that [`valid_file_id`] lets into an address.
     #[error("bad file identifier")]
     BadFileId,
+}
+
+// Upload addresses can contain chat ids or grant access to the user's Disk.
+impl From<reqwest::Error> for WebError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
+fn check_server(method: &str, status: StatusCode) -> Result<(), WebError> {
+    if status.is_server_error() {
+        return Err(WebError::Unavailable {
+            method: method.to_owned(),
+            status: status.as_u16(),
+        });
+    }
+    Ok(())
 }
 
 impl WebError {
@@ -365,6 +382,7 @@ impl WebClient {
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(Self::too_many("csrf", wait));
         }
+        check_server("csrf", status)?;
         // The body of an error page is no token, whatever it reads as.
         let token = status
             .is_success()
@@ -573,6 +591,7 @@ impl WebClient {
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(WebError::Unauthorized);
         }
+        check_server("upload", status)?;
         let v: Value =
             serde_json::from_str(&body).map_err(|_| WebError::BadResponse(format!("upload: HTTP {status}")))?;
         if !status.is_success() {
@@ -957,11 +976,8 @@ impl WebClient {
                 });
             }
             // A call that is counted takes no answer of a server in trouble for one, whatever it says.
-            if status.is_server_error() && (parsed.is_err() || !renew) {
-                return Err(WebError::Unavailable {
-                    method: method.to_owned(),
-                    status: status.as_u16(),
-                });
+            if parsed.is_err() || !renew || matches!(method, "upload_to_disk" | "add_files") {
+                check_server(method, status)?;
             }
             return parsed.map_err(|_| WebError::BadResponse(format!("{method}: HTTP {status}, not JSON")));
         }
@@ -1269,6 +1285,20 @@ mod tests {
         assert!(!web.has_token());
         let asked = web.rpc_unrepeated("search", serde_json::json!({})).await;
         assert!(matches!(asked, Err(WebError::StaleToken { .. })));
+    }
+
+    #[test]
+    fn upload_errors_hide_addresses_and_recognize_server_failures() {
+        let url = reqwest::Url::parse("https://example.invalid/private-chat").unwrap();
+        let err = reqwest::Client::new().get("://").build().unwrap_err().with_url(url);
+        let err = WebError::from(err);
+        assert!(!err.to_string().contains("private-chat"));
+        assert!(matches!(err, WebError::Http(e) if e.url().is_none()));
+        assert!(matches!(
+            check_server("upload", StatusCode::BAD_GATEWAY),
+            Err(WebError::Unavailable { status: 502, .. })
+        ));
+        assert!(check_server("upload", StatusCode::BAD_REQUEST).is_ok());
     }
 
     #[test]

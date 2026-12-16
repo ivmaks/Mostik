@@ -551,23 +551,31 @@ pub(super) fn DraftsView() -> impl IntoView {
         _ => go(key.chat().clone()),
     };
     let drafts = Memo::new(move |_| {
-        c.drafts.with(|d| {
-            c.snap.with(|s| {
-                let mut list: Vec<_> = d
-                    .iter()
-                    .filter(|(k, v)| !matches!(k, DraftKey::Edit(..)) && v.has_text())
-                    .filter_map(|(k, v)| {
-                        let ch = s.chat(k.chat())?;
-                        let title = match k {
-                            DraftKey::Thread(..) => format!("{} · {}", tr().thread, display_title(s, ch)),
-                            _ => display_title(s, ch),
-                        };
-                        Some((k.clone(), title, chat_face(s, ch), Mark::of(ch), v.text.clone()))
-                    })
-                    .collect();
-                list.sort_by(|a, b| a.1.cmp(&b.1));
-                list
-            })
+        c.snap.with(|s| {
+            let row = |key: DraftKey, text: String, failed: Option<String>| {
+                let ch = s.chat(key.chat())?;
+                let title = match key {
+                    DraftKey::Thread(..) => format!("{} · {}", tr().thread, display_title(s, ch)),
+                    _ => display_title(s, ch),
+                };
+                Some((key, title, chat_face(s, ch), Mark::of(ch), text, failed))
+            };
+            let mut list = Vec::new();
+            c.outbox.with(|o| {
+                list.extend(o.iter().filter_map(|m| {
+                    let preview = m.draft_preview()?;
+                    row(DraftKey::field(m.chat.clone(), m.thread), preview, Some(m.id.clone()))
+                }));
+            });
+            c.drafts.with(|d| {
+                list.extend(
+                    d.iter()
+                        .filter(|(k, v)| !matches!(k, DraftKey::Edit(..)) && v.has_text())
+                        .filter_map(|(k, v)| row(k.clone(), v.text.clone(), None)),
+                );
+            });
+            list.sort_by(|a, b| a.1.cmp(&b.1));
+            list
         })
     });
     let sent = Memo::new(move |_| {
@@ -608,8 +616,15 @@ pub(super) fn DraftsView() -> impl IntoView {
                     if list.is_empty() {
                         return view! { <div class="empty-state"><h3>{tr().no_drafts}</h3><p>{tr().no_drafts_hint}</p></div> }.into_any();
                     }
-                    list.into_iter().map(|(key, title, face, kind, text)| {
-                        let (open, del) = (key.clone(), key.clone());
+                    list.into_iter().map(|(key, title, face, kind, text, failed)| {
+                        let open = key.clone();
+                        let retry = failed.clone().map(|id| view! {
+                            <button class="btn small" on:click=move |e| {
+                                e.stop_propagation();
+                                ops::retry_upload(c, &id);
+                            }>{tr().retry}</button>
+                        });
+                        let status = failed.is_some().then(|| view! { <span class="out-status failed">{tr().not_sent}</span> });
                         view! {
                             <div class="draft-row" on:click=move |_| go_to(&open)>
                                 <span>{match face {
@@ -620,9 +635,14 @@ pub(super) fn DraftsView() -> impl IntoView {
                                     <span class="dm-name">{title}</span>
                                     <span class="dm-preview">{c.snap.with(|s| s.plain(&text))}</span>
                                 </span>
+                                {status}
+                                {retry}
                                 <button class="icon-btn" title=tr().delete_draft on:click=move |e| {
                                     e.stop_propagation();
-                                    drafts::drop_draft(c, &del);
+                                    match &failed {
+                                        Some(id) => ops::drop_upload(c, id),
+                                        None => drafts::drop_draft(c, &key),
+                                    }
                                 }><Icon icon=I::X size=16/></button>
                             </div>
                         }

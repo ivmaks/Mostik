@@ -343,6 +343,7 @@ pub struct Tr {
     pub remove: &'static str,
     pub cancel_upload: &'static str,
     pub upload_cancelled: &'static str,
+    pub upload_offline: &'static str,
     pub upload_stalled: &'static str,
     pub disk_full: &'static str,
     pub disk_file_too_large: &'static str,
@@ -514,7 +515,7 @@ pub struct Tr {
     pub only_in_app_files: &'static str,
     pub no_files_here: &'static str,
     pub remove_file: &'static str,
-    pub uploading: &'static str,
+    pub delivery_unknown: &'static str,
     pub send_silent: &'static str,
     pub voice_message: &'static str,
     pub who_read: &'static str,
@@ -1039,6 +1040,7 @@ pub static RU: Tr = Tr {
     remove: "Убрать",
     cancel_upload: "Отменить загрузку",
     upload_cancelled: "отменено",
+    upload_offline: "нет соединения, повторите попытку",
     upload_stalled: "загрузка остановилась, проверьте соединение",
     disk_full: "на Яндекс Диске не хватает места, файлы больше 50 МБ отправляются через него",
     disk_file_too_large: "Яндекс Диск не принимает такие большие файлы, а файлы больше 50 МБ отправляются через него",
@@ -1205,7 +1207,7 @@ pub static RU: Tr = Tr {
     only_in_app_files: "Отправка файлов работает только в приложении",
     no_files_here: "В этот чат нельзя отправлять файлы",
     remove_file: "Убрать файл",
-    uploading: "Загружаем…",
+    delivery_unknown: "Не удалось подтвердить отправку. Проверьте чат перед повторной попыткой.",
     send_silent: "Отправить без звука",
     voice_message: "Голосовое сообщение",
     who_read: "Кто прочитал",
@@ -1728,6 +1730,7 @@ pub static EN: Tr = Tr {
     remove: "Remove",
     cancel_upload: "Cancel upload",
     upload_cancelled: "cancelled",
+    upload_offline: "no connection, try again",
     upload_stalled: "the upload stopped, check the connection",
     disk_full: "there is no room left on Yandex Disk, files over 50 MB are sent through it",
     disk_file_too_large: "Yandex Disk does not take files this large, and files over 50 MB are sent through it",
@@ -1894,7 +1897,7 @@ pub static EN: Tr = Tr {
     only_in_app_files: "Sending files works only in the desktop app",
     no_files_here: "You can't send files to this chat",
     remove_file: "Remove file",
-    uploading: "Uploading…",
+    delivery_unknown: "Delivery wasn’t confirmed. Check the conversation before retrying.",
     send_silent: "Send without sound",
     voice_message: "Voice message",
     who_read: "Who read it",
@@ -2400,6 +2403,13 @@ impl Tr {
         match self.lang {
             Lang::Ru => format!("Реакции: {n}"),
             Lang::En => format!("Reactions: {n}"),
+        }
+    }
+
+    pub fn not_sent_to(&self, chat: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Не удалось отправить сообщение в «{chat}»"),
+            Lang::En => format!("Couldn’t send a message to {chat}"),
         }
     }
 
@@ -3429,6 +3439,12 @@ fn ru_plural(n: u32, one: &'static str, few: &'static str, many: &'static str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_failure_names_the_destination_in_both_languages() {
+        assert_eq!(RU.not_sent_to("Проект"), "Не удалось отправить сообщение в «Проект»");
+        assert_eq!(EN.not_sent_to("Project"), "Couldn’t send a message to Project");
+    }
 
     #[test]
     fn plurals() {
