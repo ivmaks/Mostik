@@ -52,6 +52,7 @@ pub use sidebar::{
     add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
 };
 pub use snapshot::add_channel;
+pub(crate) use snapshot::document_visible;
 pub use thread_check::check_thread;
 pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.

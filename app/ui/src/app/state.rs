@@ -47,8 +47,7 @@ pub struct Ctx {
     pub live: bool,
     pub phase: RwSignal<Phase>,
     pub online: RwSignal<bool>,
-    /// `(chat, who, until when in ms)`.
-    pub typing: RwSignal<Vec<(ChatId, UserId, f64)>>,
+    pub(super) typing: super::typing::Typing,
     pub last_typing: RwSignal<f64>,
     pub exhausted: RwSignal<HashSet<ChatId>>,
     /// Chats an older history page is being loaded for.
@@ -150,7 +149,7 @@ pub struct Ctx {
     pub chat_drag: RwSignal<Option<ChatDrag>>,
     pub prefs: RwSignal<bool>,
     pub search: RwSignal<String>,
-    /// Ticks once a second, to expire "is typing…".
+    /// Time in ms for visible clocks and countdowns.
     pub now: RwSignal<f64>,
     /// The call window that is open now, shown at the bottom of the sidebar like a Slack huddle.
     pub call: RwSignal<Option<bridge::CallInfo>>,

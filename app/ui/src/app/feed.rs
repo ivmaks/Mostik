@@ -143,26 +143,7 @@ pub(super) fn ChannelHeader() -> impl IntoView {
 
 /// The "X is typing…" line for a chat.
 pub(super) fn typing_line(c: Ctx, chat: &ChatId) -> Option<String> {
-    tr().typing(&typers(c, chat))
-}
-
-/// Names of the people typing in a chat now.
-pub(super) fn typers(c: Ctx, chat: &ChatId) -> Vec<String> {
-    let now = c.now.get();
-    c.typing.with(|t| {
-        if !t.iter().any(|(ch, _, until)| ch == chat && *until > now) {
-            return vec![];
-        }
-        c.snap.with(|s| {
-            t.iter()
-                .filter(|(ch, _, until)| ch == chat && *until > now)
-                .map(|(_, u, _)| {
-                    s.user(u)
-                        .map_or_else(|| tr().someone.to_owned(), |u| u.display_name.clone())
-                })
-                .collect()
-        })
-    })
+    tr().typing(&super::typing::typers(c.typing.shown, c.snap, chat))
 }
 
 #[component]

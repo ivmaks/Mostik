@@ -209,7 +209,7 @@ pub(super) fn reading(c: Ctx, id: &ChatId) -> bool {
         && in_sight()
 }
 
-pub(super) fn document_visible() -> bool {
+pub(crate) fn document_visible() -> bool {
     !document().hidden()
 }
 

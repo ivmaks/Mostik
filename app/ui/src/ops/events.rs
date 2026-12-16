@@ -9,7 +9,7 @@ use crate::bridge::LiveEvent;
 use super::call_activity::{observe_meeting, observe_notes};
 use super::chats::{drop_chat, forget_fresh, peer_seen};
 use super::messages::set_pinned;
-use super::people::{LAST_HEARTBEAT, apply_presence};
+use super::people::{apply_presence, heartbeat};
 use super::sidebar::apply_starred;
 use super::snapshot::{remove, sort_sections, upsert, with_call_length};
 use super::threads::{leave_thread, merge_threads, rejoin_thread};
@@ -74,7 +74,7 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             ..
         } => {
             if !mentioned.is_empty() {
-                c.snap.update(|s| s.learn_users(mentioned));
+                c.snap.try_maybe_update(|s| (s.learn_users(mentioned), ()));
             }
             observe_notes(c, std::slice::from_ref(&message), true);
             let message = c.call_activity.with_untracked(|calls| {
@@ -119,14 +119,15 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             parent,
             seq_no,
             ts,
-        } => c.threads.update(|list| {
-            if let Some(t) = list
-                .iter_mut()
-                .find(|t| t.parent.chat_id == chat_id && t.parent.ts == parent)
-            {
-                t.read_to(seq_no, ts);
-            }
-        }),
+        } => {
+            c.threads.try_maybe_update(|list| {
+                let changed = list
+                    .iter_mut()
+                    .find(|t| t.parent.chat_id == chat_id && t.parent.ts == parent)
+                    .is_some_and(|t| t.read_to(seq_no, ts));
+                (changed, ())
+            });
+        }
         LiveEvent::Seen { chat_id, seq_no, ts } => {
             let deleted = super::snapshot::deleted_of(&chat_id);
             c.kept_unread.with_untracked(|kept| {
@@ -140,22 +141,8 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             ts,
             reads,
         } => peer_seen(c, chat_id, user, ts, reads),
-        LiveEvent::Typing { chat_id, user } => {
-            let now = js_sys::Date::now();
-            c.typing.update(|t| {
-                // Lines that have run out go too: the list keeps only the people typing now.
-                t.retain(|(ch, u, until)| *until > now && !(ch == &chat_id && u == &user));
-                t.push((chat_id, user, now + 5000.0));
-            });
-        }
-        LiveEvent::Online { user } => {
-            LAST_HEARTBEAT.with_borrow_mut(|m| m.insert(user.clone(), js_sys::Date::now()));
-            c.snap.update(|s| {
-                if let Some(u) = s.users.iter_mut().find(|u| u.id == user) {
-                    u.presence = Presence::Online;
-                }
-            })
-        }
+        LiveEvent::Typing { chat_id, user } => crate::app::note_typer(c, chat_id, user, js_sys::Date::now()),
+        LiveEvent::Online { user } => heartbeat(c.snap, user, js_sys::Date::now()),
         LiveEvent::Status(p) => apply_presence(c, vec![p]),
         LiveEvent::Pinned { chat_id, ts } => set_pinned(c, &chat_id, ts),
         LiveEvent::ChatAdded {
@@ -182,9 +169,11 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             }
             c.online.set(online)
         }
-        LiveEvent::Users { users } => c.snap.update(|s| s.learn_users(users)),
+        LiveEvent::Users { users } => {
+            c.snap.try_maybe_update(|s| (s.learn_users(users), ()));
+        }
         LiveEvent::Threads { threads, users } => {
-            c.snap.update(|s| s.learn_users(users));
+            c.snap.try_maybe_update(|s| (s.learn_users(users), ()));
             merge_threads(c, threads);
         }
         // The backend normally swallows it: it sends `ChatAdded` instead.

@@ -84,7 +84,10 @@ fn recount(c: Ctx) {
     }
     spawn_local(async move {
         match bridge::history(&id.0, Page::Latest, None, None).await {
-            Ok(page) => c.snap.update(|s| s.take_reads(&id, &page.messages, page.peer_seen)),
+            Ok(page) => {
+                c.snap
+                    .try_maybe_update(|s| (s.take_reads(&id, &page.messages, page.peer_seen), ()));
+            }
             Err(e) => leptos::logging::warn!("read counters: {e}"),
         }
     });
@@ -178,14 +181,18 @@ fn add_older_page(c: Ctx, id: &ChatId, before: Timestamp, page: bridge::HistoryP
 
 /// Adds the messages of a history page that are not there yet, and the people it names.
 pub(super) fn add_page(c: Ctx, users: Vec<User>, messages: Vec<Message>) {
-    c.snap.update(|s| {
-        s.learn_users(users);
-        for m in messages {
-            if !s.messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
-                s.messages.push(m);
-            }
+    c.snap.try_maybe_update(|s| (merge_older(s, users, messages), ()));
+}
+
+fn merge_older(s: &mut Snapshot, users: Vec<User>, messages: Vec<Message>) -> bool {
+    let mut changed = s.learn_users(users);
+    for m in messages {
+        if !s.messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
+            s.messages.push(m);
+            changed = true;
         }
-    });
+    }
+    changed
 }
 
 /// Makes the chat current (recording it in the navigation history if `record`), in place of a page
@@ -904,7 +911,7 @@ pub async fn pinned_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option
     // One record, the latest before one past its time: the message itself, if it is still there.
     let page = bridge::history(&id.0, Page::Before(ts.saturating_add(1)), None, Some(1)).await?;
     if !page.users.is_empty() {
-        c.snap.update(|s| s.learn_users(page.users));
+        c.snap.try_maybe_update(|s| (s.learn_users(page.users), ()));
     }
     Ok(page.messages.into_iter().find(|m| m.ts == ts && m.chat_id == *id))
 }
@@ -1121,6 +1128,23 @@ mod tests {
             mine: true,
             users: vec![],
         }]
+    }
+
+    #[test]
+    fn a_duplicate_older_page_changes_nothing() {
+        let mut s = mostik_core::mock::demo(0);
+        let old = m(10, "old");
+        let user = User::named(old.author.clone(), "A user");
+        assert!(merge_older(&mut s, vec![user.clone()], vec![old.clone()]));
+        assert!(!merge_older(&mut s, vec![user.clone()], vec![old.clone()]));
+        let with_title = User {
+            title: Some("Engineer".into()),
+            ..user
+        };
+        assert!(merge_older(&mut s, vec![with_title.clone()], vec![old.clone()]));
+        assert_eq!(s.user(&with_title.id), Some(&with_title));
+        assert!(!merge_older(&mut s, vec![with_title], vec![m(10, "stale")]));
+        assert!(s.messages.contains(&old));
     }
 
     /// The page replaces what was there, but what came or changed while it was on its way stays,

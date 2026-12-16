@@ -14,11 +14,11 @@ use crate::settings::{SidebarFilter, SidebarSort};
 use crate::{bridge, folders, hidden, ops, order};
 
 use super::avatar::{Avatar, Mark, chat_face, chat_person, display_title, kind_icon, status_view};
-use super::feed::typers;
 use super::fit_name::FitName;
 use super::menus::open_menu_below;
 use super::org::{in_current_org, org_name};
 use super::state::{ChatDrag, Ctx, CtxMenu, CtxTarget, DropAt, NewChannel, ViewMode, ctx};
+use super::typing::typers;
 use super::views::{ActivityList, DmList};
 
 /// Count a followed thread once, respecting both its own settings and the parent chat's.
@@ -1000,7 +1000,8 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
     // Someone is typing in the chat: three dots on the right, the names in the tooltip.
     let typing = {
         let id = id.clone();
-        Memo::new(move |_| tr().typing(&typers(c, &id)))
+        let (shown, snap) = (c.typing.shown, c.snap);
+        Memo::new(move |_| tr().typing(&typers(shown, snap, &id)))
     };
     let typing_mark = move || {
         typing.get().map(|hint| {

@@ -96,8 +96,24 @@ const ONLINE_WINDOW_MS: f64 = 10.0 * 60.0 * 1000.0;
 
 thread_local! {
     /// When the last `Heartbeat` push of each person arrived (local time, ms).
-    pub(super) static LAST_HEARTBEAT: std::cell::RefCell<std::collections::HashMap<UserId, f64>> =
+    static LAST_HEARTBEAT: std::cell::RefCell<std::collections::HashMap<UserId, f64>> =
         Default::default();
+}
+
+/// Records freshness even when a heartbeat changes nothing the UI displays.
+pub(super) fn heartbeat(snap: RwSignal<Snapshot>, user: UserId, now: f64) {
+    LAST_HEARTBEAT.with_borrow_mut(|m| m.insert(user.clone(), now));
+    snap.try_maybe_update(|s| (set_online(s, &user), ()));
+}
+
+fn set_online(s: &mut Snapshot, user: &UserId) -> bool {
+    if let Some(u) = s.users.iter_mut().find(|u| &u.id == user)
+        && u.presence != Presence::Online
+    {
+        u.presence = Presence::Online;
+        return true;
+    }
+    false
 }
 
 /// Applies presence and statuses to the people of the snapshot. We always count ourselves as online:
@@ -105,26 +121,34 @@ thread_local! {
 /// push came within the online window: the poll may lag behind the push.
 pub fn apply_presence(c: Ctx, list: Vec<PresenceInfo>) {
     let now = js_sys::Date::now();
-    let fresh = |user: &UserId| LAST_HEARTBEAT.with_borrow(|m| m.get(user).is_some_and(|t| now - t < ONLINE_WINDOW_MS));
-    c.snap.update(|s| {
-        let me = s.me.clone();
-        for p in list {
-            if let Some(u) = s.users.iter_mut().find(|u| u.id == p.user) {
-                if let Some(online) = p.online {
-                    u.presence = if online || fresh(&u.id) {
-                        Presence::Online
-                    } else {
-                        Presence::Offline
-                    };
-                }
-                u.availability = p.availability;
-                u.status = p.status.clone();
-            }
-        }
-        if let Some(u) = s.users.iter_mut().find(|u| u.id == me) {
-            u.presence = Presence::Online;
-        }
+    LAST_HEARTBEAT.with_borrow(|m| {
+        let fresh = |user: &UserId| m.get(user).is_some_and(|t| now - t < ONLINE_WINDOW_MS);
+        c.snap.try_maybe_update(|s| (update_presence(s, list, fresh), ()));
     });
+}
+
+fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&UserId) -> bool) -> bool {
+    let mut changed = set_online(s, &s.me.clone());
+    for p in list {
+        let Some(u) = s.users.iter_mut().find(|u| u.id == p.user) else {
+            continue;
+        };
+        let presence = match p.online {
+            Some(online) if u.id != s.me => {
+                if online || fresh(&u.id) {
+                    Presence::Online
+                } else {
+                    Presence::Offline
+                }
+            }
+            _ => u.presence,
+        };
+        if (u.presence, u.availability, &u.status) != (presence, p.availability, &p.status) {
+            (u.presence, u.availability, u.status) = (presence, p.availability, p.status);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Turns gray the people whose last pushed `Heartbeat` is older than the online window: going
@@ -239,7 +263,9 @@ pub fn set_status(c: Ctx, availability: Availability, status: Option<CustomStatu
         let pause = (availability == Availability::DoNotDisturb).then(|| Pause {
             until: duration.map(|d| now_mcs() + d * 1_000_000),
         });
-        c.snap.update(|s| s.paused = pause);
+        if c.snap.with_untracked(|s| s.paused != pause) {
+            c.snap.update(|s| s.paused = pause);
+        }
     };
     if !c.live {
         return apply(c);
@@ -250,4 +276,72 @@ pub fn set_status(c: Ctx, availability: Availability, status: Option<CustomStatu
             Err(e) => failed(c, tr().err_status, e),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn duplicate_and_unknown_heartbeats_refresh_without_recomputing_snapshot_subscribers() {
+        Owner::new().with(|| {
+            let snap = RwSignal::new(mostik_core::mock::demo(0));
+            let user = UserId("gleb".into());
+            let unknown = UserId("unknown".into());
+            let reads = std::sync::Arc::new(AtomicUsize::new(0));
+            let observed = {
+                let reads = reads.clone();
+                let user = user.clone();
+                Memo::new(move |_| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    snap.with(|s| s.user(&user).unwrap().presence)
+                })
+            };
+            assert_eq!(observed.get(), Presence::Offline);
+            heartbeat(snap, user.clone(), 1.0);
+            assert_eq!(observed.get(), Presence::Online);
+            for now in 2..=1001 {
+                heartbeat(snap, user.clone(), f64::from(now));
+                assert_eq!(observed.get(), Presence::Online);
+            }
+            heartbeat(snap, unknown.clone(), 1002.0);
+            assert_eq!(observed.get(), Presence::Online);
+            assert_eq!(reads.load(Ordering::Relaxed), 2);
+            LAST_HEARTBEAT.with_borrow(|m| {
+                assert_eq!(m.get(&user), Some(&1001.0));
+                assert_eq!(m.get(&unknown), Some(&1002.0));
+            });
+        });
+    }
+
+    #[test]
+    fn presence_updates_compare_status_availability_and_effective_presence() {
+        let mut s = mostik_core::mock::demo(0);
+        let user = UserId("anna".into());
+        let status = s.user(&user).unwrap().status.clone();
+        let mut poll = PresenceInfo {
+            user: user.clone(),
+            online: Some(false),
+            availability: Availability::Default,
+            status,
+        };
+        let me = PresenceInfo {
+            user: s.me.clone(),
+            online: Some(false),
+            availability: Availability::Default,
+            status: s.user(&s.me).unwrap().status.clone(),
+        };
+        assert!(!update_presence(&mut s, vec![poll.clone(), me], |_| true));
+        assert!(update_presence(&mut s, vec![poll.clone()], |_| false));
+        assert_eq!(s.user(&user).unwrap().presence, Presence::Offline);
+        poll.online = None;
+        poll.availability = Availability::Away;
+        assert!(update_presence(&mut s, vec![poll.clone()], |_| true));
+        assert_eq!(s.user(&user).unwrap().presence, Presence::Offline);
+        assert!(!update_presence(&mut s, vec![poll.clone()], |_| true));
+        poll.status = None;
+        assert!(update_presence(&mut s, vec![poll.clone()], |_| true));
+        assert!(!update_presence(&mut s, vec![poll], |_| true));
+    }
 }

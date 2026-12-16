@@ -735,7 +735,7 @@ pub fn load_threads(c: Ctx) {
     spawn_local(async move {
         match bridge::followed_threads().await {
             Ok(mut t) => {
-                c.snap.update(|s| s.learn_users(t.users));
+                c.snap.try_maybe_update(|s| (s.learn_users(t.users), ()));
                 settle_left(&mut t.threads, load);
                 apply_thread_settings(c, &mut t.threads);
                 c.threads.set(t.threads);
@@ -752,32 +752,37 @@ pub(super) fn merge_threads(c: Ctx, mut fresh: Vec<FollowedThread>) {
     // it is newer than any departure the UI has seen.
     settle_left(&mut fresh, u64::MAX);
     apply_thread_settings(c, &mut fresh);
-    c.threads.update(|list| {
-        let same =
-            |a: &FollowedThread, b: &FollowedThread| a.parent.chat_id == b.parent.chat_id && a.parent.ts == b.parent.ts;
-        let mut out = fresh;
-        for t in out.iter_mut() {
-            if let Some(old) = list.iter().find(|o| same(o, t))
-                && old.last_ts > t.last_ts
-            {
-                t.personal_mentions
-                    .extend(old.personal_mentions.iter().filter(|&&ts| ts > t.last_ts));
-                if old.unread == 0 {
-                    t.personal_mentions.clear();
-                }
-                (t.unread, t.last_ts, t.last_seq, t.seen_seq) = (old.unread, old.last_ts, old.last_seq, old.seen_seq);
-                // Its count too: a thread the list has with all replies deleted got one since.
-                t.parent.thread.clone_from(&old.parent.thread);
+    c.threads.try_maybe_update(|list| (merge_thread_list(list, fresh), ()));
+}
+
+fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread>) -> bool {
+    let same =
+        |a: &FollowedThread, b: &FollowedThread| a.parent.chat_id == b.parent.chat_id && a.parent.ts == b.parent.ts;
+    for t in &mut out {
+        if let Some(old) = list.iter().find(|o| same(o, t))
+            && old.last_ts > t.last_ts
+        {
+            t.personal_mentions
+                .extend(old.personal_mentions.iter().filter(|&&ts| ts > t.last_ts));
+            if old.unread == 0 {
+                t.personal_mentions.clear();
             }
+            (t.unread, t.last_ts, t.last_seq, t.seen_seq) = (old.unread, old.last_ts, old.last_seq, old.seen_seq);
+            // Its count too: a thread the list has with all replies deleted got one since.
+            t.parent.thread.clone_from(&old.parent.thread);
         }
-        for old in list.iter() {
-            if !out.iter().any(|t| same(t, old)) {
-                out.push(old.clone());
-            }
+    }
+    for old in list.iter() {
+        if !out.iter().any(|t| same(t, old)) {
+            out.push(old.clone());
         }
-        out.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
-        *list = out;
-    });
+    }
+    out.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
+    if *list == out {
+        return false;
+    }
+    *list = out;
+    true
 }
 
 /// A new reply in the thread of message `parent`: the thread list follows it. Someone else's
@@ -946,6 +951,24 @@ mod tests {
             last_seq: 0,
             seen_seq: None,
         }
+    }
+
+    #[test]
+    fn a_thread_refresh_only_updates_a_changed_merge() {
+        let fresh = thread(10);
+        let newer = FollowedThread {
+            unread: 2,
+            last_ts: 40,
+            last_seq: 2,
+            ..fresh.clone()
+        };
+        let local = thread(20);
+        let mut list = vec![newer.clone(), local.clone()];
+        assert!(!merge_thread_list(&mut list, vec![fresh.clone()]));
+        assert_eq!(list, [newer.clone(), local.clone()]);
+        let newest = FollowedThread { last_ts: 50, ..fresh };
+        assert!(merge_thread_list(&mut list, vec![newest.clone()]));
+        assert_eq!(list, [newest, local]);
     }
 
     #[test]

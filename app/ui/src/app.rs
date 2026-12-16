@@ -30,7 +30,9 @@ mod rail;
 mod sidebar;
 mod state;
 mod text;
+mod timers;
 mod topbar;
+mod typing;
 mod viewer;
 mod views;
 mod voice;
@@ -54,6 +56,7 @@ pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
 pub use state::{BootRetry, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
+pub(crate) use typing::note_typer;
 pub(crate) use voice::ended as voice_ended;
 
 use avatar::HoverTip;
@@ -124,7 +127,7 @@ pub fn App() -> impl IntoView {
         live,
         phase: RwSignal::new(Phase::Loading(tr().connecting)),
         online: RwSignal::new(true),
-        typing: RwSignal::new(vec![]),
+        typing: typing::Typing::new(),
         last_typing: RwSignal::new(0.0),
         exhausted: RwSignal::new(HashSet::new()),
         loading_older: RwSignal::new(Default::default()),
@@ -236,9 +239,16 @@ pub fn App() -> impl IntoView {
             });
         }
     });
-    set_interval(move || c.now.set(js_sys::Date::now()), Duration::from_secs(1));
-    set_interval(move || voice::tick(c), Duration::from_millis(100));
-    // A notification pause ends by itself: Telemost says nothing then.
+    let visible = timers::visibility(c);
+    timers::visual_interval(
+        move || visible.get(),
+        Duration::from_secs(1),
+        move || c.now.set(js_sys::Date::now()),
+    );
+    typing::watch(c.typing, visible);
+    voice::watch(c, visible);
+    // Clear the displayed pause when it ends. The backend checks the deadline independently
+    // when delivering notifications, including while the window is hidden.
     Effect::new(move |_| {
         let now = (c.now.get() * 1000.0) as Timestamp;
         if c.snap.with_untracked(|s| s.paused.is_some_and(|p| !p.active_at(now))) {
@@ -608,7 +618,9 @@ pub fn App() -> impl IntoView {
         let target = e
             .target()
             .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok());
-        if target.is_none_or(|t| t.closest(".plugin-items").ok().flatten().is_none()) {
+        if c.ctx_menu.with_untracked(Option::is_some)
+            && target.is_none_or(|t| t.closest(".plugin-items").ok().flatten().is_none())
+        {
             c.ctx_menu.set(None);
         }
     });

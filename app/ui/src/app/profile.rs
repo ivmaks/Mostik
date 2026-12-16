@@ -318,6 +318,8 @@ fn seconds_until_midnight() -> u64 {
 #[component]
 pub(super) fn ProfilePane() -> impl IntoView {
     let c = ctx();
+    let local_time =
+        Memo::new(move |_| format!("{} {}", time::hm((c.now.get() * 1000.0) as Timestamp), tr().local_time));
     let data = Memo::new(move |_| {
         let id = c.profile.get()?;
         let user = c.snap.with(|s| s.user(&id).cloned());
@@ -368,7 +370,7 @@ pub(super) fn ProfilePane() -> impl IntoView {
                             })}
                             {me.then(|| view! {
                                 <div class="profile-line"><Icon icon=I::Clock size=16/>
-                                    {move || format!("{} {}", time::hm((c.now.get() * 1000.0) as Timestamp), tr().local_time)}
+                                    {local_time}
                                 </div>
                             })}
                             {(!me).then(|| view! {

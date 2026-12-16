@@ -103,17 +103,19 @@ impl Snapshot {
         if let Some(mut fresh) = reads
             && let Some(m) = self.messages.iter_mut().find(|m| own(m) && m.ts == ts)
         {
-            let old = m.reads.take().unwrap_or_default();
+            let old = m.reads.as_ref();
             // The push names nobody: the reader goes first among the known ones.
             if fresh.recent.is_empty() {
                 fresh.recent = std::iter::once(user.clone())
-                    .chain(old.recent.into_iter().filter(|u| u != user))
+                    .chain(old.iter().flat_map(|r| &r.recent).filter(|u| *u != user).cloned())
                     .take(RECENT_READERS)
                     .collect();
             }
-            fresh.peer_seen = fresh.peer_seen.or(old.peer_seen);
-            m.reads = Some(fresh);
-            change.changed = true;
+            fresh.peer_seen = fresh.peer_seen.or(old.and_then(|r| r.peer_seen));
+            if old != Some(&fresh) {
+                m.reads = Some(fresh);
+                change.changed = true;
+            }
         }
         // A group: the latest own message before `ts` counts this reader only if they had not
         // read it yet, which Telemost does not tell, unless they are named or everyone read it.
@@ -133,20 +135,29 @@ impl Snapshot {
 
     /// Takes the read counters of `page` (the latest history page of `chat`) for the messages
     /// already loaded, and the position of the others in the chat. A message without counters
-    /// in the page keeps those it had.
-    pub fn take_reads(&mut self, chat: &ChatId, page: &[Message], peer_seen: Timestamp) {
-        if let Some(ch) = self.chats.iter_mut().find(|c| &c.id == chat) {
-            ch.peer_seen_ts = ch.peer_seen_ts.max(peer_seen);
+    /// in the page keeps those it had. Returns whether counters or the position changed.
+    pub fn take_reads(&mut self, chat: &ChatId, page: &[Message], peer_seen: Timestamp) -> bool {
+        let mut changed = false;
+        if let Some(ch) = self
+            .chats
+            .iter_mut()
+            .find(|c| &c.id == chat && c.peer_seen_ts < peer_seen)
+        {
+            ch.peer_seen_ts = peer_seen;
+            changed = true;
         }
         for fresh in page.iter().filter(|m| m.reads.is_some()) {
             if let Some(m) = self
                 .messages
                 .iter_mut()
                 .find(|m| m.chat_id == fresh.chat_id && m.ts == fresh.ts)
+                && m.reads != fresh.reads
             {
                 m.reads = fresh.reads.clone();
+                changed = true;
             }
         }
+        changed
     }
 }
 
@@ -375,6 +386,7 @@ mod tests {
                 recount: false
             }
         );
+        assert_eq!(s.peer_seen(&c, &id("b"), 30, read(2, &[])), SeenChange::default());
         // "d" read past message 30: whether they had read it before is unknown.
         let change = s.peer_seen(&c, &id("d"), 40, None);
         assert!(change.recount);
@@ -394,10 +406,14 @@ mod tests {
 
         let mut s = snapshot(group(5), vec![old, with_reads(msg(ME, 20), read(1, &["a"]))]);
         let page = [msg(ME, 10), with_reads(msg(ME, 20), read(4, &["c", "a"])), msg(ME, 30)];
-        s.take_reads(&ChatId("c".into()), &page, 25);
+        let c = ChatId("c".into());
+        assert!(s.take_reads(&c, &page, 25));
         assert_eq!(s.messages[0].reads, read(2, &["a"]));
         assert_eq!(s.messages[1].reads, read(4, &["c", "a"]));
         assert_eq!(s.messages.len(), 2, "only counters are taken");
         assert_eq!(s.chats[0].peer_seen_ts, 25);
+        assert!(!s.take_reads(&c, &page, 25));
+        assert!(!s.take_reads(&c, &page, 20));
+        assert!(s.take_reads(&c, &page, 30));
     }
 }

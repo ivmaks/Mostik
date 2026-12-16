@@ -170,12 +170,21 @@ impl User {
     }
 
     /// Takes from `other` what this one lacks: a real name for a stand-in, a photo, a title.
-    pub fn fill_gaps(&mut self, other: User) {
-        if !self.has_name() && other.has_name() {
+    /// Returns whether any field changed.
+    pub fn fill_gaps(&mut self, other: User) -> bool {
+        let name = !self.has_name() && other.has_name();
+        let avatar = self.avatar.is_none() && other.avatar.is_some();
+        let title = self.title.is_none() && other.title.is_some();
+        if name {
             self.display_name = other.display_name;
         }
-        self.avatar = self.avatar.take().or(other.avatar);
-        self.title = self.title.take().or(other.title);
+        if avatar {
+            self.avatar = other.avatar;
+        }
+        if title {
+            self.title = other.title;
+        }
+        name || avatar || title
     }
 
     /// Whether the name is a real one and not a stand-in: empty, the GUID or [`UNKNOWN_USER`].
@@ -755,20 +764,20 @@ impl FollowedThread {
 
     /// The thread is read up to reply number `seq` (a read marker of the user's, maybe from another
     /// device): the position only moves forward, and replies after it stay unread. A marker that did
-    /// not say how far (`seq` 0) or that reaches the last reply reads it all.
-    pub fn read_to(&mut self, seq: u64, ts: Timestamp) {
+    /// not say how far (`seq` 0) or that reaches the last reply reads it all. Returns whether the
+    /// marker changed anything.
+    pub fn read_to(&mut self, seq: u64, ts: Timestamp) -> bool {
+        let before = (self.unread, self.seen_seq, self.personal_mentions.len());
         if seq == 0 || seq >= self.last_seq {
             self.read();
             // Ahead of the replies known: the reply it points at may come after it.
             self.seen_seq = self.seen_seq.max(Some(seq));
-            return;
+        } else if self.seen_seq.is_none_or(|s| seq > s) {
+            self.personal_mentions.retain(|at| *at > ts);
+            self.unread = self.unread.min(u32::try_from(self.last_seq - seq).unwrap_or(u32::MAX));
+            self.seen_seq = Some(seq);
         }
-        if self.seen_seq.is_some_and(|s| seq <= s) {
-            return;
-        }
-        self.personal_mentions.retain(|at| *at > ts);
-        self.unread = self.unread.min(u32::try_from(self.last_seq - seq).unwrap_or(u32::MAX));
-        self.seen_seq = Some(seq);
+        before != (self.unread, self.seen_seq, self.personal_mentions.len())
     }
 }
 
@@ -903,14 +912,20 @@ impl Snapshot {
     }
 
     /// People that came with a page, a push or a list: new ones are added, known ones only get
-    /// what they lacked (a push may have brought the bare `From` without a photo).
-    pub fn learn_users(&mut self, users: Vec<User>) {
+    /// what they lacked (a push may have brought the bare `From` without a photo). Returns whether
+    /// anyone was added or updated.
+    pub fn learn_users(&mut self, users: Vec<User>) -> bool {
+        let mut changed = false;
         for u in users {
             match self.users.iter_mut().find(|x| x.id == u.id) {
-                Some(known) => known.fill_gaps(u),
-                None => self.users.push(u),
+                Some(known) => changed |= known.fill_gaps(u),
+                None => {
+                    self.users.push(u);
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     /// The author of a push: it carries their current name and photo, which replace a stand-in
@@ -1912,8 +1927,10 @@ mod tests {
             };
             let want = |g: Got| (g.0.to_owned(), g.1.map(str::to_owned), g.2.map(str::to_owned));
             let mut s = snapshot_with(known.clone().into_iter().collect());
-            s.learn_users(vec![came.clone()]);
+            let before = s.users.clone();
+            assert_eq!(s.learn_users(vec![came.clone()]), s.users != before, "row {i}");
             assert_eq!(got(&s), want(by_users), "learn_users, row {i}");
+            assert!(!s.learn_users(vec![came.clone()]), "duplicate users, row {i}");
             let mut s = snapshot_with(known.into_iter().collect());
             s.learn_author(came);
             assert_eq!(got(&s), want(by_author), "learn_author, row {i}");
@@ -2262,18 +2279,19 @@ mod tests {
             last_seq: 5,
             seen_seq: Some(2),
         };
-        t.read_to(4, 0);
+        assert!(t.read_to(4, 0));
         assert_eq!((t.unread, t.seen_seq), (1, Some(4)));
         // A late marker of an earlier reply.
-        t.read_to(3, 0);
+        assert!(!t.read_to(3, 0));
         assert_eq!((t.unread, t.seen_seq), (1, Some(4)));
-        t.read_to(5, 0);
+        assert!(t.read_to(5, 0));
         assert_eq!((t.unread, t.seen_seq), (0, Some(5)));
+        assert!(!t.read_to(5, 0));
         t.unread = 2;
-        t.read_to(0, 0);
+        assert!(t.read_to(0, 0));
         assert_eq!((t.unread, t.seen_seq), (0, Some(5)));
         // Ahead of the replies known.
-        t.read_to(7, 0);
+        assert!(t.read_to(7, 0));
         assert_eq!((t.unread, t.seen_seq), (0, Some(7)));
     }
 
