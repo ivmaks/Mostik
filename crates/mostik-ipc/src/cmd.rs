@@ -158,8 +158,8 @@ pub struct EditArgs {
     pub ts: Timestamp,
     pub text: String,
     pub thread: Option<Timestamp>,
-    /// The message has more than text (images, files, forwarded messages): the backend resends
-    /// all of it.
+    /// The message has more than text (images, files, forwarded messages, the "Important" mark):
+    /// the backend resends all of it.
     pub whole: bool,
 }
 

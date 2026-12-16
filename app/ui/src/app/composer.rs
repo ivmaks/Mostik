@@ -611,7 +611,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         .max_by_key(|m| m.ts)
                         .cloned()
                 });
-                if let Some(m) = last {
+                if let Some(m) = last.filter(|m| !ops::edit_saving(m)) {
                     ev.prevent_default();
                     c.editing_in_thread.set(thread);
                     c.editing.set(Some(m));

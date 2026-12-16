@@ -372,8 +372,8 @@ pub(super) fn split_text(live: &Live, text: &str) -> Vec<String> {
     }
 }
 
-/// Edits the text of a message. `whole`: the message has images, files or forwarded messages,
-/// so the edit resends all of it with the new text; a text-only edit would drop them.
+/// Edits the text of a message. `whole`: the message has images, files, forwarded messages or the
+/// "Important" mark, so the edit resends all of it with the new text; a text-only edit would drop them.
 #[tauri::command]
 pub async fn edit_message(
     state: tauri::State<'_, AppState>,

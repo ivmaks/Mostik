@@ -212,7 +212,7 @@ pub async fn edit_message(m: &Message, text: &str) -> Result<(), String> {
         ts: m.ts,
         text: text.into(),
         thread: m.thread_parent,
-        whole: !m.attachments.is_empty() || !m.forwarded.is_empty(),
+        whole: !m.attachments.is_empty() || !m.forwarded.is_empty() || m.important,
     };
     call::<cmd::EditMessage>(args).await
 }

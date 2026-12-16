@@ -805,9 +805,15 @@ pub fn has_attachments(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool
 pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
     // The people the editor showed by name, as they were in `m`.
     let text = with_mention_ids(c, &text, &named_text(c, &m.text).1);
-    if c.live {
-        bridge::edit_message(&m, &text).await?;
-    }
+    let key = (m.chat_id.clone(), m.ts);
+    SAVING.with_borrow_mut(|s| s.insert(key.clone()));
+    let sent = if c.live {
+        bridge::edit_message(&m, &text).await
+    } else {
+        Ok(())
+    };
+    SAVING.with_borrow_mut(|s| s.remove(&key));
+    sent?;
     let now = c.snap.with_untracked(|s| {
         s.messages
             .iter()
@@ -827,6 +833,17 @@ pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+thread_local! {
+    /// The messages whose edit is on its way.
+    static SAVING: std::cell::RefCell<std::collections::HashSet<(ChatId, Timestamp)>> = Default::default();
+}
+
+/// Whether an edit of `m` is on its way: another editor of it would start from the text before that
+/// edit and, saved, undo it.
+pub fn edit_saving(m: &Message) -> bool {
+    SAVING.with_borrow(|s| s.contains(&(m.chat_id.clone(), m.ts)))
 }
 
 pub fn delete(c: Ctx, m: Message) {
