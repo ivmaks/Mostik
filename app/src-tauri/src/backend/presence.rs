@@ -101,14 +101,19 @@ fn refusal(v: &Value) -> String {
 /// The statuses that came with the heartbeats `heard`: each with how long ago it was and when that was
 /// told (local wall time, ms). The time of the heartbeat is reckoned then: the answer may wait for the
 /// slowest of the requests, and a computer asleep meanwhile would make it look younger by an age alone.
+/// A person whose heartbeat did not come is told as not known, to be asked about again; one of whom
+/// nothing came is left out, which says the same.
 fn with_heartbeats(
     mut out: BTreeMap<String, mostik_core::PresenceInfo>,
     unknown: &BTreeSet<String>,
     heard: impl Iterator<Item = (String, Option<u64>, u64)>,
 ) -> Vec<mostik_core::PresenceInfo> {
+    let mut known = BTreeSet::new();
     for (g, ago, told) in heard {
+        known.insert(g.clone());
         let p = out.entry(g.clone()).or_insert(mostik_core::PresenceInfo {
             status_unknown: unknown.contains(&g),
+            heartbeat_unknown: false,
             user: UserId(g),
             heartbeat_ago_ms: None,
             heartbeat_at_ms: None,
@@ -116,6 +121,9 @@ fn with_heartbeats(
             status: None,
         });
         (p.heartbeat_ago_ms, p.heartbeat_at_ms) = (ago, ago.map(|ms| told.saturating_sub(ms)));
+    }
+    for (g, p) in &mut out {
+        p.heartbeat_unknown = !known.contains(g);
     }
     out.into_values().collect()
 }
@@ -219,8 +227,9 @@ pub(super) fn start_heartbeat(app: &AppHandle) {
 mod tests {
     use super::*;
 
-    /// A heartbeat has the time it was when its age was told, however late the whole answer comes, and
-    /// a person whose status did not come keeps the one they have.
+    /// A heartbeat has the time it was when its age was told, however late the whole answer comes, a
+    /// person whose status did not come keeps the one they have, and one whose heartbeat did not come is
+    /// told as not known: no heartbeat (vera) is not one refused (gleb).
     #[test]
     fn heartbeats_are_timed_when_told_and_a_missing_status_is_unknown() {
         let status = mostik_core::PresenceInfo {
@@ -230,8 +239,13 @@ mod tests {
             availability: mostik_core::Availability::Away,
             status: None,
             status_unknown: false,
+            heartbeat_unknown: false,
         };
-        let out = BTreeMap::from([("anna".to_owned(), status.clone())]);
+        let gleb = mostik_core::PresenceInfo {
+            user: UserId("gleb".into()),
+            ..status.clone()
+        };
+        let out = BTreeMap::from([("anna".to_owned(), status.clone()), ("gleb".to_owned(), gleb)]);
         let unknown = BTreeSet::from(["boris".to_owned()]);
         let heard = [
             ("anna".to_owned(), Some(20_000), 1_000_000),
@@ -251,7 +265,16 @@ mod tests {
         let boris = of("boris");
         assert_eq!((boris.heartbeat_at_ms, boris.status_unknown), (Some(1_179_000), true));
         let vera = of("vera");
-        assert_eq!((vera.heartbeat_at_ms, vera.status_unknown), (None, false));
+        assert_eq!(
+            (vera.heartbeat_at_ms, vera.status_unknown, vera.heartbeat_unknown),
+            (None, false, false)
+        );
+        let gleb = of("gleb");
+        assert_eq!(
+            (gleb.heartbeat_ago_ms, gleb.availability, gleb.heartbeat_unknown),
+            (None, mostik_core::Availability::Away, true)
+        );
+        assert!(!of("anna").heartbeat_unknown && !boris.heartbeat_unknown);
     }
 
     /// An error answer to `subscribe` is no answer: its statuses and heartbeat are not known. One that

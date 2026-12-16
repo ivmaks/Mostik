@@ -140,11 +140,14 @@ fn drop_stale_statuses(told: &mut std::collections::HashMap<UserId, u64>, list: 
 }
 
 /// Records what a poll found, unless a push has brought a newer heartbeat. Its time is the one the
-/// backend reckoned when the age came, or `now` less the age.
+/// backend reckoned when the age came, or `now` less the age, whichever is earlier: the clock set back
+/// meanwhile makes the backend's time look younger than the age.
 fn note_polled(last: &mut std::collections::HashMap<UserId, f64>, list: &[PresenceInfo], now: f64) {
     for p in list {
         if let Some(ago) = p.heartbeat_ago_ms {
-            let when = p.heartbeat_at_ms.map_or(now - ago as f64, |at| at as f64);
+            let when = p
+                .heartbeat_at_ms
+                .map_or(now - ago as f64, |at| (at as f64).min(now - ago as f64));
             let at = last.entry(p.user.clone()).or_insert(f64::MIN);
             *at = at.max(when);
         }
@@ -183,12 +186,14 @@ struct Polls {
 }
 
 impl Polls {
-    /// Begins a poll of `ids`; returns its number.
+    /// Begins a poll of `ids`; returns its number. Those the poll before was still to ask about keep
+    /// their turn, before the rest: a poll longer than [`PRESENCE_EVERY`] would never reach the last ones.
     fn begin(&mut self, ids: Vec<UserId>) -> u64 {
         self.begun = true;
         self.number += 1;
         self.asked.clear();
-        self.queued = ids.into();
+        let waiting: std::collections::HashSet<UserId> = self.queued.iter().cloned().collect();
+        self.queued.extend(ids.into_iter().filter(|id| !waiting.contains(id)));
         self.number
     }
 
@@ -209,7 +214,8 @@ impl Polls {
     }
 
     /// Those of `shown` the poll is not to ask about and no request has gone for, and the open
-    /// `profile` if none has gone for it: asked about now, the profile before its turn.
+    /// `profile` if none has gone for it: asked about now, the profile before its turn. The profile keeps
+    /// its turn too, should the request now be refused: the poll passes it once that one answers.
     fn now(&mut self, shown: Vec<UserId>, profile: Option<UserId>) -> Vec<UserId> {
         let mut new: Vec<UserId> = shown
             .into_iter()
@@ -222,12 +228,11 @@ impl Polls {
             new.push(id);
         }
         self.asked.extend(new.iter().cloned());
-        self.queued.retain(|id| !new.contains(id));
         new
     }
 
-    /// The requests for `ids` failed or were not sent: they are asked about again when shown, or by
-    /// the next poll.
+    /// The requests for `ids` failed, were refused or were not sent: they are asked about again in their
+    /// turn if the poll has not passed it, when shown, or by the next poll.
     fn failed(&mut self, ids: &[UserId]) {
         for id in ids {
             self.asked.remove(id);
@@ -392,12 +397,21 @@ pub fn refresh_presence(c: Ctx) {
     });
 }
 
+/// Those of `ids` whose heartbeat `list` does not tell: Telemost refused to say (`Status` 8 when asked
+/// too much at once).
+fn refused(ids: &[UserId], list: &[PresenceInfo]) -> Vec<UserId> {
+    let heard = |id: &UserId| list.iter().any(|p| p.user == *id && !p.heartbeat_unknown);
+    ids.iter().filter(|id| !heard(id)).cloned().collect()
+}
+
 /// Asks about `ids`, as many as one request takes; returns whether it answered. Those of a request that
-/// failed are left to be asked about again.
+/// failed, and those Telemost refused to tell about, are left to be asked about again.
 async fn ask_presence(c: Ctx, ids: &[UserId]) -> bool {
     let rev = next_status_rev();
     match bridge::presence(ids.iter().map(|id| id.0.clone()).collect()).await {
         Ok(list) => {
+            let refused = refused(ids, &list);
+            POLLS.with_borrow_mut(|p| p.failed(&refused));
             apply_told(c, list, rev);
             true
         }
@@ -544,6 +558,7 @@ pub fn set_status(c: Ctx, change: StatusChange) {
                 availability,
                 status: status.clone(),
                 status_unknown: false,
+                heartbeat_unknown: false,
             }],
         );
         // What Telemost will say in the `status` bucket a moment later.
@@ -625,6 +640,7 @@ mod tests {
                 availability,
                 status,
                 status_unknown: false,
+                heartbeat_unknown: false,
             };
             update_presence(&mut s, vec![echo.clone()], |_| false);
             echo.status.as_mut().unwrap().until = None;
@@ -676,6 +692,7 @@ mod tests {
                 availability,
                 status,
                 status_unknown: false,
+                heartbeat_unknown: false,
             };
             update_presence(&mut s, vec![echo.clone()], |_| false);
             echo.status.as_mut().unwrap().until = None;
@@ -755,6 +772,7 @@ mod tests {
             availability: Availability::Default,
             status: None,
             status_unknown: false,
+            heartbeat_unknown: false,
         };
         let pushed = 1_000.0;
         let mut last = std::collections::HashMap::from([(user.clone(), pushed)]);
@@ -777,6 +795,15 @@ mod tests {
         let mut last = std::collections::HashMap::new();
         note_polled(&mut last, &[slept], 1_000.0 + 20_000.0 + ONLINE_WINDOW_MS);
         assert_eq!(last[&user], 1_000.0);
+        // The clock set back an hour after the backend reckoned the time: the age still holds.
+        let minute = 60_000.0;
+        let set_back = PresenceInfo {
+            heartbeat_at_ms: Some((705.0 * minute) as u64),
+            ..poll(Some((15.0 * minute) as u64))
+        };
+        let mut last = std::collections::HashMap::new();
+        note_polled(&mut last, &[set_back], 660.0 * minute);
+        assert_eq!(last[&user], 645.0 * minute);
     }
 
     /// A poll asks one request after another. The open profile is asked about at once, before its turn,
@@ -813,6 +840,61 @@ mod tests {
         let old = number;
         polls.begin(vec![id(1)]);
         assert!(polls.next(old).is_empty());
+    }
+
+    /// A poll longer than [`PRESENCE_EVERY`] is not begun anew from the start: those it was still to ask
+    /// about keep their turn, before the rest, so the last of many direct peers are asked too.
+    #[test]
+    fn a_poll_begun_anew_keeps_the_turn_of_those_still_waiting() {
+        let max = mostik_ipc::cmd::PRESENCE_MAX;
+        let id = |i: usize| UserId(format!("u{i}"));
+        let everyone: Vec<UserId> = (0..2 * max + 1).map(id).collect();
+        let mut polls = Polls::default();
+        let number = polls.begin(everyone.clone());
+        assert_eq!(polls.next(number), (0..max).map(id).collect::<Vec<_>>());
+        let number = polls.begin(everyone.clone());
+        assert_eq!(polls.next(number), (max..2 * max).map(id).collect::<Vec<_>>());
+        let number = polls.begin(everyone);
+        let third = polls.next(number);
+        assert_eq!(third[0], id(2 * max));
+        assert_eq!(third[1..], (0..max - 1).map(id).collect::<Vec<_>>()[..]);
+    }
+
+    /// An open profile asked about before its turn and refused keeps its turn: the poll asks about it
+    /// then, and it is asked about again when shown.
+    #[test]
+    fn a_refused_profile_keeps_its_turn() {
+        let max = mostik_ipc::cmd::PRESENCE_MAX;
+        let id = |i: usize| UserId(format!("u{i}"));
+        let mut polls = Polls::default();
+        let number = polls.begin((0..max + 10).map(id).collect());
+        polls.next(number);
+        let profile = id(max + 1);
+        assert_eq!(polls.now(vec![], Some(profile.clone())), vec![profile.clone()]);
+        let refused = refused(std::slice::from_ref(&profile), &[]);
+        assert_eq!(refused, vec![profile.clone()]);
+        polls.failed(&refused);
+        assert!(polls.next(number).contains(&profile));
+        polls.failed(std::slice::from_ref(&profile));
+        assert_eq!(polls.now(vec![], Some(profile.clone())), vec![profile]);
+    }
+
+    /// Of an answer, those whose heartbeat Telemost refused to tell, or of whom nothing came, are
+    /// refused; one heard to have no heartbeat is not.
+    #[test]
+    fn a_person_whose_heartbeat_did_not_come_is_refused() {
+        let told = |user: &str, unknown| PresenceInfo {
+            user: UserId(user.into()),
+            heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
+            availability: Availability::Default,
+            status: None,
+            status_unknown: false,
+            heartbeat_unknown: unknown,
+        };
+        let ids = ["anna", "boris", "vera"].map(|u| UserId(u.into()));
+        let list = [told("anna", false), told("boris", true)];
+        assert_eq!(refused(&ids, &list), ids[1..].to_vec());
     }
 
     /// A person a poll heard before they came into the snapshot, as the peer of a direct chat opened
@@ -853,12 +935,14 @@ mod tests {
             availability: Availability::DoNotDisturb,
             status: None,
             status_unknown: false,
+            heartbeat_unknown: false,
         }];
         STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut late, asked));
         assert!(late[0].status_unknown);
         // A poll asked after it ended is newer.
         let mut next = [PresenceInfo {
             status_unknown: false,
+            heartbeat_unknown: false,
             ..late[0].clone()
         }];
         let rev = next_status_rev();
@@ -922,6 +1006,7 @@ mod tests {
             availability,
             status: None,
             status_unknown: false,
+            heartbeat_unknown: false,
         };
         let mut at = std::collections::HashMap::new();
         let mut push = [told(Availability::Busy)];
@@ -942,6 +1027,7 @@ mod tests {
         let p = PresenceInfo {
             user: user.clone(),
             status_unknown: true,
+            heartbeat_unknown: false,
             ..told(Availability::Default)
         };
         update_presence(&mut s, vec![p], |_| true);
@@ -964,6 +1050,7 @@ mod tests {
             availability: Availability::Default,
             status,
             status_unknown: false,
+            heartbeat_unknown: false,
         };
         let me = PresenceInfo {
             user: s.me.clone(),
@@ -972,6 +1059,7 @@ mod tests {
             availability: Availability::Default,
             status: s.user(&s.me).unwrap().status.clone(),
             status_unknown: false,
+            heartbeat_unknown: false,
         };
         assert!(!update_presence(&mut s, vec![poll.clone(), me], |_| true));
         assert!(update_presence(&mut s, vec![poll.clone()], |_| false));

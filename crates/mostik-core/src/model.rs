@@ -114,6 +114,10 @@ pub struct PresenceInfo {
     /// The availability and the status are not known, only the heartbeat: they stay as they were.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub status_unknown: bool,
+    /// The heartbeat is not known: Telemost refused to tell it. Unlike `heartbeat_ago_ms` of `None`,
+    /// not that there has been none, but that the person is to be asked about again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub heartbeat_unknown: bool,
 }
 
 /// Notifications paused on every device of the user: Telemost's "Do not disturb".
