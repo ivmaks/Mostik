@@ -178,6 +178,7 @@ fn reopen_thread(c: Ctx, chat: ChatId, parent: Timestamp) {
         if c.live {
             // Joins the load `open_chat` started.
             load_latest(c, &chat).await;
+            super::threads::listed().await;
         }
         let still_here = {
             let chat = chat.clone();

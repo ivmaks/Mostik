@@ -38,6 +38,13 @@ thread_local! {
     /// The reply a jump on its way is to show, and its thread: what the pane shows meanwhile is not
     /// what the user has come to read.
     static AWAITED: std::cell::RefCell<Option<(Thread, Timestamp)>> = const { std::cell::RefCell::new(None) };
+    /// Where the thread opened is on its way to, when not to a reply jumped to.
+    static GOING: std::cell::Cell<Option<Goal>> = const { std::cell::Cell::new(None) };
+    /// The thread the user has opened at its first new reply: read once they come to the latest ones,
+    /// whatever the setting, as one that opens at those is.
+    static TO_READ: std::cell::RefCell<Option<Thread>> = const { std::cell::RefCell::new(None) };
+    /// The end of the last load of the followed-thread list ([`load_threads`]).
+    static LISTED: std::cell::RefCell<std::rc::Rc<Done>> = std::cell::RefCell::default();
     /// Chats the user has left this session, and how many times: a list of threads asked for before
     /// may have theirs still ([`drop_departed`]).
     static GONE: std::cell::RefCell<std::collections::HashMap<ChatId, u64>> = Default::default();
@@ -257,6 +264,8 @@ pub(super) fn open_thread_at(c: Ctx, parent: Timestamp, ts: Timestamp, then: imp
 pub(super) fn drop_jump() {
     OPENED.set(OPENED.get() + 1);
     AWAITED.set(None);
+    GOING.set(None);
+    TO_READ.set(None);
 }
 
 /// Whether the jump that opened thread number `opened` ([`OPENED`]) is still on its way.
@@ -315,10 +324,15 @@ fn show_reply(c: Ctx, thread: &Thread, ts: Timestamp) -> bool {
 }
 
 /// Shows the thread of message `parent` of the current chat in the right pane, opened from a
-/// stretch of history when `on_date`, and loads its replies. Open already, it stays where it is.
+/// stretch of history when `on_date`, and loads its replies. Open already, it stays where it is, or
+/// goes on to where it was on its way (a double click).
 fn show_thread(c: Ctx, parent: Timestamp, on_date: bool) {
     let thread = (c.current.get_untracked(), parent);
-    let goal = (c.thread.get_untracked() != Some(parent)).then(|| goal(c, &thread));
+    let same = c.thread.get_untracked() == Some(parent);
+    let goal = match awaited(&thread) {
+        Some(_) if same => Some(GOING.get().unwrap_or_else(|| goal(c, &thread))),
+        _ => (!same).then(|| goal(c, &thread)),
+    };
     open_pane(c, parent, on_date);
     match goal.filter(|_| c.live) {
         Some(goal) => {
@@ -352,9 +366,10 @@ fn goal(c: Ctx, thread: &Thread) -> Goal {
     if let Some(mark) = untrack(|| unread::new_mark(c, &(chat.clone(), Some(*parent)))) {
         return Goal::New(mark);
     }
-    let followed = c
-        .threads
-        .with_untracked(|list| list.iter().any(|t| t.parent.chat_id == *chat && t.parent.ts == *parent));
+    // With no list of them (not come yet, or not at all) it may well be one the user follows.
+    let followed = c.threads.with_untracked(|list| {
+        list.is_empty() || list.iter().any(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)
+    });
     if left.is_some() || followed || !has_replies(c, thread) {
         Goal::Bottom
     } else {
@@ -372,6 +387,9 @@ pub(super) fn go_to_new(c: Ctx, thread: Thread, mark: Mark) {
 /// first, as [`load_thread`] does.
 fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
     let parent = thread.1;
+    if matches!(goal, Goal::New(_)) && opened == Some(true) {
+        TO_READ.set(Some(thread.clone()));
+    }
     let from = match goal {
         Goal::Left(ts, _) => ts,
         Goal::New(mark) => mark.ts.max(parent).saturating_add(1),
@@ -389,6 +407,7 @@ fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
     }
     // What the pane shows till then is not what the user has come to read.
     AWAITED.set(Some((thread.clone(), from)));
+    GOING.set(Some(goal));
     let number = OPENED.get();
     spawn_local(async move {
         let here = || jump_going(number) && is_open(c, &thread);
@@ -401,23 +420,32 @@ fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
             .thread_pages
             .with_untracked(|all| all.get(&thread).is_some_and(ThreadPages::up_to_date));
         let mut settled = here() && settle(c, &thread, goal, from);
-        if here() && !settled && up_to_date {
+        while here() && !settled && up_to_date {
             let asked = Asked::new(c, &thread, Page::After(from.saturating_sub(1)));
-            match asked.answer(&thread).await {
-                Ok(page) if here() && asked.up_to_date() => {
+            let page = asked.answer(&thread).await;
+            match (page, jump_answer(here(), asked.up_to_date())) {
+                (_, Answer::Dropped) => break,
+                (Err(e), _) => {
+                    leptos::logging::warn!("thread page: {e}");
+                    break;
+                }
+                (Ok(_), Answer::AskAgain) => {}
+                (Ok(page), Answer::Counts) => {
                     take_page(c, &thread, &asked, page);
                     settled = settle(c, &thread, goal, from);
+                    break;
                 }
-                Ok(_) => {}
-                Err(e) => leptos::logging::warn!("thread page: {e}"),
             }
         }
         if jump_going(number) {
             AWAITED.set(None);
+            GOING.set(None);
+            // Not there, the pane shows the latest replies with those to read not loaded: they are not
+            // read for that, and the bar leads to them.
             if settled {
                 c.thread_place.set(Some(thread));
+                read_shown(c);
             }
-            read_shown(c);
         }
     });
 }
@@ -555,10 +583,12 @@ pub(super) fn read_shown(c: Ctx) {
         l.iter()
             .any(|t| t.parent.chat_id == id && t.parent.ts == parent && t.unread > 0)
     });
-    if !at_latest(c, &(id.clone(), parent)) {
+    let thread = (id.clone(), parent);
+    if !at_latest(c, &thread) {
         return;
     }
-    if unread && c.settings.with_untracked(|s| s.mark_read_on_open) && in_sight() {
+    let opened = TO_READ.with_borrow(|t| t.as_ref() == Some(&thread));
+    if unread && (opened || c.settings.with_untracked(|s| s.mark_read_on_open)) && in_sight() {
         read_thread(c, id, parent);
     }
 }
@@ -959,6 +989,8 @@ pub fn load_threads(c: Ctx) {
     }
     let load = LOADS.get() + 1;
     LOADS.set(load);
+    let done = std::rc::Rc::new(Done::default());
+    LISTED.set(done.clone());
     spawn_local(async move {
         match bridge::followed_threads().await {
             Ok(mut t) => {
@@ -969,7 +1001,14 @@ pub fn load_threads(c: Ctx) {
             }
             Err(e) => leptos::logging::warn!("threads: {e}"),
         }
+        done.finish();
     });
+}
+
+/// Waits for the followed-thread list on its way ([`load_threads`]): where a thread opens goes by it.
+pub(super) async fn listed() {
+    let done = LISTED.with_borrow(|l| l.clone());
+    done.wait().await;
 }
 
 /// Takes a freshly fetched thread list. A thread that got replies since the fetch went out
@@ -1090,6 +1129,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
 /// Marks a followed thread read up to its last known reply.
 pub fn read_thread(c: Ctx, chat: ChatId, parent: Timestamp) {
     let mut last = None;
+    TO_READ.with_borrow_mut(|t| _ = t.take_if(|(id, ts)| *id == chat && *ts == parent));
     unread::keep(c, (chat.clone(), Some(parent)));
     c.threads.update(|list| {
         if let Some(t) = list

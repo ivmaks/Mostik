@@ -430,6 +430,12 @@ pub(super) fn MessageList() -> impl IntoView {
                 request_animation_frame(move || {
                     if let Some(el) = list_ref.try_get_untracked().flatten() {
                         last_top.try_set_value(Some(el.scroll_top()));
+                        // A message shown as part of another line (the end of a call): the next one.
+                        if row_offset(&el, ts).is_none()
+                            && let Some(next) = first_row_from(&el, ts)
+                        {
+                            keep.try_set_value(Some((next, offset)));
+                        }
                     }
                     restore();
                 });

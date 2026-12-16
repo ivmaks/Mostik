@@ -71,12 +71,27 @@ pub fn first_new(list: &[Message], me: &UserId, mark: Mark, part: Part) -> First
     if known { First::At(first.ts) } else { First::Away }
 }
 
+/// The last message the user has seen of a chat read up to number `seen`: those that came in their sight
+/// with "Mark as read on open" off ([`Chat::uncounted`]) are not new either.
+fn past_seen(seen: u64, uncounted: &[u64]) -> u64 {
+    (seen + 1..)
+        .take_while(|n| uncounted.contains(n))
+        .last()
+        .unwrap_or(seen)
+}
+
 /// What is unread in `feed`.
 fn unread(c: Ctx, (chat, parent): &Feed) -> Option<Mark> {
     let (seq, ts, count) = match parent {
-        None => c
-            .snap
-            .with(|s| s.chat(chat).map(|ch| (ch.seen_seq, ch.seen_ts, ch.unread)))?,
+        None => c.snap.with(|s| {
+            s.chat(chat).map(|ch| {
+                (
+                    ch.seen_seq.map(|seen| past_seen(seen, &ch.uncounted)),
+                    ch.seen_ts,
+                    ch.unread,
+                )
+            })
+        })?,
         Some(parent) => c.threads.with(|list| {
             list.iter()
                 .find(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)
@@ -223,6 +238,14 @@ mod tests {
     }
 
     const ALL: Part = Part { start: 0, latest: true };
+
+    #[test]
+    fn what_came_in_sight_is_not_new() {
+        assert_eq!(past_seen(5, &[]), 5);
+        assert_eq!(past_seen(5, &[7, 6]), 7);
+        // Number 7 came out of sight: new, and so is what is after it.
+        assert_eq!(past_seen(5, &[6, 8]), 6);
+    }
 
     #[test]
     fn the_first_new_message_is_the_first_of_others_after_the_last_read() {

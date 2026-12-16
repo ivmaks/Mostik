@@ -118,7 +118,9 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
         new.moved.track();
         new.mark.track();
         new.first.track();
-        request_animation_frame(look);
+        // A frame later than the list puts itself in place: till then the line may be in a view the
+        // user never gets.
+        request_animation_frame(move || request_animation_frame(look));
     });
     let shown = Memo::new(move |_| side.get().filter(|s| *s != Side::In && !off.get()));
     let feed = move || new.feed.get_untracked();

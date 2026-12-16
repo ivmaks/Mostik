@@ -83,6 +83,8 @@ pub(super) fn ThreadPane() -> impl IntoView {
     let follows = move || pages.try_with_untracked(ops::ThreadPages::at_latest) == Some(true);
     let keep_spot = move || {
         let spot = match hold.try_get_value().flatten() {
+            // Opened at its first new reply, with its end in view: read to the end.
+            _ if end_shown.try_get_value() == Some(true) => ops::Spot::Bottom,
             Some((ts, offset)) => ops::Spot::At(ts, offset),
             None if stick.try_get_value() == Some(true) => ops::Spot::Bottom,
             None => return,
