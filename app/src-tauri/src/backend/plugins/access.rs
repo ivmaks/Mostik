@@ -91,13 +91,16 @@ pub(super) struct Grant {
     /// Messages read so far, of a grant without an end since `since`: each once, however often it is
     /// read again. Those being read now are in it too, as many as were asked for.
     pub read: u32,
-    /// Those of them the plugin got, by time.
-    pub given: BTreeSet<u64>,
+    /// Those of them the plugin got, by thread and time: a reply in a thread has its own times.
+    pub given: BTreeSet<Seen>,
     pub since: Instant,
     /// Its own number: a read counts against, and a page goes out under, the grant it began
     /// under only, not one given to the same chat again since.
     pub number: u64,
 }
+
+/// A message the plugin got: the time of the message its thread is under, if it is a reply, and its own.
+pub(super) type Seen = (Option<u64>, u64);
 
 /// A right in a section.
 #[derive(Debug, Clone)]
@@ -146,11 +149,13 @@ impl Grant {
         }
     }
 
-    /// Ends a read `taken` messages were taken from the budget for: it got the messages of times `got`.
-    /// Those the plugin had go back too: one that looks at a busy chat again and again would otherwise
-    /// spend the budget on the same messages and lose the chat for hours.
-    pub(super) fn settle(&mut self, taken: u32, got: &[u64]) {
-        let new = got.iter().filter(|ts| self.given.insert(**ts)).count() as u32;
+    /// Ends a read `taken` messages were taken from the budget begun at `from` for: it got the messages
+    /// `got`. Those the plugin had go back too: one that looks at a busy chat again and again would
+    /// otherwise spend the budget on the same messages and lose the chat for hours. A budget begun anew
+    /// since has nothing of the read to give back, only what it got to count.
+    pub(super) fn settle(&mut self, taken: u32, from: Instant, got: &[Seen]) {
+        let taken = if from == self.since { taken } else { 0 };
+        let new = got.iter().filter(|m| self.given.insert(**m)).count() as u32;
         self.read = self.read.saturating_sub(taken) + new;
     }
 }
@@ -1735,9 +1740,10 @@ mod tests {
     #[test]
     fn a_message_read_again_is_not_taken_from_the_budget_again() {
         let mut g = grant("0/0/a", ChatRight::Read);
+        let at = |ts: &[u64]| ts.iter().map(|&ts| (None, ts)).collect::<Vec<Seen>>();
         let mut read = |taken: u32, got: &[u64]| {
             g.read += taken;
-            g.settle(taken, got);
+            g.settle(taken, g.since, &at(got));
             g.read
         };
         assert_eq!(read(50, &[1, 2, 3]), 3);
@@ -1748,13 +1754,31 @@ mod tests {
         // Another read is on its way: what it took stays taken.
         g.read += 10;
         g.read += 50;
-        g.settle(50, &[4, 5]);
+        g.settle(50, g.since, &at(&[4, 5]));
         assert_eq!(g.read, 15);
-        g.settle(10, &[5, 6]);
+        g.settle(10, g.since, &at(&[5, 6]));
         assert_eq!(g.read, 6);
+        // A reply in a thread at the time of a message read is another message.
+        g.settle(0, g.since, &[(Some(1), 6)]);
+        assert_eq!(g.read, 7);
         // A new budget counts them all anew.
         g.begin_budget(g.since + GRANT_BUDGET_FOR);
         assert_eq!((g.read, g.given.len()), (0, 0));
+    }
+
+    /// A read that took its messages from the budget before it began anew gives nothing back to the new
+    /// one: what the new one gave meanwhile stays counted, and what the read got is counted too.
+    #[test]
+    fn a_read_of_the_last_budget_gives_nothing_back_to_the_new_one() {
+        let mut g = grant("0/0/a", ChatRight::Read);
+        let old = g.since;
+        // The last message of the old budget is taken.
+        g.read = 1000;
+        g.begin_budget(old + GRANT_BUDGET_FOR);
+        // A wait gave message 9 under the new budget.
+        g.settle(0, g.since, &[(None, 9)]);
+        g.settle(1, old, &[(None, 9), (None, 10)]);
+        assert_eq!(g.read, 2);
     }
 
     fn known(chats: &[&str], folder: Option<&[&str]>) -> Known {

@@ -6514,6 +6514,7 @@ impl PluginHost {
                         seen: id.clone(),
                         take,
                         number: g.number,
+                        since: g.since,
                     })
                 })
                 .collect(),
@@ -6636,7 +6637,7 @@ impl PluginHost {
         if after {
             messages.reverse();
         }
-        self.settle(r, &messages.iter().map(|m| m.ts).collect::<Vec<_>>());
+        self.settle(r, &messages.iter().map(|m| (m.thread, m.ts)).collect::<Vec<_>>());
         self.log("read", Some(&r.chat), "ok");
         HostReply::Messages { messages, more }
     }
@@ -6730,7 +6731,11 @@ impl PluginHost {
         failed.sort();
         failed.dedup();
         for r in &asked {
-            let given: Vec<u64> = messages.iter().filter(|m| m.chat == r.seen).map(|m| m.ts).collect();
+            let given: Vec<access::Seen> = messages
+                .iter()
+                .filter(|m| m.chat == r.seen)
+                .map(|m| (m.thread, m.ts))
+                .collect();
             self.settle(r, &given);
             if !given.is_empty() {
                 self.log("read", Some(&r.chat), "ok");
@@ -6866,7 +6871,7 @@ impl PluginHost {
                 // A message read is read, whatever its file: as a page of it would have been.
                 if e.looked {
                     lock(&self.read).insert(r.chat.clone());
-                    self.settle(r, &[ts]);
+                    self.settle(r, &[(thread, ts)]);
                 } else {
                     self.settle(r, &[]);
                 }
@@ -6875,7 +6880,7 @@ impl PluginHost {
             }
         };
         lock(&self.read).insert(r.chat.clone());
-        self.settle(r, &[ts]);
+        self.settle(r, &[(thread, ts)]);
         self.log("file", Some(&r.chat), "ok");
         let (start, limit) = (offset as usize, limit.clamp(1, limits::MAX_FILE_TEXT) as usize);
         let text: String = read.text.text.chars().skip(start).take(limit).collect();
@@ -6890,8 +6895,8 @@ impl PluginHost {
         }
     }
 
-    /// Ends a read of `r`, which gave the plugin the messages of times `got` ([`Grant::settle`]).
-    fn settle(&self, r: &Reserved, got: &[u64]) {
+    /// Ends a read of `r`, which gave the plugin the messages `got` ([`Grant::settle`]).
+    fn settle(&self, r: &Reserved, got: &[access::Seen]) {
         let state = self.app.state::<AppState>();
         let mut inner = lock(&state.plugins.inner);
         if let Some(g) = inner.grants.get_mut(&self.id).and_then(|grants| {
@@ -6899,7 +6904,7 @@ impl PluginHost {
                 .iter_mut()
                 .find(|g| g.number == r.number && g.generation == self.generation && g.install == self.install)
         }) {
-            g.settle(r.take, got);
+            g.settle(r.take, r.since, got);
         }
     }
 }
@@ -6938,6 +6943,8 @@ struct Reserved {
     take: u32,
     /// The grant's number.
     number: u64,
+    /// When the budget they were taken from began ([`Grant::since`]).
+    since: Instant,
 }
 
 impl mostik_plugin_host::Host for PluginHost {
