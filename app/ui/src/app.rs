@@ -274,18 +274,18 @@ pub fn App() -> impl IntoView {
             });
         }
     });
-    // Colleagues' presence: the subscription lives 10 minutes and is renewed a minute before it
-    // ends; meanwhile changes come as pushes. Leaving is not pushed: a person whose last
-    // `Heartbeat` is too old turns gray locally.
+    // Colleagues' presence: polled, and changes come as pushes meanwhile. Leaving is not pushed: a
+    // person whose last `Heartbeat` is too old turns gray locally.
     set_interval(
         move || {
             if c.phase.get_untracked() == Phase::Ready {
                 ops::refresh_presence(c)
             }
         },
-        Duration::from_secs(9 * 60),
+        ops::PRESENCE_EVERY,
     );
     set_interval(move || ops::expire_presence(c), Duration::from_secs(60));
+    ops::watch_new_people(c);
     set_interval(
         move || ops::call_activity::check_calls(c),
         ops::call_activity::CHECK_INTERVAL,

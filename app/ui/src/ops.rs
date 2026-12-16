@@ -42,7 +42,10 @@ pub use nav::{
     keep_search, keep_thread_spot, members_view, on_leaving, open_details, take_search, thread_spot, unmeasured,
     visible_thread,
 };
-pub use people::{StatusChange, expire_presence, message_user, open_profile, refresh_me, refresh_presence, set_status};
+pub use people::{
+    PRESENCE_EVERY, StatusChange, expire_presence, message_user, open_profile, refresh_me, refresh_presence,
+    set_status, watch_new_people,
+};
 pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,

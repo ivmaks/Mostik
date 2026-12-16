@@ -313,7 +313,7 @@ mod tests {
         });
         let json = round_trip(LiveEvent::Status(PresenceInfo {
             user: UserId("u1".into()),
-            online: Some(true),
+            heartbeat_ago_ms: Some(1000),
             availability: Availability::Away,
             status: None,
         }));
@@ -334,7 +334,7 @@ mod tests {
         pinned(
             LiveEvent::Status(PresenceInfo {
                 user: UserId("u1".into()),
-                online: Some(true),
+                heartbeat_ago_ms: Some(1000),
                 availability: Availability::DoNotDisturb,
                 status: Some(CustomStatus {
                     until: None,
@@ -344,7 +344,7 @@ mod tests {
                 }),
             }),
             json!({
-                "type": "status", "user": "u1", "online": true, "availability": "DoNotDisturb",
+                "type": "status", "user": "u1", "heartbeat_ago_ms": 1000, "availability": "DoNotDisturb",
                 "status": { "emoji": "🌴", "text": "Vacation" },
             }),
         );

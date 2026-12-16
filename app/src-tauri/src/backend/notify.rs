@@ -38,7 +38,7 @@ pub(super) fn mentions_me(sh: &Shared, m: &Message) -> bool {
 
 /// How long a connection may have been dead before Mostik noticed it: Xiva pings once a minute,
 /// a connection silent for one and a half of that is dropped, checked every 10 s; a reset
-/// comes with the next heartbeat, a minute apart.
+/// comes with the next heartbeat, half a minute apart.
 const NOTICED_LATE_MCS: Timestamp = 3 * 60 * 1_000_000;
 
 /// What a connection that went down had seen: the last message of each chat (`Shared::last`)

@@ -482,6 +482,9 @@ pub const FOLDERS_STALE: &str = "folder save conflict";
 
 // Presence.
 
+/// How many people one [`Presence`] request asks about at most: the rest are left out.
+pub const PRESENCE_MAX: usize = 150;
+
 /// Presence of these people.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

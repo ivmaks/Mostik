@@ -98,12 +98,13 @@ impl Availability {
     }
 }
 
-/// Presence and status of a person: "online" from the last `Heartbeat` and `UserStatus`.
+/// Presence and status of a person: from the last `Heartbeat` and `UserStatus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceInfo {
     pub user: UserId,
-    /// `None` means nothing is known about the presence.
-    pub online: Option<bool>,
+    /// How long ago the last `Heartbeat` was, by Telemost's clock. `None` means nothing is known
+    /// about the presence.
+    pub heartbeat_ago_ms: Option<u64>,
     pub availability: Availability,
     pub status: Option<CustomStatus>,
 }

@@ -977,7 +977,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
         let (availability, status) = user_status(us, sm, crate::clock::now_mcs())?;
         return Some(LiveEvent::Status(PresenceInfo {
             user: from?,
-            online: None,
+            heartbeat_ago_ms: None,
             availability,
             status,
         }));
@@ -1347,7 +1347,7 @@ pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
                 user_status(m.pointer("/ClientMessage/UserStatus").unwrap_or(&Value::Null), m, now)?;
             Some(PresenceInfo {
                 user,
-                online: None,
+                heartbeat_ago_ms: None,
                 availability,
                 status,
             })
@@ -1355,16 +1355,12 @@ pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
         .collect()
 }
 
-/// How many microseconds after the last `Heartbeat` a person counts as online. Other clients
-/// (web, mobile, background tabs) send it less often than once a minute, so a short window makes
-/// the dot blink between pushes; 10 minutes covers their interval.
-const ONLINE_WINDOW_MCS: u64 = 10 * 60 * 1_000_000;
-
-/// "Online" from the `subscribe` response with `MessageBodyType: 2` (last `Heartbeat` and `CurrentTime`).
-pub fn online_from_heartbeat(v: &Value) -> Option<bool> {
+/// How many milliseconds ago the last `Heartbeat` was, from the `subscribe` response with
+/// `MessageBodyType: 2` (`LastMessage` and `CurrentTime`).
+pub fn heartbeat_ago_ms(v: &Value) -> Option<u64> {
     let last = n(v, &["LastMessage", "ServerMessageInfo", "Timestamp"])?;
     let now = n(v, &["CurrentTime"])?;
-    Some(now.saturating_sub(last) < ONLINE_WINDOW_MCS)
+    Some(now.saturating_sub(last) / 1000)
 }
 
 /// `get_users_data` answers about at most this many people: the rest of a longer list is
@@ -2781,10 +2777,12 @@ mod tests {
             (Availability::Default, Availability::Away)
         );
         let hb = |ago: u64| json!({"CurrentTime": 10_000_000_000u64, "LastMessage": {"ServerMessageInfo": {"Timestamp": 10_000_000_000u64 - ago}}});
-        assert_eq!(online_from_heartbeat(&hb(60_000_000)), Some(true));
-        assert_eq!(online_from_heartbeat(&hb(5 * 60_000_000)), Some(true));
-        assert_eq!(online_from_heartbeat(&hb(15 * 60_000_000)), Some(false));
-        assert_eq!(online_from_heartbeat(&json!({})), None);
+        assert_eq!(heartbeat_ago_ms(&hb(60_000_000)), Some(60_000));
+        // Nothing heard from this person yet: no `LastMessage`.
+        assert_eq!(
+            heartbeat_ago_ms(&json!({"CurrentTime": 1, "HeartbeatAccessGranted": true})),
+            None
+        );
     }
 
     #[test]

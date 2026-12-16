@@ -90,14 +90,31 @@ pub(super) fn add_direct_chat(c: Ctx, dm: mostik_ipc::DirectChat) -> ChatId {
     id
 }
 
-/// How long after a pushed `Heartbeat` a person stays online, whatever a poll says
-/// (the same window as `ONLINE_WINDOW_MCS` in `mostik-yandex`).
+/// How long after their last `Heartbeat` a person stays online. Phones send it less often than once
+/// a minute, so a short window would make the dot blink.
 const ONLINE_WINDOW_MS: f64 = 10.0 * 60.0 * 1000.0;
 
+/// How often everyone's presence is asked for. Telemost pushes only the heartbeats of a focused
+/// window: someone working in another window is known online from these polls alone, so two of
+/// them fit into [`ONLINE_WINDOW_MS`], should one fail. The subscription they renew lives 10 minutes.
+pub const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+
 thread_local! {
-    /// When the last `Heartbeat` push of each person arrived (local time, ms).
+    /// When the last `Heartbeat` of each person was (local time, ms), pushed or found by a poll.
     static LAST_HEARTBEAT: std::cell::RefCell<std::collections::HashMap<UserId, f64>> =
         Default::default();
+    /// The people the last poll asked about, and those asked about since.
+    static ASKED: std::cell::RefCell<std::collections::HashSet<UserId>> = Default::default();
+}
+
+/// Records what a poll found, unless a push has brought a newer heartbeat.
+fn note_polled(last: &mut std::collections::HashMap<UserId, f64>, list: &[PresenceInfo], now: f64) {
+    for p in list {
+        if let Some(ago) = p.heartbeat_ago_ms {
+            let at = last.entry(p.user.clone()).or_insert(f64::MIN);
+            *at = at.max(now - ago as f64);
+        }
+    }
 }
 
 /// Records freshness even when a heartbeat changes nothing the UI displays.
@@ -117,11 +134,12 @@ fn set_online(s: &mut Snapshot, user: &UserId) -> bool {
 }
 
 /// Applies presence and statuses to the people of the snapshot. We always count ourselves as online:
-/// while Mostik runs, it sends `Heartbeat`. A poll does not turn gray someone whose `Heartbeat`
-/// push came within the online window: the poll may lag behind the push.
+/// while Mostik runs, it sends `Heartbeat`. Others are online by their last heartbeat, pushed or
+/// polled: the poll may lag behind the push.
 pub fn apply_presence(c: Ctx, list: Vec<PresenceInfo>) {
     let now = js_sys::Date::now();
-    LAST_HEARTBEAT.with_borrow(|m| {
+    LAST_HEARTBEAT.with_borrow_mut(|m| {
+        note_polled(m, &list, now);
         let fresh = |user: &UserId| m.get(user).is_some_and(|t| now - t < ONLINE_WINDOW_MS);
         c.snap.try_maybe_update(|s| (update_presence(s, list, fresh), ()));
     });
@@ -145,9 +163,9 @@ fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&Us
         {
             incoming.until = current.until;
         }
-        let presence = match p.online {
-            Some(online) if u.id != s.me => {
-                if online || fresh(&u.id) {
+        let presence = match p.heartbeat_ago_ms {
+            Some(_) if u.id != s.me => {
+                if fresh(&u.id) {
                     Presence::Online
                 } else {
                     Presence::Offline
@@ -163,8 +181,8 @@ fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&Us
     changed
 }
 
-/// Turns gray the people whose last pushed `Heartbeat` is older than the online window: going
-/// offline is not pushed. People known online only from a poll wait for the next poll.
+/// Turns gray the people whose last `Heartbeat` is older than the online window: going offline is
+/// not pushed.
 pub fn expire_presence(c: Ctx) {
     let now = js_sys::Date::now();
     let stale: Vec<UserId> = LAST_HEARTBEAT.with_borrow(|m| {
@@ -192,31 +210,62 @@ pub fn expire_presence(c: Ctx) {
     }
 }
 
-/// Requests the presence of everyone in the snapshot (direct chat peers first).
+fn direct_peers(s: &Snapshot) -> Vec<UserId> {
+    let peer = |ch: &Chat| match &ch.kind {
+        ChatKind::Direct { peer } => Some(peer.clone()),
+        _ => None,
+    };
+    s.chats.iter().filter_map(peer).collect()
+}
+
+/// Requests the presence of everyone in the snapshot (the open profile and direct chat peers first).
 pub fn refresh_presence(c: Ctx) {
     if !c.live {
         return;
     }
-    let guids: Vec<String> = c.snap.with_untracked(|s| {
-        let mut ids: Vec<String> = s
-            .chats
-            .iter()
-            .filter_map(|ch| match &ch.kind {
-                ChatKind::Direct { peer } => Some(peer.0.clone()),
-                _ => None,
-            })
-            .collect();
-        ids.push(s.me.0.clone());
-        for u in &s.users {
-            if !ids.contains(&u.id.0) {
-                ids.push(u.id.0.clone());
+    let profile = c.profile.get_untracked();
+    let ids = c.snap.with_untracked(|s| {
+        let mut ids: Vec<UserId> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let all = s.users.iter().map(|u| u.id.clone());
+        for id in profile
+            .into_iter()
+            .chain(direct_peers(s))
+            .chain([s.me.clone()])
+            .chain(all)
+        {
+            if ids.len() < mostik_ipc::cmd::PRESENCE_MAX && seen.insert(id.clone()) {
+                ids.push(id);
             }
         }
         ids
     });
+    ASKED.set(ids.iter().cloned().collect());
+    ask_presence(c, ids);
+}
+
+fn ask_presence(c: Ctx, ids: Vec<UserId>) {
     spawn_local(async move {
-        if let Ok(list) = bridge::presence(guids).await {
-            apply_presence(c, list);
+        match bridge::presence(ids.into_iter().map(|id| id.0).collect()).await {
+            Ok(list) => apply_presence(c, list),
+            Err(e) => leptos::logging::warn!("presence: {e}"),
+        }
+    });
+}
+
+/// Asks at once about a person the last poll did not cover, when their profile opens or a direct
+/// chat with them appears: they would look offline until the next poll.
+pub fn watch_new_people(c: Ctx) {
+    let peers = Memo::new(move |_| c.snap.with(direct_peers));
+    Effect::new(move |_| {
+        let shown: Vec<UserId> = peers.get().into_iter().chain(c.profile.get()).collect();
+        // The first poll of a session covers everyone.
+        if !c.live || c.phase.get() != Phase::Ready || ASKED.with_borrow(|a| a.is_empty()) {
+            return;
+        }
+        let new: Vec<UserId> = ASKED.with_borrow_mut(|a| shown.into_iter().filter(|id| a.insert(id.clone())).collect());
+        if !new.is_empty() {
+            ask_presence(c, new);
         }
     });
 }
@@ -315,7 +364,7 @@ pub fn set_status(c: Ctx, change: StatusChange) {
             c,
             vec![PresenceInfo {
                 user: me.clone(),
-                online: Some(true),
+                heartbeat_ago_ms: None,
                 availability,
                 status: status.clone(),
             }],
@@ -394,7 +443,7 @@ mod tests {
             assert_eq!(until, Some(1_800_000_000));
             let mut echo = PresenceInfo {
                 user: s.me.clone(),
-                online: Some(true),
+                heartbeat_ago_ms: None,
                 availability,
                 status,
             };
@@ -443,7 +492,7 @@ mod tests {
             s.paused = Some(Pause { until });
             let mut echo = PresenceInfo {
                 user: s.me.clone(),
-                online: Some(true),
+                heartbeat_ago_ms: None,
                 availability,
                 status,
             };
@@ -513,6 +562,31 @@ mod tests {
         });
     }
 
+    /// Someone working in another window sends heartbeats that only a poll finds: they stay online
+    /// though the last push (from when their window had the focus) is long past.
+    #[test]
+    fn a_polled_heartbeat_keeps_a_person_online_as_a_pushed_one_does() {
+        let user = UserId("anna".into());
+        let poll = |ago| PresenceInfo {
+            user: user.clone(),
+            heartbeat_ago_ms: ago,
+            availability: Availability::Default,
+            status: None,
+        };
+        let pushed = 1_000.0;
+        let mut last = std::collections::HashMap::from([(user.clone(), pushed)]);
+        let now = pushed + ONLINE_WINDOW_MS + 60_000.0;
+        note_polled(&mut last, &[poll(None)], now);
+        assert_eq!(last[&user], pushed);
+        note_polled(&mut last, &[poll(Some(20_000))], now);
+        assert_eq!(last[&user], now - 20_000.0);
+        // A poll answered late does not take a newer heartbeat back.
+        note_polled(&mut last, &[poll(Some(90_000))], now);
+        assert_eq!(last[&user], now - 20_000.0);
+        // The next poll comes before that heartbeat grows old, even if one fails.
+        assert!(2.0 * PRESENCE_EVERY.as_millis() as f64 + 90_000.0 < ONLINE_WINDOW_MS);
+    }
+
     #[test]
     fn presence_updates_compare_status_availability_and_effective_presence() {
         let mut s = mostik_core::mock::demo(0);
@@ -520,20 +594,20 @@ mod tests {
         let status = s.user(&user).unwrap().status.clone();
         let mut poll = PresenceInfo {
             user: user.clone(),
-            online: Some(false),
+            heartbeat_ago_ms: Some(3_600_000),
             availability: Availability::Default,
             status,
         };
         let me = PresenceInfo {
             user: s.me.clone(),
-            online: Some(false),
+            heartbeat_ago_ms: Some(3_600_000),
             availability: Availability::Default,
             status: s.user(&s.me).unwrap().status.clone(),
         };
         assert!(!update_presence(&mut s, vec![poll.clone(), me], |_| true));
         assert!(update_presence(&mut s, vec![poll.clone()], |_| false));
         assert_eq!(s.user(&user).unwrap().presence, Presence::Offline);
-        poll.online = None;
+        poll.heartbeat_ago_ms = None;
         poll.availability = Availability::Away;
         assert!(update_presence(&mut s, vec![poll.clone()], |_| true));
         assert_eq!(s.user(&user).unwrap().presence, Presence::Offline);

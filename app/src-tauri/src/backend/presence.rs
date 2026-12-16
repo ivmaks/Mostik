@@ -33,7 +33,8 @@ async fn subscribe_body(live: &Live, extra: Value) -> Result<Value, String> {
     Ok(body)
 }
 
-/// Presence and statuses of people. The subscription also enables pushes of their changes for 10 minutes.
+/// Presence and statuses of people. The subscription also enables pushes of their changes for 10 minutes:
+/// all changes of the status, but of the heartbeats only those of a focused window (see [`start_heartbeat`]).
 #[tauri::command]
 pub async fn presence(
     state: tauri::State<'_, AppState>,
@@ -41,17 +42,23 @@ pub async fn presence(
 ) -> Result<Out<cmd::Presence>, String> {
     let GuidsArgs { guids } = args;
     let live = live(&state).await?;
-    let guids: Vec<String> = guids.into_iter().take(150).map(|g| g.0).collect();
+    let guids: Vec<String> = guids.into_iter().take(cmd::PRESENCE_MAX).map(|g| g.0).collect();
     let mut out: BTreeMap<String, mostik_core::PresenceInfo> = BTreeMap::new();
+    // Only the people whose statuses came: without one the person would be shown with none set.
+    let mut asked: Vec<String> = vec![];
     for chunk in guids.chunks(50) {
         let body = subscribe_body(&live, json!({ "ToGuids": chunk, "MessageBodyTypes": [26] })).await?;
-        if let Ok(v) = live.xiva.call("subscribe", &body, 20).await {
-            for p in convert::statuses_from_subscribe(&v) {
-                out.insert(p.user.0.clone(), p);
+        match live.xiva.call("subscribe", &body, 20).await {
+            Ok(v) => {
+                for p in convert::statuses_from_subscribe(&v) {
+                    out.insert(p.user.0.clone(), p);
+                }
+                asked.extend_from_slice(chunk);
             }
+            Err(e) => eprintln!("presence: no statuses of {} people: {e}", chunk.len()),
         }
     }
-    for chunk in guids.chunks(10) {
+    for chunk in asked.chunks(10) {
         let jobs = chunk.iter().map(|g| {
             let live = live.clone();
             let g = g.clone();
@@ -60,18 +67,18 @@ pub async fn presence(
                     .await
                     .ok()?;
                 let v = live.xiva.call("subscribe", &body, 20).await.ok()?;
-                Some((g, convert::online_from_heartbeat(&v)))
+                Some((g, convert::heartbeat_ago_ms(&v)))
             }
         });
-        for (g, online) in futures_util::future::join_all(jobs).await.into_iter().flatten() {
+        for (g, ago) in futures_util::future::join_all(jobs).await.into_iter().flatten() {
             out.entry(g.clone())
                 .or_insert(mostik_core::PresenceInfo {
                     user: UserId(g),
-                    online: None,
+                    heartbeat_ago_ms: None,
                     availability: Default::default(),
                     status: None,
                 })
-                .online = online;
+                .heartbeat_ago_ms = ago;
         }
     }
     Ok(out.into_values().collect())
@@ -136,7 +143,16 @@ pub fn clear_meeting_status_later(app: AppHandle) {
     });
 }
 
-/// Tells Telemost once a minute that you are online: "active" if the window is focused, otherwise "background".
+/// How often Mostik says you are online, as the web client does (`heartbeat_send_interval_ms`):
+/// there a person is online for a minute after the last one, so once a minute made them blink.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+
+/// How soon the heartbeat is tried again while there is no connection.
+const HEARTBEAT_RETRY: Duration = Duration::from_secs(5);
+
+/// Tells Telemost that you are online: "active" if the window is focused, otherwise "background".
+/// Telemost pushes only the "active" ones to other people (checked on 2026-12-16): the
+/// "background" ones they find when they ask, see [`presence`].
 pub(super) fn start_heartbeat(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.heartbeat_running.swap(true, Ordering::SeqCst) {
@@ -146,14 +162,19 @@ pub(super) fn start_heartbeat(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             let state = app.state::<AppState>();
-            if let Ok(live) = live(&state).await {
+            let pause = if let Ok(live) = live(&state).await {
                 let focused = app
                     .get_webview_window("main")
                     .and_then(|w| w.is_focused().ok())
                     .unwrap_or(false);
-                let _ = push(&live, json!({ "Heartbeat": { "Type": if focused { 2 } else { 1 } } })).await;
-            }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+                if let Err(e) = push(&live, json!({ "Heartbeat": { "Type": if focused { 2 } else { 1 } } })).await {
+                    eprintln!("heartbeat: {e}");
+                }
+                HEARTBEAT_EVERY
+            } else {
+                HEARTBEAT_RETRY
+            };
+            tokio::time::sleep(pause).await;
         }
     });
 }
