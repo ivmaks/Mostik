@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mostik_core::ChatId;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use mostik_core::markup::MEETING_HOSTS;
+pub use mostik_core::markup::is_meeting_url;
 use mostik_yandex::session::CookieJar;
 use tauri::{AppHandle, Emitter, Manager, Url};
 use tokio::sync::Mutex;
@@ -42,9 +45,6 @@ pub const BUSY: &str = mostik_ipc::cmd::CALL_BUSY;
 
 /// The user signed out while the call was opening: the login screen is all they see.
 pub(crate) const SIGNED_OUT: &str = "the session has ended";
-
-/// Hosts of the Telemost meeting pages.
-const MEETING_HOSTS: [&str; 2] = ["telemost.360.yandex.ru", "telemost.yandex.ru"];
 
 /// Initial size of the call window: compact, like the Slack huddle window.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -89,34 +89,15 @@ const ENDED_KEPT: usize = 8;
 /// How long a call being ended holds back the exit of Mostik and the next call.
 const ENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn is_meeting_host(u: &Url) -> bool {
     u.host_str().is_some_and(|h| MEETING_HOSTS.contains(&h))
 }
 
-/// Whether the link is a Telemost meeting (`https://telemost.yandex.ru/j/…`, or the bare
-/// meeting page `/private-join/…`).
-pub fn is_meeting_url(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|u| {
-        u.scheme() == "https"
-            && is_meeting_host(&u)
-            && ["/j/", "/private-join/"]
-                .iter()
-                .any(|p| u.path().strip_prefix(p).is_some_and(|id| !id.is_empty()))
-    })
-}
-
-/// Cookie domain as it reaches the call window: a domain cookie (`.yandex.ru`), so that
-/// `Session_id` of `yandex.ru` also goes to `telemost.360.yandex.ru`. The jar keeps the domain
-/// without the dot, and the HTTP client matches subdomains too.
+/// A leading dot makes this a domain cookie in both Chromium and WebView2.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn cookie_domain(domain: &str) -> String {
     format!(".{}", domain.trim_start_matches('.'))
-}
-
-/// A `__Host-` cookie must stay on its own host: browsers refuse it with a `Domain`.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn host_only(name: &str) -> bool {
-    name.starts_with("__Host-")
 }
 
 /// How long the meeting page must be open before leaving it counts as the end of the call.
@@ -1295,26 +1276,28 @@ mod imp {
         (name == "chromium-browser" && Path::new("/snap/bin/chromium").exists()).then(|| "chromium".to_owned())
     }
 
-    /// Session cookies in the `Storage.setCookies` format. They have no expiry, but Chromium
-    /// writes such cookies to the profile's cookie database all the same (a desktop profile
-    /// persists session cookies and drops them at its next start), and with
-    /// `--password-store=basic` their values are encrypted with a key known to everyone: the
-    /// profile itself must not outlive the call (see `profile_dir`). The jar keeps domains without the leading dot
-    /// (`yandex.ru`), and the HTTP client matches them with subdomains, so here they are domain
-    /// cookies too: `Session_id` of `yandex.ru` must reach `telemost.360.yandex.ru`. Yandex sets
-    /// its session cookies with `SameSite=None`, and so do we.
+    /// Chromium writes even session cookies to its profile, so the profile must not outlive
+    /// the call (see `profile_dir`). A host-only cookie takes a URL instead of a Domain.
     fn cookies(jar: &CookieJar) -> Vec<Value> {
         jar.cookies
             .iter()
+            .filter(|c| !c.expired())
             .map(|c| {
                 let mut v = json!({
                     "name": c.name,
                     "value": c.value,
-                    "path": "/",
+                    "path": c.path,
+                    "httpOnly": c.http_only,
+                    // The call profile only needs HTTPS, including for SameSite=None cookies.
                     "secure": true,
-                    "sameSite": "None",
                 });
-                if super::host_only(&c.name) {
+                if let Some(site) = &c.same_site {
+                    v["sameSite"] = json!(site);
+                }
+                if let Some(at) = c.expires {
+                    v["expires"] = json!(at);
+                }
+                if c.on_host_only() {
                     v["url"] = json!(format!("https://{}/", c.domain.trim_start_matches('.')));
                 } else {
                     v["domain"] = json!(super::cookie_domain(&c.domain));
@@ -1409,11 +1392,35 @@ b{{color:#f8f8f8;font-size:17px}}
                     name: "__Host-x".into(),
                     value: "1".into(),
                     domain: "telemost.360.yandex.ru".into(),
+                    host_only: false,
+                    ..Default::default()
                 }],
             };
             let c = cookies(&jar);
             assert_eq!(c[0]["url"], "https://telemost.360.yandex.ru/");
             assert!(c[0].get("domain").is_none());
+        }
+
+        #[test]
+        fn call_cookies_keep_their_restrictions() {
+            let mut jar = CookieJar::default();
+            let host = "telemost.360.yandex.ru";
+            jar.set_cookie(
+                host,
+                "/",
+                "s=v; Path=/j; HttpOnly; Secure; SameSite=Strict; Max-Age=3600",
+            );
+            jar.set_cookie(host, "/", "old=v");
+            jar.cookies[1].expires = Some(0);
+            let got = cookies(&jar);
+            assert_eq!(got.len(), 1);
+            assert_eq!(
+                got[0],
+                json!({
+                    "name":"s", "value":"v", "path":"/j", "httpOnly":true, "secure":true,
+                    "sameSite":"Strict", "url":"https://telemost.360.yandex.ru/", "expires":jar.cookies[0].expires
+                })
+            );
         }
 
         #[test]
@@ -1423,6 +1430,9 @@ b{{color:#f8f8f8;font-size:17px}}
                 name: "Session_id".into(),
                 value: "s".into(),
                 domain: domain.into(),
+                host_only: false,
+                same_site: Some("None".into()),
+                ..Default::default()
             };
             let jar = CookieJar {
                 cookies: vec![cookie("yandex.ru"), cookie(".yandex.ru")],
@@ -1563,6 +1573,8 @@ b{{color:#f8f8f8;font-size:17px}}
                     name: "mostik_test".into(),
                     value: "1".into(),
                     domain: "yandex.ru".into(),
+                    host_only: false,
+                    ..Default::default()
                 }],
             };
             cdp.send("Storage.setCookies", json!({ "cookies": cookies(&jar) }), None)
@@ -1924,7 +1936,8 @@ mod imp {
     use tauri::webview::{Color, PermissionKind, PermissionResponse};
     use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, ICoreWebView2_2, ICoreWebView2NewWindowRequestedEventArgs,
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT, ICoreWebView2_2, ICoreWebView2NewWindowRequestedEventArgs,
         ICoreWebView2NewWindowRequestedEventArgs3,
     };
     use webview2_com::{NewWindowRequestedEventHandler, take_pwstr};
@@ -2079,23 +2092,9 @@ mod imp {
         }
     }
 
-    /// Puts the session cookies into the WebView2 profile as domain cookies (`.yandex.ru`), as on
-    /// Linux. Tauri's `set_cookie` cannot: the `cookie` crate hands out the domain without its
-    /// leading dot, and to WebView2 `yandex.ru` without the dot means that host only, so
-    /// `telemost.360.yandex.ru` would not get `Session_id`.
+    /// WebView2 needs the leading dot of a domain cookie, which Tauri's set_cookie strips.
     async fn set_cookies(window: &WebviewWindow, jar: &CookieJar) -> Result<(), String> {
-        let cookies: Vec<(String, String, String)> = jar
-            .cookies
-            .iter()
-            .map(|c| {
-                let domain = if super::host_only(&c.name) {
-                    c.domain.trim_start_matches('.').to_owned()
-                } else {
-                    super::cookie_domain(&c.domain)
-                };
-                (c.name.clone(), c.value.clone(), domain)
-            })
-            .collect();
+        let cookies = jar.cookies.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         window
             .with_webview(move |pw| {
@@ -2105,20 +2104,33 @@ mod imp {
                         let webview: ICoreWebView2_2 = pw.controller().CoreWebView2()?.cast()?;
                         let manager = webview.CookieManager()?;
                         // One cookie WebView2 refuses must not cost the others, `Session_id` among them.
-                        for (name, value, domain) in &cookies {
+                        for c in cookies.iter().filter(|c| !c.expired()) {
+                            let domain = if c.on_host_only() {
+                                c.domain.trim_start_matches('.').to_owned()
+                            } else {
+                                super::cookie_domain(&c.domain)
+                            };
                             let added = (|| -> windows_core::Result<()> {
                                 let cookie = manager.CreateCookie(
-                                    &HSTRING::from(name),
-                                    &HSTRING::from(value),
-                                    &HSTRING::from(domain),
-                                    &HSTRING::from("/"),
+                                    &HSTRING::from(&c.name),
+                                    &HSTRING::from(&c.value),
+                                    &HSTRING::from(&domain),
+                                    &HSTRING::from(&c.path),
                                 )?;
                                 cookie.SetIsSecure(true)?;
-                                cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE)?;
+                                cookie.SetIsHttpOnly(c.http_only)?;
+                                if let Some(at) = c.expires {
+                                    cookie.SetExpires(at as f64)?;
+                                }
+                                cookie.SetSameSite(match c.same_site.as_deref() {
+                                    Some("Strict") => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+                                    Some("None") => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                                    _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                                })?;
                                 manager.AddOrUpdateCookie(&cookie)
                             })();
                             if let Err(e) = added {
-                                eprintln!("call: cookie {name} for {domain} not set: {e}");
+                                eprintln!("call: cookie {} for {domain} not set: {e}", c.name);
                             }
                         }
                         Ok(())

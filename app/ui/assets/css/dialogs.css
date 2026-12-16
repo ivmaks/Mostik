@@ -20,6 +20,7 @@
 .modal h2 { margin: 0; color: var(--text-strong); font-size: 22px; font-weight: 900; }
 .modal p { margin: 12px 0 0; }
 .modal .muted { color: var(--text-muted); font-size: 13px; }
+.modal .meeting-address { max-height: 40vh; overflow-y: auto; padding-right: 10px; }
 
 /* "Report a bug". Taller than a short window at a large zoom: it scrolls, so that its buttons stay
    in reach. The link, shown when the browser did not start, is selected whole on focus. */

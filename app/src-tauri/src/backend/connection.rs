@@ -515,6 +515,10 @@ async fn connect_probed(
     result
 }
 
+fn check_session(jar: &CookieJar) -> Result<(), ConnectError> {
+    jar.has_session().then_some(()).ok_or(ConnectError::Unauthorized)
+}
+
 async fn connect_inner(
     app: &AppHandle,
     state: &AppState,
@@ -522,6 +526,7 @@ async fn connect_inner(
     generation: u64,
     probe: &mut Value,
 ) -> Result<(Snapshot, Live), ConnectError> {
+    check_session(&jar)?;
     let ua = identity::user_agent(identity::BROWSER_UA);
     probe["cookies"] = json!(
         jar.cookies
@@ -757,6 +762,18 @@ async fn connect_inner(
 mod tests {
     use super::reconnect_pause;
     use std::time::Duration;
+
+    #[test]
+    fn expiry_before_reconnect_is_an_authentication_failure() {
+        let mut jar = super::CookieJar::default();
+        jar.set_cookie("yandex.ru", "/", "Session_id=s; Domain=yandex.ru; Secure; HttpOnly");
+        assert!(super::check_session(&jar).is_ok());
+        jar.cookies[0].expires = Some(1);
+        assert!(matches!(
+            super::check_session(&jar),
+            Err(super::ConnectError::Unauthorized)
+        ));
+    }
 
     #[test]
     fn reconnect_pauses_grow_with_jitter() {

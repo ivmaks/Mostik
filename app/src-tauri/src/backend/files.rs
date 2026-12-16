@@ -1439,12 +1439,9 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         }
     };
     if on_disk > cmd::MAX_UPLOAD {
-        let file = match kept {
-            Some(bytes) => DiskFile::Memory(bytes),
-            None => DiskFile::Path(p.to_owned()),
-        };
         let video = mime.type_() == "video";
         let to = DiskTarget {
+            path: p,
             chat: &target,
             name: &name,
             video,
@@ -1452,7 +1449,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
             size: on_disk,
             stamp,
         };
-        return upload_to_disk(&mut web, to, file, disk, disk_step, progress).await;
+        return upload_to_disk(&mut web, to, kept, disk, disk_step, progress).await;
     }
     let bytes = match kept {
         Some(bytes) => bytes,
@@ -1487,6 +1484,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
 fn upload_error(name: &str, error: WebError) -> String {
     let reason = match &error {
         WebError::DiskFull => cmd::DISK_FULL,
+        WebError::FileChanged => cmd::FILE_CHANGED,
         WebError::DiskTooLarge => cmd::DISK_FILE_TOO_LARGE,
         WebError::Stalled => cmd::UPLOAD_STALLED,
         WebError::BadResponse(s) if s.starts_with("upload: HTTP ") && s.ends_with(" bad_file") => cmd::FILE_REFUSED,
@@ -1516,6 +1514,7 @@ fn carried(done: DiskUpload, size: u64, stamp: Option<std::time::SystemTime>) ->
 /// Where a file through Yandex Disk goes: chat `chat`, under `name`; a `video` gets a preview.
 /// `size` and `stamp` (when it was last changed) tell the file from one changed since a try before.
 struct DiskTarget<'a> {
+    path: &'a std::path::Path,
     chat: &'a str,
     name: &'a str,
     video: bool,
@@ -1533,12 +1532,13 @@ struct DiskTarget<'a> {
 async fn upload_to_disk(
     web: &mut WebClient,
     to: DiskTarget<'_>,
-    file: DiskFile,
+    kept: Option<bytes::Bytes>,
     done: DiskUpload,
     step: Arc<dyn Fn(DiskUpload) + Send + Sync>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
 ) -> Result<Uploaded, String> {
     let DiskTarget {
+        path,
         chat,
         name,
         video,
@@ -1558,6 +1558,10 @@ async fn upload_to_disk(
             location
         }
         None => {
+            let file = match kept {
+                Some(bytes) => DiskFile::Memory(bytes),
+                None => DiskFile::open(path, size, stamp).await.map_err(&failed)?,
+            };
             progress(0, size);
             let moved = Arc::new(Moved::default());
             let sent = {
@@ -1567,7 +1571,8 @@ async fn upload_to_disk(
                     progress(sent, size);
                 }) as Arc<dyn Fn(u64) + Send + Sync>
             };
-            let fresh = match old_url_to_use(web, &disk, std::time::Instant::now()).await {
+            let old = old_url_to_use(&disk, std::time::Instant::now(), async |url| web.disk_offset(url).await).await;
+            let fresh = match old {
                 Some(url) => match web.disk_put(&url, &file, size, true, sent.clone()).await {
                     Ok(location) => Some(location),
                     // Broken off again: the next retry goes on at the same address, unless it
@@ -1577,7 +1582,9 @@ async fn upload_to_disk(
                         step(disk.clone());
                         return Err(failed(e));
                     }
-                    Err(e @ WebError::DiskTooLarge) => return Err(failed(e)),
+                    Err(e @ (WebError::DiskTooLarge | WebError::FileChanged | WebError::Read(_))) => {
+                        return Err(failed(e));
+                    }
                     // The address no longer takes the file (an expired one may answer as if the
                     // Disk were full): a new one, from the start; the Disk tells there if it is.
                     Err(e) => {
@@ -1640,10 +1647,14 @@ async fn upload_to_disk(
 
 /// The Disk address of a try before to go on at, if any (see [`OldUrl`]): one quiet for long only
 /// if it answers when asked how much it has.
-async fn old_url_to_use(web: &WebClient, disk: &DiskUpload, now: std::time::Instant) -> Option<String> {
+async fn old_url_to_use(
+    disk: &DiskUpload,
+    now: std::time::Instant,
+    probe: impl AsyncFnOnce(&str) -> Result<u64, WebError>,
+) -> Option<String> {
     match disk.old_url(now) {
         OldUrl::GoOn(url) => Some(url.to_owned()),
-        OldUrl::Ask(url) => match web.disk_offset(url).await {
+        OldUrl::Ask(url) => match probe(url).await {
             Ok(_) => Some(url.to_owned()),
             Err(e) => {
                 eprintln!("disk upload: the address quiet for long does not answer ({e}), a new one");
@@ -1705,6 +1716,7 @@ mod tests {
                 WebError::BadResponse("upload: HTTP 400 bad_file".into()),
                 cmd::FILE_REFUSED,
             ),
+            (WebError::FileChanged, cmd::FILE_CHANGED),
             (WebError::DiskFull, cmd::DISK_FULL),
             (WebError::DiskTooLarge, cmd::DISK_FILE_TOO_LARGE),
             (WebError::Stalled, cmd::UPLOAD_STALLED),
@@ -2037,6 +2049,7 @@ mod tests {
         let steps = Arc::new(std::sync::Mutex::new(0));
         let counted = steps.clone();
         let to = DiskTarget {
+            path: std::path::Path::new("/nonexistent/x.bin"),
             chat: "0/0/c",
             name: "x.bin",
             video: false,
@@ -2047,7 +2060,7 @@ mod tests {
         let got = upload_to_disk(
             &mut web,
             to,
-            DiskFile::Path("/nonexistent/x.bin".into()),
+            None,
             done,
             Arc::new(move |_| *counted.lock().unwrap() += 1),
             Arc::new(|_, _| {}),
@@ -2159,7 +2172,12 @@ mod tests {
     /// that refuses or does not answer gives way to a new one; a lately active one is not asked.
     #[tokio::test]
     async fn an_address_quiet_for_long_is_asked_first() {
-        let web = WebClient::new(Default::default(), "Mostik/test".into()).unwrap();
+        // The real Disk probe only accepts Yandex HTTPS URLs. Exercise the same HEAD on loopback.
+        async fn probe(url: &str) -> Result<u64, WebError> {
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            http.head(url).send().await?.error_for_status()?;
+            Ok(0)
+        }
         let now = std::time::Instant::now();
         let quiet = |url: &str| DiskUpload {
             url: Some(url.into()),
@@ -2170,26 +2188,26 @@ mod tests {
         let ok = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
         let (url, asked) = fake_disk(ok).await;
         assert_eq!(
-            old_url_to_use(&web, &quiet(&url), later).await.as_deref(),
+            old_url_to_use(&quiet(&url), later, probe).await.as_deref(),
             Some(url.as_str())
         );
         assert_eq!(*asked.lock().unwrap(), ["HEAD"]);
         // Lately active: gone on at with no question.
         assert_eq!(
-            old_url_to_use(&web, &quiet(&url), now).await.as_deref(),
+            old_url_to_use(&quiet(&url), now, probe).await.as_deref(),
             Some(url.as_str())
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
         let gone = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let (url, asked) = fake_disk(gone).await;
-        assert_eq!(old_url_to_use(&web, &quiet(&url), later).await, None);
+        assert_eq!(old_url_to_use(&quiet(&url), later, probe).await, None);
         assert_eq!(*asked.lock().unwrap(), ["HEAD"]);
         // Nobody there.
         let closed = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/upload-target/x", listener.local_addr().unwrap())
         };
-        assert_eq!(old_url_to_use(&web, &quiet(&closed), later).await, None);
+        assert_eq!(old_url_to_use(&quiet(&closed), later, probe).await, None);
     }
 
     #[test]

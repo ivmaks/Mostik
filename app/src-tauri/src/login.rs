@@ -55,6 +55,127 @@ fn bare(url: &Url) -> String {
     format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
 }
 
+#[cfg(not(target_os = "macos"))]
+type Cookies = Vec<tauri::webview::Cookie<'static>>;
+
+/// Tauri waits on a channel for cookies_for_url and unwraps the result. Closing the
+/// window during that wait can drop the sender before it answers.
+#[cfg(not(target_os = "macos"))]
+fn cookie_query(query: impl FnOnce() -> tauri::Result<Cookies>) -> Result<Cookies, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(query))
+        .map_err(|_| "login window closed".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+/// Tauri's Cookie::domain() strips the leading dot. Ask the browser's cookie store which
+/// cookies apply to a child host, once per domain and path. No network request is made.
+#[cfg(not(target_os = "macos"))]
+fn browser_jar(
+    mut all: impl FnMut() -> Result<Cookies, String>,
+    mut for_url: impl FnMut(Url) -> Result<Cookies, String>,
+) -> Result<CookieJar, String> {
+    let mut read = || {
+        let mut jar = CookieJar::from_cookies(all()?.iter().map(|c| StoredCookie::from_browser(c, true)));
+        let mut scopes = std::collections::HashMap::new();
+        for c in &mut jar.cookies {
+            let Ok(mut url) = Url::parse(&format!("https://scope.{}/", c.domain)) else {
+                continue;
+            };
+            url.set_path(&c.path);
+            // A failed lookup leaves other cookies host-only. Cache the failure too:
+            // a session cookie sharing this scope must still trigger a fresh read.
+            let matching = match scopes.entry(url.clone()).or_insert_with(|| for_url(url)) {
+                Ok(cookies) => cookies,
+                Err(e) if c.is_session() => return Err(e.clone()),
+                Err(_) => continue,
+            };
+            c.host_only = !matching.iter().any(|other| {
+                other.domain() == Some(&c.domain)
+                    && other.path().unwrap_or("/") == c.path
+                    && other.name() == c.name
+                    && other.value() == c.value
+            });
+        }
+        Ok(jar)
+    };
+    let jar: CookieJar = read()?;
+    // The session may have rotated between the two reads. Recheck both the value and
+    // its scope once, without ever promoting a host-only cookie on a guess.
+    if jar.cookies.iter().any(|c| c.is_session() && c.host_only) {
+        return read();
+    }
+    Ok(jar)
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn login_cookies(win: &tauri::WebviewWindow) -> Result<CookieJar, String> {
+    browser_jar(
+        || cookie_query(|| win.cookies()),
+        |url| cookie_query(|| win.cookies_for_url(url)),
+    )
+}
+
+/// On macOS wry implements cookies_for_url with exact domain equality, so read the original
+/// domain (with the dot for a domain cookie) straight from the login window's WKHTTPCookieStore.
+#[cfg(target_os = "macos")]
+async fn login_cookies(win: &tauri::WebviewWindow) -> Result<CookieJar, String> {
+    use objc2_foundation::{NSArray, NSHTTPCookie};
+    use objc2_web_kit::WKWebView;
+    use std::ptr::NonNull;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    win.with_webview(move |pw| {
+        // SAFETY: with_webview supplies a live WKWebView on its own thread. WebKit supplies
+        // a nonnull array valid for the duration of the completion handler.
+        unsafe {
+            let view = &*pw.inner().cast::<WKWebView>();
+            let store = view.configuration().websiteDataStore().httpCookieStore();
+            store.getAllCookies(&block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+                let jar = CookieJar::from_cookies(cookies.as_ref().to_vec().iter().map(|c| {
+                    let domain = c.domain().to_string();
+                    StoredCookie {
+                        name: c.name().to_string(),
+                        value: c.value().to_string(),
+                        host_only: !domain.starts_with('.'),
+                        domain: domain.trim_start_matches('.').to_ascii_lowercase(),
+                        path: c.path().to_string(),
+                        secure: c.isSecure(),
+                        http_only: c.isHTTPOnly(),
+                        expires: c.expiresDate().map(|d| d.timeIntervalSince1970() as i64),
+                        same_site: if objc2::available!(macos = 10.15) {
+                            c.sameSitePolicy().map(|s| s.to_string())
+                        } else {
+                            None
+                        },
+                    }
+                }));
+                let _ = tx.send(jar);
+            }));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    rx.recv().await.ok_or_else(|| "login window closed".to_owned())
+}
+
+/// Retry a failed browser read once. A second failure ends this login attempt:
+/// the Telemost page may never load again to trigger another read.
+async fn read_login_cookies<F: Future<Output = Result<CookieJar, String>>>(
+    mut read: impl FnMut() -> F,
+    failed: impl FnOnce(&str),
+) -> Option<CookieJar> {
+    if let Ok(jar) = read().await {
+        return Some(jar);
+    }
+    match read().await {
+        Ok(jar) => Some(jar),
+        Err(e) => {
+            eprintln!("login: could not read session cookies: {e}");
+            failed(&e);
+            None
+        }
+    }
+}
+
 /// Opens the login window. The channel closes without a value if the user closes the window.
 pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
     // Closing is asynchronous, so a new window cannot reuse the old label: it gets a fresh one.
@@ -90,15 +211,18 @@ pub fn open(app: &AppHandle) -> Result<oneshot::Receiver<CookieJar>, String> {
             let (tx, trace) = (tx.clone(), on_load.clone());
             // Cookies are read outside the window event handler.
             tauri::async_runtime::spawn(async move {
-                let cookies = match win.cookies() {
-                    Ok(cookies) => cookies,
-                    Err(e) => return trace.note(json!({ "cookies_error": e.to_string() })),
+                let Some(jar) = read_login_cookies(
+                    || login_cookies(&win),
+                    |e| {
+                        trace.note(json!({ "cookies_error": e }));
+                        drop(tx.lock().ok().and_then(|mut t| t.take()));
+                        let _ = win.close();
+                    },
+                )
+                .await
+                else {
+                    return;
                 };
-                let jar = CookieJar::from_cookies(cookies.into_iter().map(|c| StoredCookie {
-                    name: c.name().to_owned(),
-                    value: c.value().to_owned(),
-                    domain: c.domain().unwrap_or(RETURN_HOST).to_owned(),
-                }));
                 let names: Vec<String> = jar.cookies.iter().map(|c| format!("{}@{}", c.name, c.domain)).collect();
                 trace.note(json!({ "cookies": names, "session": jar.has_session() }));
                 if !jar.has_session() {
@@ -162,3 +286,119 @@ fn retry_failed_loads(window: &tauri::WebviewWindow, trace: Trace) {
 
 #[cfg(not(target_os = "linux"))]
 fn retry_failed_loads(_window: &tauri::WebviewWindow, _trace: Trace) {}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use tauri::webview::Cookie;
+
+    #[test]
+    fn login_uses_browser_scope_even_when_the_dot_is_lost() {
+        let domain = Cookie::build(("Session_id", "s"))
+            .domain(".yandex.ru")
+            .path("/")
+            .http_only(true)
+            .secure(true)
+            .build();
+        let host = Cookie::build(("local", "l"))
+            .domain("yandex.ru")
+            .path("/")
+            .http_only(false)
+            .build();
+        let mut calls = 0;
+        let jar = browser_jar(
+            || Ok(vec![domain.clone(), host.clone()]),
+            |url| {
+                calls += 1;
+                assert_eq!(url.as_str(), "https://scope.yandex.ru/");
+                Ok(vec![domain.clone()])
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(jar.cookies[0].http_only && jar.cookies[0].secure);
+        assert!(!jar.cookies[1].http_only);
+        assert_eq!(jar.header_for("telemost.360.yandex.ru", "/"), "Session_id=s");
+        assert_eq!(jar.header_for("yandex.ru", "/"), "Session_id=s; local=l");
+        let closed = browser_jar(|| Ok(vec![domain.clone()]), |_| Ok(Vec::new())).unwrap();
+        assert_eq!(closed.header_for("telemost.360.yandex.ru", "/"), "");
+    }
+
+    #[test]
+    fn a_failed_scope_lookup_never_becomes_a_host_only_session() {
+        let session = Cookie::build(("Session_id", "s")).domain(".yandex.ru").build();
+        let jar = browser_jar(|| Ok(vec![session.clone()]), |_| Err("lookup failed".into()));
+        assert_eq!(jar.unwrap_err(), "lookup failed");
+        assert!(cookie_query(|| panic!("closed channel")).is_err());
+    }
+
+    #[test]
+    fn unrelated_lookup_failure_keeps_only_that_cookie_on_its_host() {
+        let local = Cookie::build(("local", "l")).domain("passport.yandex.ru").build();
+        let session = Cookie::build(("Session_id", "s")).domain(".yandex.ru").build();
+        let jar = browser_jar(
+            || Ok(vec![local.clone(), session.clone()]),
+            |url| match url.host_str() {
+                Some("scope.yandex.ru") => Ok(vec![session.clone()]),
+                _ => Err("lookup failed".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(jar.header_for(RETURN_HOST, "/"), "Session_id=s");
+        assert_eq!(jar.header_for("passport.yandex.ru", "/"), "local=l; Session_id=s");
+        assert_eq!(jar.header_for("sso.passport.yandex.ru", "/"), "Session_id=s");
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_lookup_retries_once_then_ends_the_attempt() {
+        for recover in [true, false] {
+            let session = Cookie::build(("Session_id", "s")).domain(".yandex.ru").build();
+            let local = Cookie::build(("local", "l")).domain(".yandex.ru").build();
+            let mut attempts = 0;
+            let mut closed = false;
+            let jar = read_login_cookies(
+                || {
+                    attempts += 1;
+                    std::future::ready(browser_jar(
+                        || Ok(vec![local.clone(), session.clone()]),
+                        |_| {
+                            if recover && attempts == 2 {
+                                Ok(vec![session.clone()])
+                            } else {
+                                Err("lookup failed".into())
+                            }
+                        },
+                    ))
+                },
+                |e| {
+                    assert_eq!(e, "lookup failed");
+                    closed = true;
+                },
+            )
+            .await;
+            assert_eq!(attempts, 2);
+            assert_eq!(closed, !recover);
+            if recover {
+                assert_eq!(jar.unwrap().header_for(RETURN_HOST, "/"), "Session_id=s");
+            } else {
+                assert!(jar.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_rotated_session_is_read_again_with_its_scope() {
+        let session = |v| Cookie::build(("Session_id", v)).domain(".yandex.ru").build();
+        let mut calls = 0;
+        let jar = browser_jar(
+            || {
+                calls += 1;
+                Ok(vec![session(if calls == 1 { "old" } else { "new" })])
+            },
+            |_| Ok(vec![session("new")]),
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(jar.header_for(RETURN_HOST, "/"), "Session_id=new");
+    }
+}

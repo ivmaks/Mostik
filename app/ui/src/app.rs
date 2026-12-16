@@ -118,6 +118,7 @@ pub fn App() -> impl IntoView {
         about: RwSignal::new(false),
         bug_report: RwSignal::new(false),
         call_link: RwSignal::new(None),
+        confirm_meeting: RwSignal::new(None),
         update: RwSignal::new(bridge::UpdateStatus::None),
         live,
         phase: RwSignal::new(Phase::Loading(tr().connecting)),
@@ -537,6 +538,8 @@ pub fn App() -> impl IntoView {
         }
         if c.adding_emoji.get_untracked() {
             c.adding_emoji.set(false);
+        } else if c.confirm_meeting.with_untracked(Option::is_some) {
+            c.confirm_meeting.set(None);
         } else if c.confirm_delete.with_untracked(Option::is_some) {
             c.confirm_delete.set(None);
         } else if c.confirm_leave.with_untracked(Option::is_some) {
@@ -686,6 +689,7 @@ pub fn App() -> impl IntoView {
         {move || c.confirm_leave.get().map(|id| view! { <LeaveDialog id=id/> })}
         {move || c.folder_edit.get().map(|edit| view! { <FolderDialog edit=edit/> })}
         {move || c.adding_emoji.get().then(|| view! { <AddEmojiDialog/> })}
+        {move || c.confirm_meeting.get().map(|url| view! { <text::ConfirmMeetingDialog url=url/> })}
         // What an agent wants of the user: what waits is under what is over it.
         {
             let asks = Memo::new(move |_| plugin_access::asked_first(c));

@@ -80,6 +80,14 @@ pub fn in_own_words(why: &str) -> String {
     if why == DELIVERY_UNKNOWN {
         return crate::i18n::tr().delivery_unknown.to_owned();
     }
+    if let Some((prefix, reply)) = why.rsplit_once("bad server response: ")
+        && let Some(method) = reply.strip_suffix(": answer too large")
+    {
+        return format!("{prefix}{} ({method})", crate::i18n::tr().answer_too_large);
+    }
+    if why == mostik_ipc::cmd::INVALID_ORIGINAL {
+        return crate::i18n::tr().invalid_original.to_owned();
+    }
     if why == mostik_ipc::cmd::MESSAGE_TOO_LONG {
         return crate::i18n::tr().message_too_long.to_owned();
     }
@@ -124,6 +132,17 @@ mod tests {
     use super::links::split_message_link;
     use super::snapshot::add_new;
     use super::*;
+
+    #[test]
+    fn oversized_answers_keep_the_method_and_optional_file_name() {
+        let reason = crate::i18n::tr().answer_too_large;
+        for prefix in ["", "report.pdf: "] {
+            assert_eq!(
+                in_own_words(&format!("{prefix}bad server response: get_buckets: answer too large")),
+                format!("{prefix}{reason} (get_buckets)")
+            );
+        }
+    }
 
     fn page(messages: Vec<Message>, oldest: Option<Timestamp>) -> bridge::HistoryPage {
         bridge::HistoryPage {

@@ -968,6 +968,16 @@ mod tests {
     }
 
     #[test]
+    fn upload_changes_and_unreadable_originals_are_localized() {
+        let why = format!("report.pdf: {}", mostik_ipc::cmd::FILE_CHANGED);
+        assert_eq!(failure_reason(&why), format!("report.pdf: {}", tr().file_changed));
+        assert_eq!(
+            ops::in_own_words(mostik_ipc::cmd::INVALID_ORIGINAL),
+            tr().invalid_original
+        );
+    }
+
+    #[test]
     fn connection_failure_names_the_file_in_the_ui_language() {
         assert_eq!(failure_reason(mostik_ipc::cmd::UPLOAD_OFFLINE), tr().upload_offline);
         assert_eq!(failure_reason(mostik_ipc::cmd::RECONNECTING), tr().upload_offline);
@@ -1094,6 +1104,7 @@ fn failure_reason(why: &str) -> String {
     let known = [
         (mostik_ipc::cmd::UPLOAD_OFFLINE, tr().upload_offline),
         (mostik_ipc::cmd::UPLOAD_STALLED, tr().upload_stalled),
+        (mostik_ipc::cmd::FILE_CHANGED, tr().file_changed),
         (mostik_ipc::cmd::DISK_FULL, tr().disk_full),
         (mostik_ipc::cmd::DISK_FILE_TOO_LARGE, tr().disk_file_too_large),
     ];

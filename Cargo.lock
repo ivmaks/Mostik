@@ -3138,6 +3138,7 @@ name = "mostik-app"
 version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "bytes",
  "futures-util",
  "getrandom 0.3.4",
@@ -3157,6 +3158,7 @@ dependencies = [
  "mostik-yandex",
  "objc2",
  "objc2-foundation",
+ "objc2-web-kit",
  "ogg",
  "opus-rs",
  "reqwest",
@@ -3187,6 +3189,8 @@ dependencies = [
  "emojis",
  "serde",
  "serde_json",
+ "unicode-normalization",
+ "url",
 ]
 
 [[package]]
@@ -3250,6 +3254,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
+ "tachys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

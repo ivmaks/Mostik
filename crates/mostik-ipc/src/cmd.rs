@@ -296,6 +296,12 @@ pub const DISK_FILE_TOO_LARGE: &str = "the file is larger than Yandex Disk takes
 /// itself (`bad_file`: empty, or of a kind it does not take): a retry cannot help.
 pub const FILE_REFUSED: &str = "Telemost refused the file";
 
+/// The original message cannot be edited without losing content.
+pub const INVALID_ORIGINAL: &str = "invalid original message";
+
+/// A file being uploaded to Disk changed during the transfer.
+pub const FILE_CHANGED: &str = "the file changed during upload";
+
 /// How sending or editing a message fails when Telemost refuses its text as too big
 /// (`message too big`). The UI shows it in its own words.
 pub const MESSAGE_TOO_LONG: &str = "the message is too long";

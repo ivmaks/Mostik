@@ -307,7 +307,7 @@ pub async fn edit_message(
     let target = target_chat(&chat_id, thread)?;
     let msg = if whole {
         let original = original_plain(&live, &target, ts).await?;
-        wire::edit_whole(&original, &target, ts, &text)
+        wire::edit_whole(&original, &target, ts, &text).ok_or(cmd::INVALID_ORIGINAL)?
     } else {
         wire::edit_text(&target, ts, &request_id(), &text)
     };

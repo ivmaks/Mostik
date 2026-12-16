@@ -29,8 +29,8 @@ const HOPS: usize = 5;
 /// The sign-out address for a session, `None` without the `yandexuid` cookie.
 pub fn logout_url(jar: &CookieJar) -> Option<Url> {
     let uid = jar
-        .cookies
-        .iter()
+        .for_request("passport.yandex.ru", "/passport")
+        .into_iter()
         .find(|c| c.name == YANDEXUID && !c.value.is_empty())?;
     Url::parse_with_params(
         LOGOUT_PAGE,
@@ -62,14 +62,14 @@ pub async fn logout(jar: &CookieJar, user_agent: &str) -> Result<(), WebError> {
         let host = url.host_str().unwrap_or_default().to_owned();
         let resp = http
             .get(url.clone())
-            .header(COOKIE, jar.header_for(&host))
+            .header(COOKIE, jar.header_for(&host, url.path()))
             .header(USER_AGENT, user_agent)
             .header(REFERER, "https://telemost.360.yandex.ru/")
             .send()
             .await?;
         for header in resp.headers().get_all(SET_COOKIE) {
             if let Ok(header) = header.to_str() {
-                jar.set_cookie(&host, header);
+                jar.set_cookie(&host, url.path(), header);
             }
         }
         if !jar.has_session() {
@@ -107,6 +107,8 @@ mod tests {
                     name: (*name).into(),
                     value: (*value).into(),
                     domain: "yandex.ru".into(),
+                    host_only: false,
+                    ..Default::default()
                 })
                 .collect(),
         }
@@ -138,6 +140,7 @@ mod tests {
         assert!(j.has_session());
         j.set_cookie(
             "passport.yandex.ru",
+            "/passport",
             "Session_id=noauth:1700000000; Domain=.yandex.ru; Path=/",
         );
         assert!(!j.has_session());

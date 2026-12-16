@@ -111,9 +111,13 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# WebKit's spell checking switch in the app's defaults (see webview.rs). Same versions as wry uses.
+# WebKit spell checking (webview.rs) and original cookie domains (login.rs). Same versions as wry uses.
+block2 = "0.6"
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore",
+] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSHTTPCookie", "NSDictionary", "NSString", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(unix)'.dependencies]
 # fd setup for the DevTools pipe of the call browser; close-on-exec flags before the restart after an

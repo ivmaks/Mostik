@@ -39,6 +39,8 @@ pub struct Ctx {
     /// The call link to copy by hand, with what the dialog says over it: the clipboard did not take
     /// it (#76).
     pub call_link: RwSignal<Option<(String, &'static str)>>,
+    /// The target of a captioned meeting link, pending a click on Join.
+    pub confirm_meeting: RwSignal<Option<String>>,
     /// New version of Mostik: the "Update" button in the top bar.
     pub update: RwSignal<bridge::UpdateStatus>,
     /// `true` means data from Telemost (in Tauri), `false` means demo data in a browser.

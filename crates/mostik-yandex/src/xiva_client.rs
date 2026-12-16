@@ -16,6 +16,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::clock::now_ms;
 use crate::endpoints::{WEB_ORIGIN, xiva_ws_url};
@@ -28,6 +29,16 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 type Ws = WebSocketStream<Box<dyn Io>>;
+
+// The initial history reply holds every chat with its last message. Tungstenite
+// includes both the received size and the limit in the close reason we log.
+const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_message_size(Some(MAX_MESSAGE))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum XivaError {
@@ -204,7 +215,7 @@ impl XivaClient {
         let session = uuid::Uuid::new_v4().to_string();
         let mut req = xiva_ws_url(&session, puid).into_client_request()?;
         let h = req.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(&jar.header_for("ws.push.yandex.ru")) {
+        if let Ok(v) = HeaderValue::from_str(&jar.header_for("ws.push.yandex.ru", "/v2/subscribe/websocket")) {
             h.insert("Cookie", v);
         }
         if let Ok(v) = HeaderValue::from_str(user_agent) {
@@ -215,7 +226,9 @@ impl XivaClient {
         let port = req.uri().port_u16().unwrap_or(443);
         let open = async {
             let tls = crate::net::connect_tls(&host, port).await?;
-            let (ws, _) = tokio_tungstenite::client_async(req, Box::new(tls) as Box<dyn Io>).await?;
+            let (ws, _) =
+                tokio_tungstenite::client_async_with_config(req, Box::new(tls) as Box<dyn Io>, Some(socket_config()))
+                    .await?;
             Ok::<_, XivaError>(ws)
         };
         let ws = tokio::time::timeout(CONNECT_TIMEOUT, open)
@@ -293,25 +306,23 @@ impl XivaClient {
                             Ok(Frame::ProtobufTwin { .. }) => {}
                             // A response that does not decode still answers its request, so the
                             // caller does not wait for the timeout.
-                            Err(e) => match seq_of_bad {
-                                Some(seq) => {
-                                    live.unanswered.store(0, Ordering::SeqCst);
+                            Err(e) => {
+                                if crate::diag::traffic_logging() {
                                     crate::diag::traffic_log(serde_json::json!({
-                                        "dir": "in", "via": "ws", "seq": seq, "error": e.to_string(), "hex": crate::diag::hex(&data)
+                                        "dir": "in", "via": "ws", "seq": seq_of_bad, "error": e.to_string(),
+                                        "bytes": data.len(), "hex": crate::diag::hex_sample(&data)
                                     }));
+                                }
+                                if let Some(seq) = seq_of_bad {
+                                    live.unanswered.store(0, Ordering::SeqCst);
                                     if let Some(tx) = p.lock().ok().and_then(|mut m| m.remove(&seq)) {
                                         eprintln!("xiva: response of {} bytes not decoded: {e}", data.len());
                                         let _ = tx.send(Err(e.to_string()));
                                     }
-                                }
-                                None => {
-                                    // Its bytes go to the traffic log, to tell later what it was.
-                                    crate::diag::traffic_log(serde_json::json!({
-                                        "dir": "in", "via": "ws", "error": e.to_string(), "hex": crate::diag::hex(&data)
-                                    }));
+                                } else {
                                     eprintln!("xiva: a frame of {} bytes not decoded: {e}", data.len());
                                 }
-                            },
+                            }
                         },
                         WsMessage::Text(t) => {
                             let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
@@ -500,7 +511,9 @@ mod tests {
         F: Fn(Incoming) + Send + Sync + 'static,
     {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let client = WebSocketStream::from_raw_socket(Box::new(client) as Box<dyn Io>, Role::Client, None).await;
+        let client =
+            WebSocketStream::from_raw_socket(Box::new(client) as Box<dyn Io>, Role::Client, Some(socket_config()))
+                .await;
         let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         (XivaClient::start(client, on_event), server)
     }
@@ -653,6 +666,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_whole_chat_list_can_arrive_in_one_frame() {
+        let config = socket_config();
+        assert_eq!(config.max_frame_size, Some(32 * 1024 * 1024));
+        assert_eq!(config.max_message_size, config.max_frame_size);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_frame_closes_the_socket_before_the_body() {
+        use tokio::io::AsyncWriteExt;
+        let (_, handler) = recorder();
+        let (client, mut server) = pair(handler).await;
+        let mut header = vec![0x82, 127];
+        header.extend_from_slice(&(MAX_MESSAGE as u64 + 1).to_be_bytes());
+        server.get_mut().write_all(&header).await.unwrap();
+        until(|| client.is_closed()).await;
+    }
+
     #[tokio::test]
     async fn a_response_that_does_not_decode_answers_its_call() {
         let (_, handler) = recorder();
@@ -677,7 +708,9 @@ mod tests {
         let (got, handler) = recorder();
         // A small pipe the server never reads: the request does not fit.
         let (client, _server) = tokio::io::duplex(1024);
-        let client = WebSocketStream::from_raw_socket(Box::new(client) as Box<dyn Io>, Role::Client, None).await;
+        let client =
+            WebSocketStream::from_raw_socket(Box::new(client) as Box<dyn Io>, Role::Client, Some(socket_config()))
+                .await;
         let xiva = XivaClient::start(client, handler);
         let large = serde_json::json!({ "text": "x".repeat(64 * 1024) });
         let small = serde_json::json!({});
