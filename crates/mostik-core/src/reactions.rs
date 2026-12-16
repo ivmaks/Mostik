@@ -1,4 +1,6 @@
-//! Telemost reaction types (the enum from web client 3.2.7) and their emoji.
+//! Telemost reaction types and their emoji: the enum from web client 3.2.7 and, after it, the types
+//! that only the web page's config lists (`reactions_by_namespace`, `extended_reactions_by_namespace`),
+//! named after their pictures (`https://files.messenger.yandex.net/reactions/<type>/small`).
 
 const TABLE: &[(u64, &str, &str)] = &[
     (100101, "CHECK", "✅"),
@@ -59,6 +61,9 @@ const TABLE: &[(u64, &str, &str)] = &[
     (100155, "LOGO_360", "🔵"),
     (100156, "ROWAN", "🍒"),
     (100157, "CALENDAR", "📅"),
+    // Only in the config, seen with web client 3.11.3.
+    (100158, "SANTA", "🎅"),
+    (100159, "ORANGE", "🍊"),
 ];
 
 /// Default reaction set in work chats (`reactions_by_namespace.default_team` in config.json).
@@ -89,6 +94,7 @@ mod tests {
     fn known_and_unknown() {
         assert_eq!(emoji(100102), "👍");
         assert_eq!(name(100123), Some("TADA"));
+        assert_eq!((emoji(100158), emoji(100159)), ("🎅", "🍊"));
         assert_eq!(emoji(1), "❔");
         let mut ids: Vec<u64> = TABLE.iter().map(|t| t.0).collect();
         ids.sort_unstable();
