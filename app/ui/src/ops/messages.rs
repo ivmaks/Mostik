@@ -187,6 +187,7 @@ impl OutFile {
 /// waiting for that reply belongs to the next message.
 pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft: drafts::Draft) {
     super::dates::to_recent_for(c, &chat, thread);
+    super::threads::to_latest_for(c, &chat, thread);
     let files = c
         .pending_files
         .try_update(|all| all.remove(&(chat.clone(), thread)))

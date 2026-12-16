@@ -409,7 +409,7 @@ pub fn subscribe(c: Ctx) {
 /// open chat does not blank out; it then gets its latest page in place, keeping an edit in
 /// progress. An open thread stays and gets the replies missed while offline.
 fn reconnected(c: Ctx, fresh: Snapshot) {
-    forget_fresh();
+    forget_fresh(c);
     observe_notes(c, &fresh.messages, false);
     // Directory profiles may have changed meanwhile: they load again when opened, all but the
     // one on screen.
@@ -426,6 +426,7 @@ fn reconnected(c: Ctx, fresh: Snapshot) {
     });
     for id in &gone {
         super::nav::forget(id);
+        super::threads::forget_chat(c, id);
     }
     c.kept_unread
         .with_untracked(|kept| c.snap.update(|s| merge_fresh(s, fresh, &deleted, kept)));

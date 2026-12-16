@@ -475,6 +475,7 @@ mod tests {
             oldest: None,
             newest: Some(newest),
             peer_seen: 0,
+            replies: None,
         }
     }
 

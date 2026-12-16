@@ -720,11 +720,43 @@ pub fn record_times(v: &Value) -> Vec<Timestamp> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| {
-            let sm = item.get("ServerMessage").unwrap_or(item);
-            n(sm, &["ServerMessageInfo", "Timestamp"]).or_else(|| n(sm, &["ClientMessage", "Plain", "Timestamp"]))
-        })
+        .filter_map(|item| record_time(item.get("ServerMessage").unwrap_or(item)))
         .collect()
+}
+
+fn record_time(sm: &Value) -> Option<Timestamp> {
+    n(sm, &["ServerMessageInfo", "Timestamp"]).or_else(|| n(sm, &["ClientMessage", "Plain", "Timestamp"]))
+}
+
+/// Whether record `item` of a `history` page is one of thread `thread`, as [`from_history`] reads it: a
+/// reply, a deleted one, or a message of a kind the feed does not show. A record that names another
+/// chat is not, nor one with no time or with no message in it (only how it notifies, say): passed
+/// over, it would read as a reply gone.
+pub fn is_thread_record(item: &Value, thread: &str) -> bool {
+    let sm = item.get("ServerMessage").unwrap_or(item);
+    let Some(kinds) = sm.get("ClientMessage").and_then(Value::as_object) else {
+        return false;
+    };
+    // The chats the record is of, whether the parser gets to them or not; not those of the messages
+    // it forwards or quotes.
+    let ringing = sm.pointer("/ClientMessage/MeetingCallingMessage/IncomingCall/MeetingInfo/ChatId");
+    let mut owners = kinds.values().filter_map(|kind| kind.get("ChatId")).chain(ringing);
+    if !owners.all(|chat| chat.as_str() == Some(thread)) {
+        return false;
+    }
+    let here = |chat_id: &ChatId, parent: Option<Timestamp>| {
+        // Telemost's notes name the thread's chat itself.
+        (parent.is_none() && chat_id.0 == thread)
+            || thread_parent(thread).is_some_and(|(chat, ts)| chat_id.0 == chat && parent == Some(ts))
+    };
+    let known = match parse_server_message(sm, Some(thread), None) {
+        Parsed::Message(m) => here(&m.chat_id, m.thread_parent),
+        Parsed::Deleted {
+            chat_id, thread_parent, ..
+        } => here(&chat_id, thread_parent),
+        Parsed::Skip => kinds.iter().any(|(kind, v)| kind.ends_with("Message") && v.is_object()),
+    };
+    known && record_time(sm).is_some_and(|ts| ts > 0)
 }
 
 /// The time of the oldest record of a `history` page (see [`record_times`]).
@@ -854,6 +886,18 @@ pub fn search_messages(v: &Value, me: Option<&UserId>) -> (Vec<Message>, Vec<Use
     (out, users.into_values().collect())
 }
 
+/// How many messages chat `chat` of a `history` answer has without the deleted ones, by its counters.
+fn undeleted(chat: &Value) -> Option<u64> {
+    let total = n(chat, &["Counters", "TotalMessageCount"])?;
+    Some(total.saturating_sub(n(chat, &["Counters", "HiddenMessageCount"]).unwrap_or(0)))
+}
+
+/// How many replies the thread of a `history` page has in all, without the deleted ones. None with no
+/// counters of its chat: the number of its last reply counts the deleted ones too.
+pub fn thread_total(v: &Value) -> Option<u32> {
+    undeleted(v.pointer("/Chats/0")?).map(count32)
+}
+
 /// Followed threads from `history` with `Threads: true`: every item is a thread chat
 /// (`100/<ns>/<uuid>_<ts>`) with its `ThreadParentMessage` and read counters. Returns the
 /// threads, newest reply first, and the people they mention.
@@ -880,8 +924,7 @@ pub fn followed_threads(v: &Value, me: Option<&UserId>) -> (Vec<FollowedThread>,
         // `ThreadState` counts the deleted replies too; the thread chat's counters tell them
         // apart. A thread whose replies are all deleted stays, with none: Telemost still has the
         // user follow it ([`FollowedThread::has_replies`]).
-        let replies = n(chat, &["Counters", "TotalMessageCount"])
-            .map(|total| total.saturating_sub(n(chat, &["Counters", "HiddenMessageCount"]).unwrap_or(0)));
+        let replies = undeleted(chat);
         if let Some(replies) = replies {
             parent
                 .thread
@@ -1678,6 +1721,16 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [(1, Some(0), 0, false), (2, Some(2), 2, true)]);
+        // A page of one thread says the same; with no counters, nothing: the number of the last
+        // reply counts the deleted ones.
+        let page = |chat: Value| thread_total(&json!({ "Chats": [chat] }));
+        assert_eq!(page(thread("100/0/abc_2", 2, 60, 0, 60, 1)), Some(59));
+        assert_eq!(page(json!({"ChatId": "100/0/abc_2", "LastSeqNo": 60})), None);
+        assert_eq!(
+            page(json!({"ChatId": "100/0/abc_2", "LastSeqNo": 60, "Counters": {}})),
+            None
+        );
+        assert_eq!(thread_total(&json!({"Chats": []})), None);
     }
 
     /// Threads of a direct chat, as the web client showed them on 2026-11-27: the thread chat is

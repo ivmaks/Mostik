@@ -128,6 +128,7 @@ pub fn App() -> impl IntoView {
         last_typing: RwSignal::new(0.0),
         exhausted: RwSignal::new(HashSet::new()),
         loading_older: RwSignal::new(Default::default()),
+        thread_pages: RwSignal::new(Default::default()),
         detached: RwSignal::new(None),
         loading_newer: RwSignal::new(false),
         jumping: RwSignal::new(None),

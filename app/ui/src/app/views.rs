@@ -16,7 +16,7 @@ use crate::{bridge, ops, time};
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, place_title, status_badge};
 use super::composer::Composer;
 use super::drafts::{self, DraftKey};
-use super::feed::{Feed, call_title, chat_note_text, first_row_from, row_offset, top_row};
+use super::feed::{Feed, NEAR_TOP, call_title, chat_note_text, first_row_from, row_offset, top_row};
 use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
@@ -45,22 +45,119 @@ pub(super) fn ThreadPane() -> impl IntoView {
         c.snap
             .with(|s| s.chat(&id).map(|ch| place_title(s, ch)).unwrap_or_default())
     });
-    let replies = Memo::new(move |_| {
+    // Of the replies loaded, those with none missing in between (see `ops::ThreadPages`).
+    let pages = Memo::new(move |_| {
         open.get()
-            .map(|(id, parent)| c.snap.with(|s| s.thread_replies(&id, parent)))
+            .and_then(|thread| c.thread_pages.with(|all| all.get(&thread).cloned()))
             .unwrap_or_default()
     });
+    let replies = Memo::new(move |_| {
+        let mut list = open
+            .get()
+            .map(|(id, parent)| c.snap.with(|s| s.thread_replies(&id, parent)))
+            .unwrap_or_default();
+        pages.with(|p| list.retain(|m| p.shows(m.ts)));
+        list
+    });
     let (pane, body) = (NodeRef::<leptos::html::Div>::new(), NodeRef::<leptos::html::Div>::new());
-    // The message kept in place, and how far below the top of the view: where the thread was left
-    // (back in its chat, a profile over it closed), held as the pane fills (replies, pictures)
-    // till the user scrolls.
+    // Scrolling, as in the chat feed: at the bottom while the user is there, so that new replies
+    // show; otherwise the reply at the top of the view stays in place as the pane changes (older
+    // replies come above it, pictures load). Where the user left the thread is gone back to the
+    // same way, once its reply is there.
+    let stick = StoredValue::new(false);
+    // The reply kept in place, and how far below the top of the view.
     let hold = StoredValue::new(None::<(Timestamp, f64)>);
-    // Where the pane was put to hold it: the scroll event of that is not the user's.
-    let placed = StoredValue::new(None::<i32>);
+    // Where the pane was when last looked at: what it has moved by since is the user's scroll.
+    let last_top = StoredValue::new(None::<i32>);
+    // The replies have changed and `restore` has not run yet: the scroll events till then are over
+    // a pane that moved under the user.
+    let restoring = StoredValue::new(false);
     // The thread has just changed and is not placed yet: the scroll events till then are of the
     // pane changing, not the user's.
     let settling = StoredValue::new(true);
-    let stick = follow_the_bottom(pane, body, hold, placed);
+    let follows = move || pages.try_with_untracked(ops::ThreadPages::at_latest) == Some(true);
+    let keep_spot = move || {
+        let spot = match hold.try_get_value().flatten() {
+            Some((ts, offset)) => ops::Spot::At(ts, offset),
+            None if stick.try_get_value() == Some(true) => ops::Spot::Bottom,
+            None => return,
+        };
+        if let Some((chat, parent)) = open.try_get_untracked().flatten() {
+            ops::keep_thread_spot(&chat, parent, spot);
+        }
+    };
+    // Takes where the pane is as where the user wants it. The bottom of a stretch of older replies
+    // is not where new ones come.
+    let note = move |el: &web_sys::Element| {
+        let bottom = below(el) < 2 && follows();
+        stick.try_set_value(bottom);
+        let parent = open.try_get_untracked().flatten().map(|(_, parent)| parent);
+        hold.try_set_value(parent.filter(|_| !bottom).and_then(|parent| top_reply(el, parent)));
+        last_top.try_set_value(Some(el.scroll_top()));
+        keep_spot();
+    };
+    // Puts the pane where it is to be once what is in it has changed.
+    let restore = move || {
+        restoring.try_set_value(false);
+        let Some(el) = pane.try_get_untracked().flatten() else {
+            return;
+        };
+        if settling.try_get_value() != Some(false) || el.client_height() == 0 {
+            return;
+        }
+        let top = el.scroll_top();
+        // A scroll whose event has not come yet is the user's, and is not to be undone.
+        let unseen = last_top.try_get_value().flatten().map_or(0, |last| top - last);
+        let parent = open.try_get_untracked().flatten().map(|(_, parent)| parent);
+        // The stretch with the reply kept has given way to the latest replies.
+        if let Some((ts, _)) = hold.try_get_value().flatten()
+            && Some(ts) != parent
+            && pages.try_with_untracked(|p| p.shows(ts)) == Some(false)
+        {
+            hold.try_set_value(None);
+            stick.try_set_value(follows());
+        }
+        if let Some((ts, offset)) = hold.try_get_value().flatten() {
+            let offset = offset - f64::from(unseen);
+            hold.try_set_value(Some((ts, offset)));
+            put(&el, ts, offset);
+        } else if stick.try_get_value() == Some(true) && unseen >= 0 {
+            el.set_scroll_top(el.scroll_height());
+        } else {
+            // Moved up from the bottom, or not placed by any reply yet; a thread that fits is at its
+            // bottom and follows from its first reply on.
+            return note(&el);
+        }
+        last_top.try_set_value(Some(el.scroll_top()));
+        keep_spot();
+    };
+    // The message of this thread a jump has just led to, still highlighted.
+    let jumped_to = move || {
+        let here = ops::jump_thread().is_some_and(|to| open.try_get_untracked().flatten() == Some(to));
+        c.highlight.get_untracked().filter(|_| here).map(|(_, ts)| ts)
+    };
+    // Has `restore` put message `ts` in the middle of the view, wherever the pane is.
+    let aim = move |el: &web_sys::Element, ts: Timestamp| {
+        hold.try_set_value(Some((ts, f64::from(el.client_height() / 2))));
+        last_top.try_set_value(None);
+        stick.try_set_value(false);
+    };
+    // Loads the replies missing at an end of those shown that is near, or that the pane has room for.
+    let fill = move || {
+        let Some(el) = pane.try_get_untracked().flatten() else {
+            return;
+        };
+        if settling.try_get_value() != Some(false) || el.client_height() == 0 {
+            return;
+        }
+        let short = el.scroll_height() <= el.client_height();
+        if short || (el.scroll_top() < NEAR_TOP && stick.try_get_value() == Some(false)) {
+            ops::load_replies(c, ops::End::Older);
+        }
+        if short || below(&el) < NEAR_TOP {
+            ops::load_replies(c, ops::End::Newer);
+        }
+    };
     // A thread opens where it did, or where the user left it; it follows new replies once the
     // user is at its bottom (a short thread is there already).
     Effect::new(move |_| {
@@ -69,57 +166,84 @@ pub(super) fn ThreadPane() -> impl IntoView {
             Some(ops::Spot::At(ts, offset)) => Some((ts, offset)),
             _ => None,
         });
+        stick.set_value(spot == Some(ops::Spot::Bottom));
         settling.set_value(true);
         request_animation_frame(move || {
             settling.try_set_value(false);
             let Some(el) = pane.try_get_untracked().flatten() else {
                 return;
             };
+            last_top.try_set_value(Some(el.scroll_top()));
             // A jump to a message of this thread puts it where the message is.
-            if ops::jump_thread().is_some_and(|to| open.try_get_untracked().flatten() == Some(to))
-                && c.highlight.with_untracked(Option::is_some)
-            {
-                hold.try_set_value(None);
-                return;
+            if let Some(ts) = jumped_to() {
+                aim(&el, ts);
+                return restore();
             }
-            match spot {
-                Some(ops::Spot::Bottom) => {
-                    stick.try_set_value(true);
-                    el.set_scroll_top(el.scroll_height());
-                }
-                Some(ops::Spot::At(ts, offset)) => {
-                    stick.try_set_value(false);
-                    if let Some(top) = put(&el, ts, offset) {
-                        placed.try_set_value(Some(top));
-                    }
-                }
-                // Opened anew: at its top, though the pane showed another thread scrolled down.
-                None => {
+            if spot.is_none() {
+                // Opened anew: at its top, though the pane showed another thread scrolled down. One
+                // with replies missing under its parent opens at its bottom, as it does when its
+                // first page comes.
+                let older = pages.try_with_untracked(|p| p.more(ops::End::Older)) == Some(true);
+                if !older {
                     el.set_scroll_top(0);
-                    placed.try_set_value(Some(el.scroll_top()));
-                    stick.try_set_value(el.scroll_height() - el.client_height() < 2);
+                    last_top.try_set_value(Some(el.scroll_top()));
+                }
+                stick.try_set_value(older || below(&el) < 2);
+                if stick.try_get_value() == Some(false) {
+                    return;
                 }
             }
+            restore();
         });
     });
+    // A jump to a reply of this thread that brings another stretch of it: the pane goes by the reply
+    // jumped to, not by the one kept of the stretch before. Within the stretch it just scrolls.
+    Effect::new(move |_| {
+        c.highlight.track();
+        let (Some(ts), Some(el)) = (jumped_to(), pane.get_untracked()) else {
+            return;
+        };
+        let held = hold
+            .get_value()
+            .is_some_and(|(ts, _)| pages.with_untracked(|p| p.shows(ts)));
+        if !held && !(stick.get_value() && follows()) {
+            aim(&el, ts);
+        }
+    });
+    Effect::new(move |_| {
+        replies.track();
+        pages.track();
+        restoring.set_value(true);
+        request_animation_frame(restore);
+    });
+    // After every change of the replies, of the loading and of the connection, once laid out (after
+    // `restore`): a page may leave the pane short or near its end still.
+    Effect::new(move |_| {
+        replies.track();
+        pages.track();
+        c.online.track();
+        request_animation_frame(fill);
+    });
+    on_resize(pane, body, move || {
+        restore();
+        fill();
+    });
     // Where the thread is as the user leaves it or covers it (see `ops::on_leaving`): one following
-    // its bottom sends no scroll event as replies come. Not before it is placed: what was kept stays.
+    // its bottom sends no scroll event as replies come, and the last scroll event may not have come.
+    // Not before it is placed: what was kept stays.
     let measure = ops::on_leaving(move || {
-        let (Some(el), Some(Some((chat, parent)))) = (pane.try_get_untracked().flatten(), open.try_get_untracked())
-        else {
+        let Some(el) = pane.try_get_untracked().flatten() else {
             return;
         };
         if settling.try_get_value() != Some(false) {
             return;
         }
-        let bottom = el.scroll_height() - el.scroll_top() - el.client_height() < 2;
-        let spot = match hold.try_get_value().flatten() {
-            Some((ts, offset)) => Some(ops::Spot::At(ts, offset)),
-            None if bottom || stick.try_get_value() == Some(true) => Some(ops::Spot::Bottom),
-            None => top_row(&el).map(|(ts, offset)| ops::Spot::At(ts, offset)),
-        };
-        if let Some(spot) = spot {
-            ops::keep_thread_spot(&chat, parent, spot);
+        let moved = last_top.try_get_value().flatten() != Some(el.scroll_top());
+        let placed = hold.try_get_value().flatten().is_some() || stick.try_get_value() == Some(true);
+        if restoring.try_get_value() == Some(false) && (moved || !placed) {
+            note(&el);
+        } else {
+            keep_spot();
         }
     });
     on_cleanup(move || ops::unmeasured(measure));
@@ -172,20 +296,13 @@ pub(super) fn ThreadPane() -> impl IntoView {
             </header>
             <div class="tp-scroll" node_ref=pane on:scroll=move |_| {
                 let Some(el) = pane.get_untracked() else { return };
-                let top = el.scroll_top();
-                let bottom = el.scroll_height() - top - el.client_height() < 2;
-                stick.set_value(bottom);
-                if settling.get_value() || placed.get_value() == Some(top) {
+                // Where the pane has put itself, or before it is placed or put in place: not where
+                // the user has scrolled it (`restore` takes what they have by then into account).
+                if settling.get_value() || restoring.get_value() || last_top.get_value() == Some(el.scroll_top()) {
                     return;
                 }
-                // The user's scroll, or the pane following its bottom: where the thread is now,
-                // for coming back to it.
-                placed.set_value(None);
-                hold.set_value(None);
-                let spot = if bottom { Some(ops::Spot::Bottom) } else { top_row(&el).map(|(ts, offset)| ops::Spot::At(ts, offset)) };
-                if let (Some((chat, parent)), Some(spot)) = (open.get_untracked(), spot) {
-                    ops::keep_thread_spot(&chat, parent, spot);
-                }
+                note(&el);
+                fill();
             }>
                 <div node_ref=body>
                 // Built once per thread; the parent and the replies follow their changes.
@@ -195,13 +312,28 @@ pub(super) fn ThreadPane() -> impl IntoView {
                     let msg = Memo::new(move |prev: Option<&Message>| {
                         parent.get().or_else(|| prev.cloned()).unwrap_or_else(|| first.clone())
                     });
-                    let n = move || replies.with(Vec::len) as u32;
+                    // As many as the feed says under the parent, not just those loaded.
+                    let n = Memo::new(move |_| {
+                        let known = parent.with(|p| p.as_ref()?.thread.as_ref().map(|t| t.reply_count));
+                        let whole = !c.live || pages.with(ops::ThreadPages::whole);
+                        // Those from before a reconnection may be gone.
+                        let loaded = replies.with(|r| pages.with(|p| r.iter().filter(|m| whole || p.checked(m.ts)).count()));
+                        ops::reply_total(known, loaded as u32, whole)
+                    });
+                    let older = Memo::new(move |_| pages.with(|p| p.more(ops::End::Older).then(|| p.loading(ops::End::Older))));
+                    let newer = Memo::new(move |_| pages.with(|p| p.loading(ops::End::Newer)));
+                    let at_latest = Memo::new(move |_| pages.with(ops::ThreadPages::at_latest));
                     Some(view! {
                         <MessageRow msg=msg grouped=false in_thread=true/>
                         // No "0 replies" once the last reply is deleted, as in Slack.
-                        {move || (n() > 0).then(|| view! { <div class="tp-divider"><span>{tr().replies(n())}</span></div> })}
+                        {move || (n.get() > 0).then(|| view! { <div class="tp-divider"><span>{tr().replies(n.get())}</span></div> })}
+                        {move || older.get().map(|loading| view! {
+                            <div class="loading-older">{loading.then(|| view! { <div class="spinner small"></div> })}</div>
+                        })}
                         <Feed messages=replies in_thread=true/>
-                        <Outbox in_thread=true/>
+                        {move || newer.get().then(|| view! { <div class="loading-older"><div class="spinner small"></div></div> })}
+                        // A reply being sent goes with the latest ones, not below a stretch of older ones.
+                        {move || at_latest.get().then(|| view! { <Outbox in_thread=true/> })}
                     })
                 }}
                 </div>
@@ -214,25 +346,45 @@ pub(super) fn ThreadPane() -> impl IntoView {
     }
 }
 
-/// Puts message `ts` of the thread, or the first one after it if it is gone, `offset` below the top
-/// of `pane`'s view. Returns where the pane is then, or `None` while it shows no such message.
-fn put(pane: &web_sys::Element, ts: Timestamp, offset: f64) -> Option<i32> {
-    let row = row_offset(pane, ts).or_else(|| first_row_from(pane, ts).and_then(|ts| row_offset(pane, ts)))?;
-    pane.set_scroll_top(pane.scroll_top() + (row - offset).round() as i32);
-    Some(pane.scroll_top())
+/// How far the content of `pane` goes on below its view.
+fn below(pane: &web_sys::Element) -> i32 {
+    pane.scroll_height() - pane.scroll_top() - pane.client_height()
 }
 
-/// Keeps the scrolled `pane` at its bottom while its content `body` grows (a new reply, a picture
-/// that has loaded), if it was at the bottom before, and returns that flag: the pane's scroll
-/// events and the caller set it. A message to `hold` in place stays there instead, the pane
-/// `placed` where that puts it.
-fn follow_the_bottom(
+/// The message of `pane` that stays in place as the pane changes, and how far below the top of the
+/// view it starts ([`anchor`]).
+fn top_reply(pane: &web_sys::Element, parent: Timestamp) -> Option<(Timestamp, f64)> {
+    let top = top_row(pane)?;
+    let first = (top.0 == parent)
+        .then(|| first_row_from(pane, parent.saturating_add(1)))
+        .flatten()
+        .and_then(|ts| Some((ts, row_offset(pane, ts)?)));
+    Some(anchor(top, first, f64::from(pane.client_height())))
+}
+
+/// Of a thread with `top` at the top of the view, `height` high: the message that stays in place.
+/// With the message the thread is under at the top, it is the first reply, `first`, if in view: older
+/// replies come between the two.
+fn anchor(top: (Timestamp, f64), first: Option<(Timestamp, f64)>, height: f64) -> (Timestamp, f64) {
+    first.filter(|(_, offset)| *offset < height).unwrap_or(top)
+}
+
+/// Puts message `ts` of the thread, or the first one after it if it is gone, `offset` below the top
+/// of `pane`'s view, if the pane shows such a message.
+fn put(pane: &web_sys::Element, ts: Timestamp, offset: f64) {
+    let row = row_offset(pane, ts).or_else(|| first_row_from(pane, ts).and_then(|ts| row_offset(pane, ts)));
+    if let Some(row) = row {
+        pane.set_scroll_top(pane.scroll_top() + (row - offset).round() as i32);
+    }
+}
+
+/// Calls `run` as the scrolled `pane` or its content `body` changes its size (a new reply, a picture
+/// that has loaded, the field under the pane growing).
+fn on_resize(
     pane: NodeRef<leptos::html::Div>,
     body: NodeRef<leptos::html::Div>,
-    hold: StoredValue<Option<(Timestamp, f64)>>,
-    placed: StoredValue<Option<i32>>,
-) -> StoredValue<bool> {
-    let stick = StoredValue::new(false);
+    run: impl Fn() + Copy + Send + Sync + 'static,
+) {
     type Observer = (
         web_sys::ResizeObserver,
         wasm_bindgen::closure::Closure<dyn Fn(js_sys::Array)>,
@@ -252,31 +404,17 @@ fn follow_the_bottom(
         if attached == Some(true) {
             return true;
         }
-        let Some(el) = body.get() else { return false };
-        let on_resize = wasm_bindgen::closure::Closure::<dyn Fn(js_sys::Array)>::new(move |_: js_sys::Array| {
-            let Some(pane_el) = pane.try_get_untracked().flatten() else {
-                return;
-            };
-            if let Some(Some((ts, offset))) = hold.try_get_value() {
-                if let Some(top) = put(&pane_el, ts, offset) {
-                    placed.try_set_value(Some(top));
-                }
-                return;
-            }
-            if stick.try_get_value() == Some(true) {
-                pane_el.set_scroll_top(pane_el.scroll_height());
-            }
-            // A thread that fits is at its bottom: it follows from its first reply on.
-            let below = pane_el.scroll_height() - pane_el.scroll_top() - pane_el.client_height();
-            stick.try_set_value(below < 2);
-        });
-        if let Ok(o) = web_sys::ResizeObserver::new(wasm_bindgen::JsCast::unchecked_ref(on_resize.as_ref())) {
-            o.observe(&el);
-            *observer.borrow_mut() = Some((o, on_resize));
+        let (Some(pane), Some(body)) = (pane.get(), body.get()) else {
+            return false;
+        };
+        let callback = wasm_bindgen::closure::Closure::<dyn Fn(js_sys::Array)>::new(move |_: js_sys::Array| run());
+        if let Ok(o) = web_sys::ResizeObserver::new(wasm_bindgen::JsCast::unchecked_ref(callback.as_ref())) {
+            o.observe(&pane);
+            o.observe(&body);
+            *observer.borrow_mut() = Some((o, callback));
         }
         true
     });
-    stick
 }
 
 /// Scrolls `pane` to its bottom now and once more in the next frame, when what has just been
@@ -768,5 +906,21 @@ pub(super) fn DraftsView() -> impl IntoView {
                 }
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Older replies come under the message the thread is under: the first reply in view stays where
+    /// it is, not that message, unless it fills the view.
+    #[test]
+    fn the_first_reply_in_view_stays_in_place() {
+        assert_eq!(anchor((10, 8.0), Some((110, 137.0)), 600.0), (110, 137.0));
+        assert_eq!(anchor((10, -300.0), Some((110, 900.0)), 600.0), (10, -300.0));
+        // No replies, or scrolled past the parent.
+        assert_eq!(anchor((10, 8.0), None, 600.0), (10, 8.0));
+        assert_eq!(anchor((120, -5.0), None, 600.0), (120, -5.0));
     }
 }

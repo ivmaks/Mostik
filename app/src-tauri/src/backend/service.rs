@@ -794,7 +794,7 @@ fn not_member(v: &Value) -> bool {
 }
 
 /// Whether a history answer is one with an error: it says nothing of the chat.
-fn failed(v: &Value) -> bool {
+pub(super) fn failed(v: &Value) -> bool {
     v.get("ErrorInfos")
         .and_then(Value::as_array)
         .is_some_and(|e| !e.is_empty())

@@ -16,14 +16,13 @@ use mostik_core::*;
 use crate::app::Ctx;
 use crate::bridge::{self, Page};
 
+use super::threads::Thread;
+
 /// The largest count looked at: a thread with all its replies deleted is mostly one of one or two.
 const SMALL: u32 = 2;
 
 /// The records asked for: a small thread has fewer, deleted ones included, so the page is all of it.
 const LIMIT: u32 = 10;
-
-/// A thread: its chat and parent.
-type Thread = (ChatId, Timestamp);
 
 thread_local! {
     /// The threads asked for or waiting to be.

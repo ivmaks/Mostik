@@ -842,7 +842,7 @@ fn resume_at(spot: (Timestamp, f64), shown: &[Message], start: Option<Timestamp>
 }
 
 /// How close to the top of the list, in pixels, older messages start loading.
-const NEAR_TOP: i32 = 200;
+pub(super) const NEAR_TOP: i32 = 200;
 
 /// The message at the top edge of the list's view and how far below the edge it starts (less than
 /// zero: partly hidden above it).

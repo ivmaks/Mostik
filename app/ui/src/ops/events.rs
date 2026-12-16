@@ -178,7 +178,7 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
         }),
         LiveEvent::Connection { online } => {
             if !online {
-                forget_fresh();
+                forget_fresh(c);
             }
             c.online.set(online)
         }

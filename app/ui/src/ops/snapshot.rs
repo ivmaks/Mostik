@@ -459,8 +459,12 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
         }
         None => list.retain(|t| !(&t.parent.chat_id == chat && t.parent.ts == ts)),
     });
-    if parent.is_none() {
-        super::nav::thread_gone(c, chat, ts);
+    match parent {
+        Some(parent) => super::threads::reply_deleted(c, chat, parent),
+        None => {
+            super::threads::forget_thread(c, chat, ts);
+            super::nav::thread_gone(c, chat, ts);
+        }
     }
     super::nav::message_gone(chat, ts);
 }

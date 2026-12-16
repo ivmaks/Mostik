@@ -1,7 +1,7 @@
 //! Window state shared by all components (`Ctx`) and the types it holds, with the helpers around
 //! it: the native menu check, the stored widths and drafts, the settings put on the document.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use leptos::ev;
 use leptos::prelude::*;
@@ -53,6 +53,8 @@ pub struct Ctx {
     pub exhausted: RwSignal<HashSet<ChatId>>,
     /// Chats an older history page is being loaded for.
     pub loading_older: RwSignal<std::collections::HashSet<ChatId>>,
+    /// Which replies of the threads opened are loaded, and which of them the pane shows.
+    pub thread_pages: RwSignal<HashMap<crate::ops::Thread, crate::ops::ThreadPages>>,
     /// The stretch of history a jump to a date has opened in place of the latest messages.
     pub detached: RwSignal<Option<Detached>>,
     /// A newer page of the stretch is being loaded.

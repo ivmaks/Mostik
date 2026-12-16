@@ -11,7 +11,7 @@ use crate::i18n::tr;
 
 use super::failed;
 use super::snapshot::{document_visible, in_sight, keep_known, reading};
-use super::threads::{open_thread, read_thread};
+use super::threads::{Thread, open_thread_at, read_thread};
 
 /// Selects a chat, loads its fresh history and marks it as read.
 pub fn open_chat(c: Ctx, id: ChatId) {
@@ -92,10 +92,10 @@ fn recount(c: Ctx) {
 
 /// Forgets which chats are up to date: pushes may have been missed while offline. Latest pages
 /// asked for before are asked again ([`load_latest`]).
-pub(super) fn forget_fresh() {
+pub(super) fn forget_fresh(c: Ctx) {
     FRESH.with_borrow_mut(|f| f.clear());
     super::thread_check::forget_all();
-    super::threads::forget_loaded();
+    super::threads::forget_loaded(c);
     CONNECTION.set(CONNECTION.get() + 1);
 }
 
@@ -213,6 +213,8 @@ pub(super) fn switch_to(c: Ctx, id: ChatId, record: bool) {
     // Where the lists of the chat left are, taken while they are on screen.
     if c.current.with_untracked(|cur| *cur != id) {
         super::nav::measure();
+        // A reply jumped to in a thread of it and not there yet is not waited for.
+        super::threads::drop_jump();
     }
     // A jump on its way to another chat is dropped by going here (`end_jump` below).
     if JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|j| *j != id)) {
@@ -272,20 +274,20 @@ struct LatestLoad {
 
 /// The end of a load that several callers wait for.
 #[derive(Default)]
-struct Done {
+pub(super) struct Done {
     over: std::cell::Cell<bool>,
     wakers: std::cell::RefCell<Vec<std::task::Waker>>,
 }
 
 impl Done {
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         self.over.set(true);
         for w in self.wakers.take() {
             w.wake();
         }
     }
 
-    async fn wait(&self) {
+    pub(super) async fn wait(&self) {
         std::future::poll_fn(|cx| {
             if self.over.get() {
                 std::task::Poll::Ready(())
@@ -395,7 +397,7 @@ fn feed_now(c: Ctx, id: &ChatId) -> std::collections::HashMap<Timestamp, Message
 }
 
 /// A message's reactions as a push set them.
-type Reactions = (ChatId, Timestamp, Vec<Reaction>);
+pub(super) type Reactions = (ChatId, Timestamp, Vec<Reaction>);
 
 /// The number of the last reaction update, and the latest updates with their numbers.
 type Reacted = (u64, std::collections::VecDeque<(u64, Reactions)>);
@@ -631,6 +633,7 @@ pub fn navigate(c: Ctx, back: bool) {
 pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Option<Timestamp>) {
     // A reply is reached through its thread's parent, in the feed.
     let target = thread_parent.unwrap_or(ts);
+    super::threads::drop_jump();
     // On its way, it takes the place of where the user left the chat: that is not gone back to.
     JUMP_TO.with_borrow_mut(|j| *j = Some(chat.clone()));
     let same = c.current.get_untracked() == chat;
@@ -660,20 +663,20 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
     };
     let shown = chat.clone();
     let show = move || {
-        // The reply jumped to, not where the thread was left.
-        if let Some(parent) = thread_parent {
-            super::nav::forget_thread_spot(&shown);
-            open_thread(c, parent);
-        } else if c.pane_full.get_untracked() {
-            // A pane over the whole chat (a narrow window) would hide the message.
-            super::nav::close_all(c);
-        }
         JUMP_TO.with_borrow_mut(|j| *j = None);
-        JUMP.with_borrow_mut(|(n, thread)| {
-            *n += 1;
-            *thread = thread_parent.map(|parent| (shown.clone(), parent));
+        let Some(parent) = thread_parent else {
+            if c.pane_full.get_untracked() {
+                // A pane over the whole chat (a narrow window) would hide the message.
+                super::nav::close_all(c);
+            }
+            return point_at(c, shown, ts, None);
+        };
+        // The reply jumped to, not where the thread was left.
+        super::nav::forget_thread_spot(&shown);
+        open_thread_at(c, parent, ts, move || {
+            let thread = (shown.clone(), parent);
+            point_at(c, shown, ts, Some(thread));
         });
-        c.highlight.set(Some((shown.clone(), ts)));
     };
     let given_up = move || JUMP_TO.with_borrow_mut(|j| *j = None);
     // A message already there needs no request: offline it would only fail.
@@ -702,10 +705,20 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
     });
 }
 
+/// Highlights message `ts` of chat `chat`, jumped to and there to be shown: in `thread`, or in the
+/// feed. The list it is in scrolls to it.
+fn point_at(c: Ctx, chat: ChatId, ts: Timestamp, thread: Option<Thread>) {
+    JUMP.with_borrow_mut(|(n, in_thread)| {
+        *n += 1;
+        *in_thread = thread;
+    });
+    c.highlight.set(Some((chat, ts)));
+}
+
 thread_local! {
     /// The jumps to a message made, by number, and whether the last one shows its message in the
     /// thread pane (a reply, or the parent of the thread opened for it) rather than in the feed.
-    static JUMP: std::cell::RefCell<(u64, Option<(ChatId, Timestamp)>)> = const { std::cell::RefCell::new((0, None)) };
+    static JUMP: std::cell::RefCell<(u64, Option<Thread>)> = const { std::cell::RefCell::new((0, None)) };
     /// The chat a jump to a message is on its way to: where the user left it waits.
     static JUMP_TO: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
 }
@@ -718,7 +731,7 @@ pub fn last_jump() -> (u64, bool) {
 
 /// The thread the last jump to a message opened for it (its chat and parent), if any: it is placed
 /// at that message, not where it was left.
-pub fn jump_thread() -> Option<(ChatId, Timestamp)> {
+pub fn jump_thread() -> Option<Thread> {
     JUMP.with_borrow(|(_, thread)| thread.clone())
 }
 
@@ -1066,6 +1079,7 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
     }
     // Nothing of it is kept to go back to.
     super::nav::forget(id);
+    super::threads::forget_chat(c, id);
     for list in [c.nav_back, c.nav_forward, c.recent] {
         if list.with_untracked(|l| l.contains(id)) {
             list.update(|l| l.retain(|x| x != id));
