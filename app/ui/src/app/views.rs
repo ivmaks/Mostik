@@ -206,8 +206,11 @@ pub(super) fn ThreadPane() -> impl IntoView {
         let held = hold
             .get_value()
             .is_some_and(|(ts, _)| pages.with_untracked(|p| p.shows(ts)));
-        if !held && !(stick.get_value() && follows()) {
-            aim(&el, ts);
+        if !held {
+            let follow = stick.get_value() && follows();
+            if !follow {
+                aim(&el, ts);
+            }
         }
     });
     Effect::new(move |_| {

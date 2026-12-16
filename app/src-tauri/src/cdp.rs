@@ -243,15 +243,16 @@ fn parse(bytes: &[u8]) -> Option<Incoming> {
         return Some(Incoming::Reply(id, result));
     }
     let method = msg.get("method")?.as_str()?;
-    if !matches!(
+    let watched = matches!(
         method,
         "Page.frameNavigated"
             | "Page.navigatedWithinDocument"
             | "Runtime.bindingCalled"
             | "Runtime.executionContextCreated"
             | "Runtime.executionContextsCleared"
-    ) && !(cfg!(test) && method == "Fetch.requestPaused")
-    {
+    );
+    let paused_in_test = cfg!(test) && method == "Fetch.requestPaused";
+    if !watched && !paused_in_test {
         return None;
     }
     Some(Incoming::Event(Event {
