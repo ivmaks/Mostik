@@ -31,12 +31,7 @@ use super::state::{ctx, enter_sends};
 pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
     let c = ctx();
     // Mentions are edited by name and sent back as ids.
-    let (shown, named) = c.snap.with_untracked(|s| {
-        s.mention_names()
-            .with(|who| mostik_core::markup::ids_to_names(&msg.text, who))
-    });
-    c.picked
-        .update(|p| p.extend(named.into_iter().map(|(name, id)| (name, UserId(id)))));
+    let shown = ops::named_text(c, &msg.text).0;
     let original = shown.trim().to_owned();
     // The line may have been built again while the user was typing, or the user may have edited
     // another message meanwhile: go on with the draft of this message's editor.
@@ -510,6 +505,7 @@ fn MessageField(thread: bool) -> impl IntoView {
         let Some(pick) = suggestions.with_untracked(|s| s.get(i).cloned()) else {
             return;
         };
+        let mut person = None;
         let picked = field.edit(|el| match pick {
             Suggestion::Emoji { glyph, code } => {
                 crate::emoji::remember(crate::emoji::Source::Text, glyph);
@@ -532,9 +528,7 @@ fn MessageField(thread: bool) -> impl IntoView {
             Suggestion::Person(_) | Suggestion::Channel(_) | Suggestion::All => {
                 let name = match pick {
                     Suggestion::Person(u) => {
-                        c.picked.update(|p| {
-                            p.insert(u.display_name.clone(), u.id);
-                        });
+                        person = Some((u.display_name.clone(), u.id));
                         u.display_name
                     }
                     Suggestion::Channel(n) => n,
@@ -546,6 +540,9 @@ fn MessageField(thread: bool) -> impl IntoView {
         });
         if let Some(text) = picked {
             remember(&text);
+            if let (Some((name, user)), Some(key)) = (person, field_key.get_untracked()) {
+                drafts::pick(c, &key, name, user);
+            }
             set_draft.set(text);
         }
         suggestions.set(vec![]);

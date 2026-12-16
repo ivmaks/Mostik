@@ -11,11 +11,11 @@ use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::shape;
 use mostik_yandex::wire;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::connection::{id_patterns, probing, write_probe};
 use super::notify::notify;
-use super::{AppState, EVENT, Live, Shared, live, note_files, push, target_chat};
+use super::{AppState, Live, Shared, emit_live, live, note_files, push, target_chat};
 
 /// Threads the user follows, with unread counts, like Slack's "Threads". The UI asks once per
 /// connection and then keeps the list current from the pushes. The thread ID format goes to
@@ -121,7 +121,7 @@ pub(super) async fn refresh_threads(app: AppHandle, shared: Arc<StdMutex<Shared>
             .into_iter()
             .filter(|t| !sh.left.contains(&(t.parent.chat_id.0.clone(), t.parent.ts)))
             .collect();
-        let _ = app.emit(EVENT, &LiveEvent::Threads { threads, users });
+        emit_live(&app, sh.connection, LiveEvent::Threads { threads, users });
     }
     for (m, author, alert) in waiting {
         let followed = shared

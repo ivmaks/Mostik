@@ -28,8 +28,8 @@ pub enum Lang {
 impl Lang {
     /// System language: Russian for `ru-*`, otherwise English.
     pub fn system() -> Self {
-        let lang = web_sys::window()
-            .and_then(|w| w.navigator().language())
+        let lang = crate::settings::navigator()
+            .and_then(|n| n.language())
             .unwrap_or_default();
         if lang.to_lowercase().starts_with("ru") {
             Lang::Ru
@@ -775,7 +775,7 @@ pub static RU: Tr = Tr {
     connecting: "Подключаемся к Телемосту…",
     finish_login: "Завершите вход в окне Яндекс ID…",
     session_store_unavailable: "Не удалось получить доступ к хранилищу паролей. Проверьте, что оно разблокировано.",
-    session_delete_failed: "Не удалось удалить все данные сессии из хранилища паролей. Если сессия осталась, при следующем запуске вход может выполниться автоматически.",
+    session_delete_failed: "Не удалось удалить все данные сессии из хранилища паролей. Сессия могла остаться, но сам Mostik в неё не войдёт.",
     saved_session_corrupt: "Сохранённая сессия повреждена. Войдите снова.",
     saved_session_missing: "Сохранённая сессия удалена. Войдите снова.",
     signing_out: "Выходим из аккаунта…",
@@ -1484,7 +1484,7 @@ pub static EN: Tr = Tr {
     connecting: "Connecting to Telemost…",
     finish_login: "Finish signing in in the Yandex ID window…",
     session_store_unavailable: "Could not access the password store. Check that it is unlocked.",
-    session_delete_failed: "Could not remove all session data from the password store. If the saved session is still there, Mostik may sign in automatically on the next launch.",
+    session_delete_failed: "Could not remove all session data from the password store. The session may still be there, but Mostik will not open it by itself.",
     saved_session_corrupt: "The saved session is corrupt. Please sign in again.",
     saved_session_missing: "The saved session was removed. Please sign in again.",
     signing_out: "Signing out…",

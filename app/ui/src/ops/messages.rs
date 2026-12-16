@@ -1,7 +1,7 @@
 //! Actions on messages: sending with mentions and replies, editing, deleting, reactions,
 //! marks, typing, "Mark unread", pins and forwarding.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -16,30 +16,32 @@ use crate::i18n::tr;
 use super::snapshot::{remove, upsert};
 use super::{failed, now_mcs};
 
+/// People picked from `@` suggestions or named in an edited message, by the name the text shows:
+/// sending turns `@Name` into their `@<guid>` even when the name is not unique. Each text has its
+/// own: another person of the same name may be in the draft of another chat.
+pub type Picks = BTreeMap<String, UserId>;
+
 /// People the text may name in `@Name` mentions, as `(name, id)` for
-/// [`mostik_core::markup::names_to_ids`]: the ones picked from suggestions, then everyone known
-/// whose name is unique.
-fn mention_targets(c: Ctx) -> Vec<(String, String)> {
-    let mut known: Vec<(String, String)> = c
-        .picked
-        .with_untracked(|p| p.iter().map(|(name, id)| (name.clone(), id.0.clone())).collect());
-    c.snap.with_untracked(|s| {
-        for u in s.users.iter().filter(|u| u.has_name()) {
-            let unique = s.users.iter().filter(|x| x.display_name == u.display_name).count() == 1;
-            if unique && !known.iter().any(|(name, _)| name == &u.display_name) {
-                known.push((u.display_name.clone(), u.id.0.clone()));
-            }
+/// [`mostik_core::markup::names_to_ids`]: the ones `picked` for it, then everyone known whose name
+/// is unique.
+fn mention_targets(s: &Snapshot, picked: &Picks) -> Vec<(String, String)> {
+    let mut known: Vec<(String, String)> = picked.iter().map(|(name, id)| (name.clone(), id.0.clone())).collect();
+    for u in s.users.iter().filter(|u| u.has_name()) {
+        let unique = s.users.iter().filter(|x| x.display_name == u.display_name).count() == 1;
+        if unique && !picked.contains_key(&u.display_name) {
+            known.push((u.display_name.clone(), u.id.0.clone()));
         }
-    });
+    }
     known
 }
 
 /// Text to send: `@Name` mentions become `@<guid>`, the way Telemost writes them.
-fn with_mention_ids(c: Ctx, text: &str) -> String {
+fn with_mention_ids(c: Ctx, text: &str, picked: &Picks) -> String {
     if !text.contains('@') {
         return text.to_owned();
     }
-    mostik_core::markup::names_to_ids(text, &mention_targets(c))
+    let targets = c.snap.with_untracked(|s| mention_targets(s, picked));
+    mostik_core::markup::names_to_ids(text, &targets)
 }
 
 /// What the composer replies to: a message of its chat or thread, and the quoted fragment.
@@ -128,17 +130,13 @@ async fn send_text(c: Ctx, out: &Outgoing, send: TextSend) -> Result<Message, St
     Ok(message)
 }
 
-fn named_text(c: Ctx, rest: &str) -> String {
-    let (rest, named) = c.snap.with_untracked(|s| {
+/// Text as the user sees and edits it: `@<guid>` mentions become `@Name`, with whom they name.
+pub fn named_text(c: Ctx, text: &str) -> (String, Picks) {
+    let (text, named) = c.snap.with_untracked(|s| {
         s.mention_names()
-            .with(|who| mostik_core::markup::ids_to_names(rest, who))
+            .with(|who| mostik_core::markup::ids_to_names(text, who))
     });
-    c.picked.update(|p| {
-        for (name, id) in named {
-            p.insert(name, UserId(id));
-        }
-    });
-    rest
+    (text, named.into_iter().map(|(name, id)| (name, UserId(id))).collect())
 }
 
 /// One pending or failed send. Only text sends are saved across restarts.
@@ -165,6 +163,9 @@ pub struct Outgoing {
     pub ts: Timestamp,
     /// How it goes: without a sound, as important.
     pub options: bridge::SendOptions,
+    /// Whom its `@Name` mentions are of.
+    #[serde(default, skip_serializing_if = "Picks::is_empty")]
+    picked: Picks,
 }
 
 /// A file of an [`Outgoing`] message.
@@ -225,6 +226,7 @@ pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft
         attempts: 1,
         ts: super::now_mcs(),
         options: draft.options,
+        picked: draft.picked,
     };
     start_send(c, out);
 }
@@ -251,10 +253,15 @@ fn start_send(c: Ctx, mut out: Outgoing) {
         spawn_local(upload(c, id));
         return;
     }
+    let picked = out.picked.clone();
     out.prepare_parts(
-        |text| with_mention_ids(c, text),
+        |text| with_mention_ids(c, text, &picked),
         || c.snap.with_untracked(Snapshot::mention_names),
     );
+    // Restored to the field and edited, it mentions the same people, whoever else is known by then.
+    for part in &out.parts {
+        out.picked.extend(named_text(c, part).1);
+    }
     let Some(key) = enqueue_text(&mut c.outbox.write(), &mut c.sending.write(), out) else {
         return;
     };
@@ -316,7 +323,7 @@ pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
     if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(key, payload))) {
         let upload_id = c
             .outbox
-            .try_update(|o| confirm_pending(o, key, payload, |s| named_text(c, s)))
+            .try_update(|o| confirm_pending(o, key, payload, |s| named_text(c, s).0))
             .flatten();
         if let Some(id) = upload_id {
             spawn_local(upload(c, id));
@@ -326,7 +333,7 @@ pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
         .with_untracked(|all| all.get(key).is_some_and(|d| d.retry.is_some()))
     {
         c.drafts
-            .update(|all| confirm_restored(all, key, payload, |s| escaped_text(c, &named_text(c, s))));
+            .update(|all| confirm_restored(all, key, payload, |s| escaped_text(c, &named_text(c, s).0)));
     }
 }
 
@@ -406,7 +413,7 @@ async fn upload(c: Ctx, id: String) {
         .filter(|f| !f.cancelled)
         .map(|f| f.file.path.clone())
         .collect();
-    let text = with_mention_ids(c, &out.text);
+    let text = with_mention_ids(c, &out.text, &out.picked);
     let (chat, thread, options) = (out.chat, out.thread, out.options);
     let result = bridge::send_files(&chat.0, thread, paths, &text, Some(&id), options).await;
     if !c.outbox.with_untracked(|o| o.iter().any(|m| m.id == id)) {
@@ -425,8 +432,9 @@ async fn upload(c: Ctx, id: String) {
     if let Some((why, rest)) = failure {
         c.outbox.update(|o| {
             if let Some(m) = o.iter_mut().find(|m| m.id == id) {
-                if let Some((text, paths)) = rest {
+                if let Some(((text, named), paths)) = rest {
                     m.keep_remaining(text, &paths);
+                    m.picked.extend(named);
                 }
                 m.failed = Some(why);
             }
@@ -484,6 +492,7 @@ impl Outgoing {
             options: self.options,
             reply: self.reply,
             caret: None,
+            picked: self.picked,
         }
     }
 
@@ -718,7 +727,8 @@ pub fn has_attachments(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool
 /// Replaces the text of `m`. The new text goes over the message as it is now: `m` is the copy
 /// taken when the editor opened, and its reactions and marks may have changed since.
 pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
-    let text = with_mention_ids(c, &text);
+    // The people the editor showed by name, as they were in `m`.
+    let text = with_mention_ids(c, &text, &named_text(c, &m.text).1);
     if c.live {
         bridge::edit_message(&m, &text).await?;
     }
@@ -1032,7 +1042,7 @@ pub(super) fn set_pinned(c: Ctx, chat: &ChatId, ts: Option<Timestamp>) {
 
 /// Forwards a message to another chat with a comment, its mentions by id as in any message.
 pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(), String> {
-    let text = with_mention_ids(c, &text);
+    let text = with_mention_ids(c, &text, &Picks::new());
     let me = c.snap.with_untracked(|s| s.me.clone());
     let author_name = c
         .snap
@@ -1176,7 +1186,33 @@ mod tests {
             attempts: 1,
             ts: 1,
             options: bridge::SendOptions::default(),
+            picked: Picks::new(),
         }
+    }
+
+    /// Two people of one name picked in two drafts: each text mentions its own, after a failure and
+    /// a restart too. A name picked nowhere goes to its only bearer, or stays text.
+    #[test]
+    fn a_mention_goes_to_the_person_picked_in_its_own_text() {
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let (one, two, only) = ("a".repeat(16), "b".repeat(16), "c".repeat(16));
+        for (id, name) in [(&one, "Alex Smith"), (&two, "Alex Smith"), (&only, "Kim Only")] {
+            s.users.push(User::named(UserId(id.clone()), name));
+        }
+        let wire = |picked: &Picks| markup::names_to_ids("@Alex Smith, @Kim Only", &mention_targets(&s, picked));
+        for id in [&one, &two] {
+            let mut out = outgoing();
+            out.picked = [("Alex Smith".to_owned(), UserId(id.clone()))].into();
+            out.failed = Some("offline".into());
+            let saved = serde_json::to_string(&Outgoing::saved_texts(&[out])).unwrap();
+            let loaded = serde_json::from_str::<Vec<Outgoing>>(&saved).unwrap().remove(0);
+            assert_eq!(wire(&loaded.picked), format!("@{id}, @{only}"));
+            assert_eq!(
+                wire(&loaded.into_draft("same".into()).picked),
+                format!("@{id}, @{only}")
+            );
+        }
+        assert_eq!(wire(&Picks::new()), format!("@Alex Smith, @{only}"));
     }
 
     #[test]

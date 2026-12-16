@@ -3,14 +3,16 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use mostik_core::*;
+use mostik_ipc::Pushed;
 
 use crate::app::{BootRetry, Ctx, Phase};
-use crate::bridge::{self, LiveEvent};
+use crate::bridge;
 use crate::i18n::tr;
+use crate::storage::{self, SIGN_OUT_NOTE};
 
 use super::call_activity::{check_calls, observe_notes};
 use super::chats::{forget_fresh, jump_to_message, load_latest, open_chat};
-use super::events::handle_event;
+use super::events::{forget_held, receive, replay_held};
 use super::people::refresh_presence;
 use super::snapshot::{keep_known, recount_loaded};
 use super::threads::{load_thread, load_threads};
@@ -21,7 +23,14 @@ pub fn bootstrap(c: Ctx, auto_retry: bool) {
     if !auto_retry && !matches!(c.phase.get_untracked(), Phase::Login { retry: Some(_), .. }) {
         return;
     }
-    c.phase.set(Phase::Loading(tr().connecting));
+    // After a sign-out that failed nothing opens by itself: the user decides, on the login screen.
+    if auto_retry && let Some(problem) = sign_out_problem(true) {
+        if !session_left(&problem) {
+            sign_out_problem(false);
+        }
+        return c.phase.set(failed_sign_out(problem));
+    }
+    connecting(c, tr().connecting);
     spawn_local(async move {
         apply_boot_result(c, bridge::bootstrap().await, auto_retry);
         if waiting_to_retry(&c.phase.get_untracked()) {
@@ -47,38 +56,54 @@ fn waiting_to_retry(phase: &Phase) -> bool {
     )
 }
 
-pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
-    apply_boot_result(c, boot, false);
+/// "Sign in": the Yandex ID window, then the account signed in to there.
+pub fn login(c: Ctx) {
+    connecting(c, tr().finish_login);
+    spawn_local(async move { apply_boot_result(c, bridge::login().await, false) });
+}
+
+/// A connection begins, `text` on the splash meanwhile: what is held for a snapshot is of this one
+/// only.
+pub(super) fn connecting(c: Ctx, text: &'static str) {
+    forget_held();
+    c.phase.set(Phase::Loading(text));
 }
 
 fn apply_boot_result(c: Ctx, boot: Result<bridge::Boot, String>, auto_retry: bool) {
+    if !matches!(boot, Ok(bridge::Boot::Ready { .. })) {
+        forget_held();
+    }
     match boot {
-        Ok(bridge::Boot::Ready { mut snapshot }) => {
-            // Another account than the one `localStorage` is of (a session expired and someone
-            // else signed in): its keys go and the page loads again, as at a sign-out.
-            if !same_owner(&snapshot.me.0) && window().location().reload().is_ok() {
-                return;
+        Ok(bridge::Boot::Ready {
+            connection,
+            mut snapshot,
+        }) => {
+            // The user has seen it on the login screen and has opened a session since.
+            sign_out_problem(false);
+            // Another account than the one before (a session expired and someone else signed in).
+            if !goes_on(c, &snapshot.me.0) {
+                return change_account(c, snapshot.me.0);
             }
+            take_storage(c, &snapshot.me.0);
             super::events::apply_held_roles(&mut snapshot.chats);
             recount_loaded(&mut snapshot);
             forget_gone_chats(c, &snapshot);
-            // The chat open when Mostik closed, with its thread, if the user is still in it; else
-            // the first one. Read before anything opens: opening saves what is open.
-            // Not one the user hid with "×": opening it would bring it back to the sidebar.
-            let open = crate::opened::load_open().filter(|o| {
-                snapshot
-                    .chats
-                    .iter()
-                    .any(|ch| ch.id == o.chat && !c.hidden.with_untracked(|h| crate::hidden::hides(h, ch)))
-            });
-            let first = snapshot.sections.iter().flat_map(|s| s.chats.first()).next().cloned();
             observe_notes(c, &snapshot.messages, false);
             c.snap.set(*snapshot);
             c.phase.set(Phase::Ready);
-            if let Some(note) = sign_out_note(false) {
-                c.error.set(Some(note));
-            }
             c.online.set(true);
+            replay_held(c, connection);
+            // The chat open when Mostik closed, with its thread, if the user is still in it; else
+            // the first one. Read before anything opens: opening saves what is open.
+            // Not one the user hid with "×": opening it would bring it back to the sidebar.
+            let (open, first) = c.snap.with_untracked(|s| {
+                let open = crate::opened::load_open().filter(|o| {
+                    s.chats
+                        .iter()
+                        .any(|ch| ch.id == o.chat && !c.hidden.with_untracked(|h| crate::hidden::hides(h, ch)))
+                });
+                (open, s.sections.iter().flat_map(|s| s.chats.first()).next().cloned())
+            });
             check_calls(c);
             refresh_presence(c);
             load_threads(c);
@@ -98,15 +123,18 @@ fn apply_boot_result(c: Ctx, boot: Result<bridge::Boot, String>, auto_retry: boo
                 }
             }
         }
-        Ok(bridge::Boot::NeedLogin { reason }) => c.phase.set(Phase::Login {
-            reason: sign_out_note(false).or(reason),
-            retry: None,
-        }),
+        Ok(bridge::Boot::NeedLogin { reason }) => {
+            sign_out_problem(false);
+            c.phase.set(Phase::Login {
+                reason: reason.map(session_note),
+                retry: None,
+            })
+        }
         Err(e) => {
             let store_unavailable = e == mostik_ipc::cmd::SESSION_STORE_UNAVAILABLE;
             c.phase.set(failed_boot(
                 session_note(e),
-                sign_out_note(store_unavailable),
+                sign_out_problem(true).map(session_note),
                 store_unavailable,
                 auto_retry,
             ));
@@ -227,90 +255,145 @@ fn forget_gone_chats(c: Ctx, s: &Snapshot) {
     }
 }
 
-/// Keys of `localStorage` that outlive a sign-out: preferences of this computer rather than of
-/// the account. The rest of Mostik's keys (drafts, hidden chats, the chat order, the chosen
-/// organization, recent emoji…) belong to the account and go with it.
-const DEVICE_KEYS: [&str; 3] = ["mostik.settings", "mostik.sidebar_w", "mostik.thread_w"];
-
-/// What went wrong while signing out, kept in `sessionStorage` for the login screen after the
-/// reload.
-const SIGN_OUT_NOTE: &str = "mostik.sign_out_note";
-
 /// Which account the keys of `localStorage` are of.
 const OWNER_KEY: &str = "mostik.owner";
 
-/// Whether the keys of `localStorage` are of account `me` (an account not known yet takes them,
-/// one whose ID is not known, the stand-in `me`, changes nothing). For another account they go,
-/// all but the device's, and `me` is noted: `false` then, for the page to load again.
-fn same_owner(me: &str) -> bool {
-    let Some(storage) = crate::storage::local() else {
-        return true;
-    };
-    if me.len() < 16 {
-        return true;
-    }
-    match storage.get_item(OWNER_KEY).ok().flatten() {
-        Some(owner) if owner == me => true,
-        None => {
-            let _ = storage.set_item(OWNER_KEY, me);
-            true
-        }
-        Some(_) => {
-            forget_account_keys();
-            let _ = storage.set_item(OWNER_KEY, me);
-            false
-        }
-    }
+/// Whether `id` is an account's, not the stand-in `me`.
+fn known_account(id: &str) -> bool {
+    id.len() >= 16
 }
 
-/// Removes the account's keys from `localStorage`: all of Mostik's but the device's.
-fn forget_account_keys() {
-    if let Some(storage) = crate::storage::local() {
-        let keys: Vec<String> = (0..storage.length().unwrap_or(0))
-            .filter_map(|i| storage.key(i).ok().flatten())
-            .filter(|k| k.starts_with("mostik.") && !DEVICE_KEYS.contains(&k.as_str()))
-            .collect();
-        for key in keys {
-            let _ = storage.remove_item(&key);
-        }
+/// Whether the page goes on with a snapshot of account `me`. Not over what it has in memory or in
+/// `localStorage` of another account, nor over what is in memory when `me` is not known: it may be
+/// another one. The page loads again then ([`change_account`]).
+fn goes_on(c: Ctx, me: &str) -> bool {
+    let same = c
+        .snap
+        .with_untracked(|s| s.me.0.is_empty() || (known_account(me) && s.me.0 == me));
+    let anothers = known_account(me) && storage::get(OWNER_KEY).is_some_and(|owner| owner != me);
+    same && !anothers
+}
+
+/// The session is of account `me`: its keys of `localStorage` are used, those of another account go.
+/// Data with no account noted (an older Mostik did not) is taken for the first known account's: it
+/// is the one that used this profile before the update. For an account not known itself the keys are
+/// withheld: whose drafts they are is not known either.
+fn take_storage(c: Ctx, me: &str) {
+    if !known_account(me) {
+        return withhold(c);
     }
+    match storage::get(OWNER_KEY) {
+        Some(owner) if owner != me => storage::forget_account(),
+        Some(_) | None => {}
+    }
+    storage::set(OWNER_KEY, me);
+}
+
+/// Nothing the page has read of the account's keys shows, and they stay as they are until it loads
+/// again.
+fn withhold(c: Ctx) {
+    storage::withhold_account();
+    clear_account(c);
+}
+
+/// Nothing the page has read of the account's keys stays in memory.
+fn clear_account(c: Ctx) {
+    c.drafts.set(Default::default());
+    c.outbox.set(vec![]);
+    c.pending_files.set(Default::default());
+    c.hidden.set(Default::default());
+    c.kept.set(Default::default());
+    c.chat_order.set(Default::default());
+    c.collapsed.set(Default::default());
+    c.org.set(None);
+}
+
+/// The session is of another account than the page has, or it is not known of which: the page loads
+/// again for `me`, with nothing in memory. Nothing of another account known stays in `localStorage`
+/// either, as at a sign-out. The fields close first, or what is written in them would be saved again
+/// after its keys are gone.
+fn change_account(c: Ctx, me: String) {
+    c.phase.set(Phase::Loading(tr().connecting));
+    set_timeout(
+        move || {
+            take_storage(c, &me);
+            withhold(c);
+            if window().location().reload().is_err() {
+                c.phase.set(Phase::Login {
+                    reason: None,
+                    retry: None,
+                });
+            }
+        },
+        std::time::Duration::ZERO,
+    );
 }
 
 /// "Sign out": the backend ends the Yandex ID session and clears what it kept; then the
 /// account's keys leave `localStorage` and the page loads again, so nothing of the account stays
 /// in memory either. The login screen shows any problem on the way.
 pub fn sign_out(c: Ctx) {
-    c.phase.set(Phase::Loading(tr().signing_out));
+    begin_sign_out(c);
     spawn_local(async move {
-        let problem = bridge::logout().await.err().map(session_note);
-        forget_account_keys();
-        if let (Some(problem), Some(session)) = (&problem, window().session_storage().ok().flatten()) {
-            let _ = session.set_item(SIGN_OUT_NOTE, problem);
-        }
+        let problem = bridge::logout().await.err();
+        end_sign_out(problem.as_deref());
         if window().location().reload().is_err() {
-            c.phase.set(Phase::Login {
-                reason: problem,
-                retry: None,
+            c.phase.set(match problem {
+                Some(problem) => failed_sign_out(problem),
+                None => Phase::Login {
+                    reason: None,
+                    retry: None,
+                },
             });
         }
     });
 }
 
-/// Keep the sign-out warning across password-store retries until startup has a definitive result.
-fn sign_out_note(keep: bool) -> Option<String> {
-    let session = window().session_storage().ok().flatten()?;
-    let note = session.get_item(SIGN_OUT_NOTE).ok().flatten()?;
-    if !keep {
-        let _ = session.remove_item(SIGN_OUT_NOTE);
+/// Until the backend says otherwise the saved session is there: if Mostik is closed meanwhile, it does
+/// not open by itself at the next start.
+fn begin_sign_out(c: Ctx) {
+    storage::set(SIGN_OUT_NOTE, mostik_ipc::cmd::SESSION_DELETE_FAILED);
+    c.phase.set(Phase::Loading(tr().signing_out));
+}
+
+/// The backend has signed out, or failed with `problem`: that is for the login screen.
+fn end_sign_out(problem: Option<&str>) {
+    storage::forget_account();
+    match problem {
+        Some(problem) => storage::set(SIGN_OUT_NOTE, problem),
+        None => storage::remove(SIGN_OUT_NOTE),
     }
-    Some(note)
+}
+
+/// Whether the saved session may still be there after a sign-out that failed with `problem`.
+fn session_left(problem: &str) -> bool {
+    problem == mostik_ipc::cmd::SESSION_DELETE_FAILED
+}
+
+/// The login screen after a sign-out that failed with `problem`. A session still saved opens again
+/// only with "Try again".
+fn failed_sign_out(problem: String) -> Phase {
+    Phase::Login {
+        retry: session_left(&problem).then_some(BootRetry::Manual),
+        reason: Some(session_note(problem)),
+    }
+}
+
+/// What went wrong while signing out. Kept (`keep`) across failed attempts and restarts until there is
+/// a definitive result: the user opened the session again or signed in, or there is none saved.
+fn sign_out_problem(keep: bool) -> Option<String> {
+    let problem = storage::get(SIGN_OUT_NOTE)?;
+    if !keep {
+        storage::remove(SIGN_OUT_NOTE);
+    }
+    Some(problem)
 }
 
 /// Subscriptions to backend events.
 pub fn subscribe(c: Ctx) {
     super::calls::count_moves(c.current, c.view, c.phase);
     spawn_local(async move {
-        bridge::listen(bridge::EVENT, move |ev: LiveEvent| handle_event(c, ev)).await;
+        bridge::listen(bridge::EVENT, move |pushed: Pushed| receive(c, pushed)).await;
         bridge::listen(bridge::OPEN_EVENT, move |t: bridge::OpenTarget| {
             jump_to_message(c, t.chat_id, t.ts, t.thread_parent);
         })
@@ -365,6 +448,7 @@ pub fn subscribe(c: Ctx) {
             c.ring.set(ring);
         }
         bridge::listen(bridge::SIGNED_OUT_EVENT, move |reason: String| {
+            forget_held();
             // What plugins offered for the chats, and a notice of the session's, go with it.
             c.offers.set(vec![]);
             c.notice.set(None);
@@ -407,6 +491,10 @@ pub fn subscribe(c: Ctx) {
 /// open chat does not blank out; it then gets its latest page in place, keeping an edit in
 /// progress. An open thread stays and gets the replies missed while offline.
 fn reconnected(c: Ctx, fresh: Snapshot) {
+    if !goes_on(c, &fresh.me.0) {
+        return change_account(c, fresh.me.0);
+    }
+    take_storage(c, &fresh.me.0);
     forget_fresh(c);
     observe_notes(c, &fresh.messages, false);
     // Directory profiles may have changed meanwhile: they load again when opened, all but the
@@ -487,11 +575,12 @@ fn merge_fresh(
     // still find them. An empty chat list is more likely a failure than an account without chats.
     let known: std::collections::HashSet<ChatId> = fresh.chats.iter().map(|ch| ch.id.clone()).collect();
     let gone = |m: &Message| !known.is_empty() && !known.contains(&m.chat_id);
-    for m in old {
-        if !gone(&m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
-            messages.push(m);
-        }
-    }
+    let there: std::collections::HashSet<(ChatId, Timestamp)> =
+        messages.iter().map(|m| (m.chat_id.clone(), m.ts)).collect();
+    messages.extend(
+        old.into_iter()
+            .filter(|m| !gone(m) && !there.contains(&(m.chat_id.clone(), m.ts))),
+    );
     fresh.messages = messages;
     *s = fresh;
     // Telemost's counts take in the messages deleted since they came.
@@ -515,6 +604,7 @@ pub fn install_update(c: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::test_ctx;
 
     #[test]
     fn locked_store_shows_the_sign_out_warning_and_offers_retries() {
@@ -532,6 +622,193 @@ mod tests {
     fn other_boot_errors_keep_the_sign_out_warning_without_a_retry() {
         let phase = failed_boot("Network error.".into(), Some("Sign-out failed.".into()), false, true);
         assert!(matches!(phase, Phase::Login { reason: Some(text), retry: None } if text == "Sign-out failed."));
+    }
+
+    /// After a sign-out that left the session saved only "Try again" opens it; one that only Yandex
+    /// ID did not confirm has nothing to open.
+    #[test]
+    fn a_failed_sign_out_waits_for_the_user() {
+        let left = failed_sign_out(mostik_ipc::cmd::SESSION_DELETE_FAILED.into());
+        assert!(!waiting_to_retry(&left));
+        assert!(matches!(left, Phase::Login {
+            reason: Some(text), retry: Some(BootRetry::Manual),
+        } if text == tr().session_delete_failed));
+        let revoked = failed_sign_out("Yandex ID did not end the session".into());
+        assert!(matches!(
+            revoked,
+            Phase::Login {
+                reason: Some(_),
+                retry: None
+            }
+        ));
+    }
+
+    const ANNA: &str = "11111111-2222-3333";
+    const BORIS: &str = "99999999-2222-3333";
+
+    /// The page with Anna's draft in `localStorage`, as it loads.
+    fn page() -> Ctx {
+        storage::page_loads_again();
+        test_ctx()
+    }
+
+    /// Drafts with no account noted yet, as an older Mostik left them.
+    fn with_draft() -> Ctx {
+        with_drafts(&["general", &format!("{ANNA}_{ANNA}")])
+    }
+
+    fn with_drafts(chats: &[&str]) -> Ctx {
+        let c = page();
+        let draft = crate::app::drafts::Draft {
+            text: "for Anna's eyes".into(),
+            ..Default::default()
+        };
+        c.drafts.update(|d| {
+            for chat in chats {
+                d.insert(
+                    crate::app::drafts::DraftKey::Chat(ChatId((*chat).into())),
+                    draft.clone(),
+                );
+            }
+        });
+        c.drafts.with_untracked(crate::app::drafts::save);
+        page()
+    }
+
+    fn drafts(c: Ctx) -> usize {
+        c.drafts.with_untracked(|d| d.len())
+    }
+
+    fn signed_in(c: Ctx, me: &str) {
+        c.snap.update(|s| s.me = UserId(me.into()));
+    }
+
+    /// A start that does not learn whose session it is shows no drafts, and neither loses nor
+    /// overwrites them; the next start of their account has them.
+    #[test]
+    fn drafts_wait_while_the_account_is_not_known() {
+        let c = with_draft();
+        assert!(goes_on(c, ANNA));
+        take_storage(c, ANNA);
+        assert_eq!(drafts(c), 2);
+
+        let c = page();
+        assert!(goes_on(c, "me"));
+        take_storage(c, "me");
+        assert_eq!(drafts(c), 0);
+        c.drafts.with_untracked(crate::app::drafts::save);
+
+        let c = page();
+        assert!(goes_on(c, ANNA));
+        take_storage(c, ANNA);
+        assert_eq!(drafts(c), 2);
+    }
+
+    /// Drafts with no account noted (an older Mostik) stay with the first known account that starts,
+    /// and from then on are of that account only.
+    #[test]
+    fn drafts_of_no_known_account_stay_with_the_first_account() {
+        storage::forget_account();
+        let c = with_drafts(&["general"]);
+        c.drafts.with_untracked(crate::app::drafts::save);
+        let c = page();
+        assert!(goes_on(c, ANNA));
+        take_storage(c, ANNA);
+        assert_eq!(drafts(c), 1);
+        let c = page();
+        assert!(!goes_on(c, BORIS));
+    }
+
+    /// A sign-out of a session whose account is not known leaves nothing of the one before either.
+    #[test]
+    fn a_sign_out_clears_what_was_withheld() {
+        take_storage(with_draft(), ANNA);
+        let c = page();
+        take_storage(c, "me");
+        end_sign_out(None);
+        let c = page();
+        assert_eq!(drafts(c), 0);
+        assert!(storage::account_data().is_empty());
+    }
+
+    /// Mostik closed while a sign-out is on its way: the session may be there still, and does not open
+    /// by itself at the next start. Once it is known to be gone nothing holds the start.
+    #[test]
+    fn a_sign_out_cut_short_waits_for_the_user() {
+        begin_sign_out(page());
+        let c = page();
+        bootstrap(c, true);
+        assert!(matches!(
+            c.phase.get_untracked(),
+            Phase::Login {
+                retry: Some(BootRetry::Manual),
+                ..
+            }
+        ));
+        end_sign_out(None);
+        assert!(sign_out_problem(true).is_none());
+    }
+
+    /// Another account at the start finds nothing of the one before.
+    #[test]
+    fn a_start_as_another_account_clears_the_one_before() {
+        take_storage(with_draft(), ANNA);
+        let c = page();
+        assert!(!goes_on(c, BORIS));
+        take_storage(c, BORIS);
+        withhold(c);
+        assert_eq!(drafts(c), 0);
+        let c = page();
+        assert!(goes_on(c, BORIS));
+        assert_eq!(drafts(c), 0);
+    }
+
+    /// A reconnection goes on over what is in memory only as the same account, known for sure, even
+    /// with nothing in `localStorage` to tell by.
+    #[test]
+    fn only_the_same_account_reconnects_in_place() {
+        let c = page();
+        signed_in(c, ANNA);
+        assert!(goes_on(c, ANNA));
+        assert!(!goes_on(c, BORIS));
+        assert!(!goes_on(c, "me"));
+        signed_in(c, "me");
+        assert!(!goes_on(c, ANNA));
+        assert!(!goes_on(c, "me"));
+    }
+
+    /// A session the sign-out could not delete does not open by itself at this start or at a later
+    /// one, until the user has opened it or there is none.
+    #[test]
+    fn a_session_left_by_a_sign_out_waits_at_every_start() {
+        storage::set(SIGN_OUT_NOTE, mostik_ipc::cmd::SESSION_DELETE_FAILED);
+        storage::forget_account();
+        let waits = |c: Ctx| {
+            matches!(
+                c.phase.get_untracked(),
+                Phase::Login {
+                    retry: Some(BootRetry::Manual),
+                    ..
+                }
+            )
+        };
+        // Without the note `bootstrap` would go to the backend, which the tests have none of.
+        for _ in 0..2 {
+            let c = page();
+            bootstrap(c, true);
+            assert!(waits(c));
+        }
+        // "Try again" without a connection decides nothing.
+        let c = page();
+        apply_boot_result(c, Err("Network error.".into()), false);
+        assert!(sign_out_problem(true).is_some());
+        // No saved session any more.
+        apply_boot_result(c, Ok(bridge::Boot::NeedLogin { reason: None }), false);
+        assert!(sign_out_problem(true).is_none());
+        // One that only Yandex ID did not confirm is told of once.
+        storage::set(SIGN_OUT_NOTE, "Yandex ID did not end the session");
+        bootstrap(page(), true);
+        assert!(sign_out_problem(true).is_none());
     }
 
     fn message(ts: Timestamp, seq_no: u64, text: &str) -> Message {

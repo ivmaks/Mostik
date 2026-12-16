@@ -14,9 +14,10 @@ use crate::bridge::{self, Page};
 use crate::i18n::tr;
 
 use super::chats::{
-    add_page, cursor, history_loaded, load_latest, older_retry_pause, read_in_sight, set_cursor, stop_older,
+    add_page, cursor, history_loaded, is_deleted, load_latest, older_retry_pause, read_in_sight, set_cursor, stop_older,
 };
 use super::failed;
+use super::threads::departures;
 
 thread_local! {
     /// The latest part of the detached chat's feed as it was before the jump: where its loaded
@@ -258,16 +259,21 @@ async fn page_after(
             return None;
         }
     }
+    let left = departures(id);
     let page = bridge::history(&id.0, Page::After(after), None, None).await;
     if !going(token) {
         return None;
     }
     c.jumping.set(None);
-    // The user has gone to another chat meanwhile.
-    if c.current.get_untracked() != *id {
+    // The user has gone to another chat meanwhile, or has left this one.
+    if c.current.get_untracked() != *id || departures(id) != left {
         return None;
     }
-    page.map_err(|e| failed(c, err, e)).ok()
+    let mut page = page.map_err(|e| failed(c, err, e)).ok()?;
+    // Those deleted while it was on its way are nothing to open at.
+    c.deleted
+        .with_untracked(|deleted| page.messages.retain(|m| !is_deleted(deleted, m)));
+    Some(page)
 }
 
 /// Shows `page` of chat `id`, asked for after `after`: as part of the latest messages if it

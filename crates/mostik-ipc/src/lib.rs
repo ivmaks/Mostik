@@ -12,14 +12,29 @@ pub mod plugins;
 
 use serde::{Deserialize, Serialize};
 
+use mostik_core::event::LiveEvent;
 use mostik_core::{Chat, ChatId, FollowedThread, Message, Snapshot, Timestamp, User};
 
 /// Result of `bootstrap` and `login`: either the login screen or a ready snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Boot {
-    NeedLogin { reason: Option<String> },
-    Ready { snapshot: Box<Snapshot> },
+    NeedLogin {
+        reason: Option<String>,
+    },
+    /// `connection` is the number of the connection the snapshot is of, as in [`Pushed`].
+    Ready {
+        connection: u64,
+        snapshot: Box<Snapshot>,
+    },
+}
+
+/// A live event and the number of the connection it came over: one held for a snapshot is for that of
+/// the same connection only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pushed {
+    pub connection: u64,
+    pub event: LiveEvent,
 }
 
 /// A history page and the authors of its messages the app has not seen yet: the chat list at
@@ -295,6 +310,7 @@ mod tests {
     #[test]
     fn boot_round_trips() {
         round_trip(Boot::Ready {
+            connection: 1,
             snapshot: Box::new(mostik_core::mock::demo(1_000_000)),
         });
     }

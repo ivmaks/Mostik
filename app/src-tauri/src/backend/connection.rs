@@ -27,12 +27,20 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::events::handle_incoming;
 use super::presence::start_heartbeat;
 use super::{
-    AppState, Boot, EVENT, Live, SIGNED_OUT_EVENT, SNAPSHOT_EVENT, Shared, fill_profiles_cached, notify, service, text,
+    AppState, Boot, Live, SIGNED_OUT_EVENT, SNAPSHOT_EVENT, Shared, emit_live, fill_profiles_cached, notify, service,
+    text,
 };
 use crate::{call, login, store};
 
 /// Turns on the connection diagnostics (`probe*.json`, `probe-events.jsonl`) in a release build.
 const PROBE_ENV: &str = "MOSTIK_PROBE";
+
+/// How many connections this run has begun: the number of the last one.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+
+fn number_of(shared: &StdMutex<Shared>) -> u64 {
+    shared.lock().map_or(0, |sh| sh.connection)
+}
 
 /// Which sign-in the backend works for. Signing in and out starts a new generation, and work
 /// begun for an older one (a reconnect, a cookie refresh, a push of its connection) is dropped
@@ -212,7 +220,10 @@ pub async fn login(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<
 #[tauri::command]
 pub async fn logout(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<Out<cmd::Logout>, String> {
     // From here on nothing of the old session is saved again or reconnected.
-    let generation = session_job(&app, |session| Ok(session.renew())).await?;
+    let generation = session_job(&app, |session| Ok(session.renew())).await.map_err(|e| {
+        eprintln!("{e}");
+        cmd::SESSION_DELETE_FAILED.to_owned()
+    })?;
     let live = end_session(&app, &state).await;
     super::plugins::end_lasting(&app);
     let jar = match live {
@@ -340,6 +351,7 @@ async fn connect(
 ) -> Result<Boot, String> {
     match connect_probed(app, state, jar, generation).await {
         Ok((snapshot, live)) => {
+            let connection = number_of(&live.shared);
             if !install(app, state, generation, live).await {
                 return Ok(Boot::NeedLogin { reason: None });
             }
@@ -348,6 +360,7 @@ async fn connect(
                 *gap = None;
             }
             Ok(Boot::Ready {
+                connection,
                 snapshot: Box::new(snapshot),
             })
         }
@@ -399,14 +412,19 @@ pub(super) async fn reconnect_loop(app: AppHandle, mut generation: u64) {
         // A connection that closed while the flag turned its own reconnection away would
         // otherwise stay dead: the new one closing at once, or that of a sign-in that came
         // while this loop still worked for the session before.
-        let dead = state.live.lock().await.as_ref().is_some_and(|l| l.xiva.is_closed());
+        let dead = {
+            let live = state.live.lock().await;
+            live.as_ref()
+                .filter(|l| l.xiva.is_closed())
+                .map(|l| number_of(&l.shared))
+        };
         let ended = !state.session.is_current(generation);
-        if !(dead && (reconnected || ended)) {
+        let Some(connection) = dead.filter(|_| reconnected || ended) else {
             return;
-        }
+        };
         generation = state.session.current();
         eprintln!("reconnect: the connection closed while reconnecting");
-        let _ = app.emit(EVENT, &LiveEvent::Connection { online: false });
+        emit_live(&app, connection, LiveEvent::Connection { online: false });
     }
 }
 
@@ -441,7 +459,7 @@ async fn reconnect(app: &AppHandle, state: &AppState, generation: u64) -> bool {
                 if !install(app, state, generation, live).await {
                     return false;
                 }
-                let _ = app.emit(EVENT, &LiveEvent::Connection { online: true });
+                emit_live(app, number_of(&shared), LiveEvent::Connection { online: true });
                 let _ = app.emit(SNAPSHOT_EVENT, &snapshot);
                 notify_missed(app, &shared);
                 return true;
@@ -622,7 +640,10 @@ async fn connect_inner(
         probe["page"]["jar_saved"] = json!(saved.is_ok());
     }
 
-    let shared: Arc<StdMutex<Shared>> = Arc::default();
+    let shared = Arc::new(StdMutex::new(Shared {
+        connection: CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1,
+        ..Shared::default()
+    }));
     let (handler_app, handler_shared, diag) = (app.clone(), shared.clone(), state.diag_events.clone());
     let xiva = XivaClient::connect(web.jar(), &ua, &page.puid, move |incoming| {
         // The connection of a session that has ended (signed out) has nothing more to say.

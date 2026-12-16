@@ -85,9 +85,9 @@ use views::{DraftsView, ThreadPane, ThreadsView};
 #[cfg(feature = "demo")]
 use state::show_demo;
 
-#[component]
-pub fn App() -> impl IntoView {
-    let live = bridge::available();
+/// The state of the app as a page starts with it: `live` with the backend, or the demo; the window is
+/// `win_w` wide and the clock at `now`.
+pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
     let snap = RwSignal::new(empty_snapshot());
     let org = RwSignal::new(storage::get(ORG_KEY).and_then(|v| v.parse().ok()));
     let folder_list = Memo::new(move |_| {
@@ -109,10 +109,10 @@ pub fn App() -> impl IntoView {
     let profile = Memo::new(move |_| panes.with(|p| Pane::profile(p)));
     let sidebar_w = RwSignal::new(stored_width("mostik.sidebar_w", 270.0));
     let thread_w = RwSignal::new(stored_width("mostik.thread_w", 400.0));
-    let win_w = RwSignal::new(window_width());
+    let win_w = RwSignal::new(win_w);
     let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
     let call_activity = RwSignal::new(Default::default());
-    let c = Ctx {
+    Ctx {
         snap,
         current: RwSignal::new(ChatId(String::new())),
         panes,
@@ -184,7 +184,7 @@ pub fn App() -> impl IntoView {
         chat_drag: RwSignal::new(None),
         prefs: RwSignal::new(false),
         search: RwSignal::new(String::new()),
-        now: RwSignal::new(js_sys::Date::now()),
+        now: RwSignal::new(now),
         call: RwSignal::new(None),
         ring: RwSignal::new(None),
         active_calls: Memo::new(move |_| {
@@ -196,7 +196,6 @@ pub fn App() -> impl IntoView {
         }),
         call_activity,
         threads: RwSignal::new(vec![]),
-        picked: RwSignal::new(Default::default()),
         deleted: RwSignal::new(Default::default()),
         older_changed: RwSignal::new(None),
         hidden: RwSignal::new(hidden::load()),
@@ -225,7 +224,13 @@ pub fn App() -> impl IntoView {
         plugin_stream: RwSignal::new(Vec::new()),
         plugins_known: RwSignal::new(!live),
         offers: RwSignal::new(vec![]),
-    };
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoView {
+    let live = bridge::available();
+    let c = new_ctx(live, window_width(), js_sys::Date::now());
     provide_context(c);
     apply_settings(&c.settings.get_untracked());
     // Preferences: save, apply the language, time format and theme, and pass them to the backend.
@@ -771,8 +776,7 @@ fn LoginScreen(reason: Option<String>, can_retry: bool) -> impl IntoView {
         if !matches!(c.phase.get_untracked(), Phase::Login { .. }) {
             return;
         }
-        c.phase.set(Phase::Loading(tr().finish_login));
-        spawn_local(async move { ops::apply_boot(c, bridge::login().await) });
+        ops::login(c);
     };
     view! {
         <div class="window center">

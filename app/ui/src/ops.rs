@@ -33,9 +33,9 @@ pub use chats::{
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
 pub use messages::{
-    KeptUnread, Outgoing, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
-    forget_outgoing, forward, has_attachments, mark_unread, pin_message, remove_failed_file, retry_upload, send,
-    start_reply, toggle_important, toggle_reaction, typing, upload_progress,
+    KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, cancel_file, delete, detach_file, drop_upload, edit,
+    forget_outgoing, forward, has_attachments, mark_unread, named_text, pin_message, remove_failed_file, retry_upload,
+    send, start_reply, toggle_important, toggle_reaction, typing, upload_progress,
 };
 pub use nav::{
     Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
@@ -47,7 +47,7 @@ pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,
 };
-pub use session::{apply_boot, bootstrap, install_update, sign_out, subscribe};
+pub use session::{bootstrap, install_update, login, sign_out, subscribe};
 pub use sidebar::{
     add_joined_channel, change_folders, hide_chat, is_starred, keep_in_sidebar, set_notify_level, toggle_star,
 };
@@ -59,6 +59,16 @@ pub use thread_pages::{End, ThreadPages, reply_total};
 #[cfg(feature = "demo")]
 pub use threads::load_threads;
 pub use threads::{Thread, load_replies, open_followed_thread, open_thread};
+
+/// The state of a page without the backend, for the tests of what changes it.
+#[cfg(test)]
+pub(crate) fn test_ctx() -> Ctx {
+    // The signals live as long as the test.
+    let owner = Owner::new();
+    owner.set();
+    std::mem::forget(owner);
+    crate::app::new_ctx(false, 1280.0, 0.0)
+}
 
 /// Shows an error in the error bar and the console.
 pub fn report(c: Ctx, e: String) {

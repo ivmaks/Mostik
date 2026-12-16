@@ -15,12 +15,12 @@ use mostik_yandex::diag::{id_pattern, shape};
 use mostik_yandex::wire::{self, HistoryRequest, request_id};
 use mostik_yandex::xiva_client::XivaError;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use super::calls::note_calls;
 use super::events::unnamed_mentions;
 use super::files::prefetch_previews;
-use super::{AppState, EVENT, Live, fill_profiles, live, note_files, push, sending_options, target_chat};
+use super::{AppState, Live, emit_live, fill_profiles, live, note_files, push, sending_options, target_chat};
 
 /// History page sizes. A page of 50 takes the server 0.5–1.5 s in a busy channel and 20 about
 /// 0.1–0.3 s, so a chat opens with a short page; older pages and threads take more at once.
@@ -62,6 +62,11 @@ pub async fn history(
     if thread.is_some() {
         check_thread_page(&body, &target)?;
     }
+    // One message looked for (see `HistoryArgs::limit`): an answer with an error does not say it is
+    // gone. Pages of a chat keep taking such an answer as the end of the history, as before.
+    if limit == 1 && has_errors(&body) {
+        return Err(format!("Telemost did not return the message: {}", shape(&body)));
+    }
     let times = convert::record_times(&body);
     let raw = body
         .pointer("/Chats/0/Messages")
@@ -98,10 +103,9 @@ pub async fn history(
         let live = live.clone();
         tauri::async_runtime::spawn(async move {
             fill_profiles(&live.web, &mut profiles).await;
-            if let Ok(mut sh) = live.shared.lock() {
-                sh.learn_names(&profiles);
-            }
-            let _ = app.emit(EVENT, &LiveEvent::Users { users: profiles });
+            let Ok(mut sh) = live.shared.lock() else { return };
+            sh.learn_names(&profiles);
+            emit_live(&app, sh.connection, LiveEvent::Users { users: profiles });
         });
     }
     prefetch_previews(live.clone(), &data.messages);
@@ -172,6 +176,14 @@ fn more_records(span: Span, raw: usize, times: &[Timestamp], limit: u32) -> bool
         Span::Before(_) => raw >= limit as usize,
         Span::After(after) => times.iter().filter(|&&t| t > after).count() >= limit as usize,
     }
+}
+
+/// Whether a `history` answer reports an error too (`ErrorInfos`, as when the chat is no longer the
+/// user's): its `Chats` then do not tell whether a message is there.
+fn has_errors(body: &Value) -> bool {
+    body.get("ErrorInfos")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty())
 }
 
 /// One history page. Reading is safe to repeat, so a slow answer is asked for once more, and
@@ -572,6 +584,14 @@ pub async fn forward_message(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_history_answer_with_errors_is_no_page() {
+        assert!(!has_errors(&json!({"Chats": []})));
+        assert!(!has_errors(&json!({"Chats": [], "ErrorInfos": []})));
+        assert!(has_errors(&json!({"Chats": [], "ErrorInfos": [{"Code": 1}]})));
+    }
+
     use super::*;
 
     #[test]

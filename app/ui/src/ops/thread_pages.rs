@@ -156,6 +156,11 @@ impl ThreadPages {
         self.shown() == self.stretches.last().copied()
     }
 
+    /// Whether the replies up to the present are shown, as of this connection.
+    pub(super) fn shows_present(&self) -> bool {
+        self.up_to_date() && self.at_latest()
+    }
+
     /// The page to ask for at end `end` of the replies shown; none when nothing is missing there.
     pub(super) fn next(&self, end: End) -> Option<Page> {
         let shown = self.shown()?;
@@ -547,6 +552,23 @@ mod tests {
         // Back to the latest replies: the same stretch now.
         pane.pages.show(None);
         assert_eq!(pane.shown(), replies(49, 300));
+    }
+
+    /// A reply that comes live while a stretch of older ones shows is not in the pane, so it is not
+    /// read there, till the newer pages meet the latest replies.
+    #[test]
+    fn a_live_reply_is_in_the_pane_once_it_comes_to_the_latest() {
+        let mut server = replies(1, 300);
+        let mut pane = Pane::default();
+        pane.take(&server, Page::Latest);
+        assert!(pane.pages.at_latest() && pane.pages.shows(3010));
+        pane.take(&server, Page::After(999));
+        pane.pages.show(Some(1000));
+        server.push(3010);
+        pane.push(3010);
+        assert!(!pane.pages.at_latest() && !pane.pages.shows(3010));
+        while pane.page(&server, End::Newer) {}
+        assert!(pane.pages.at_latest() && pane.pages.shows(3010));
     }
 
     /// The first replies: nothing before them, so the thread starts there.

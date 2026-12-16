@@ -9,11 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use leptos::prelude::*;
-use mostik_core::{ChatId, Snapshot, Timestamp};
+use mostik_core::{ChatId, Snapshot, Timestamp, UserId};
 use mostik_ipc::cmd::{SendOptions, TextSend};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::{Outgoing, ReplyTarget};
+use crate::ops::{Outgoing, Picks, ReplyTarget};
 use crate::storage;
 
 use super::state::Ctx;
@@ -64,6 +64,9 @@ pub struct Draft {
     /// Reuse a failed text's payload ids until the user edits the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<TextRetry>,
+    /// Whom its `@Name` mentions are of.
+    #[serde(default, skip_serializing_if = "Picks::is_empty")]
+    pub picked: Picks,
 }
 
 /// The original wire text of each unconfirmed part, including mention ids and code fences.
@@ -138,6 +141,13 @@ pub fn set_text(c: Ctx, key: &DraftKey, text: &str, caret: Option<u32>) {
             d.caret = caret;
         });
     }
+}
+
+/// `user` was picked from the suggestions for field `key`, which has `@name` in its text now.
+pub fn pick(c: Ctx, key: &DraftKey, name: String, user: UserId) {
+    update(c, key, |d| {
+        d.picked.insert(name, user);
+    });
 }
 
 /// Starts or ends the reply of field `key`.
@@ -415,6 +425,26 @@ mod tests {
         loaded.edited();
         assert!(loaded.retry.is_none() && !loaded.options.follows);
         assert!(loaded.options.silent && loaded.options.important);
+    }
+
+    /// Two people of one name picked in two drafts stay apart, between runs too; the text emptied
+    /// takes its picks along.
+    #[test]
+    fn each_draft_keeps_whom_it_mentions() {
+        let draft = |id: &str| Draft {
+            text: "@Alex Smith ".into(),
+            picked: [("Alex Smith".to_owned(), UserId(id.into()))].into(),
+            ..Draft::default()
+        };
+        let drafts = [draft("one"), draft("two")];
+        let loaded: Vec<Draft> = serde_json::from_str(&serde_json::to_string(&drafts).unwrap()).unwrap();
+        assert_eq!(loaded, drafts);
+        let emptied = Draft {
+            text: String::new(),
+            ..draft("one")
+        };
+        assert!(emptied.is_empty());
+        assert!(!serde_json::to_string(&Draft::default()).unwrap().contains("picked"));
     }
 
     /// The format kept between runs: keys tagged by kind, as a list of pairs.

@@ -7,10 +7,14 @@ use mostik_core::*;
 use crate::app::Ctx;
 
 use super::chats::{loaded_from, mark_read};
-use super::threads::track_thread;
+use super::threads::{departed, track_thread};
 
 /// Inserts or replaces a message; keeps the thread and unread counters up to date.
 pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
+    // One on its way as the user left the chat.
+    if c.snap.with_untracked(|s| departed(s, &m.chat_id)) {
+        return;
+    }
     let open_thread = super::nav::visible_thread(c);
     let viewing = reading(c, &m.chat_id);
     let start = loaded_from(&m);
@@ -217,7 +221,8 @@ pub(crate) fn document_visible() -> bool {
 /// not hidden, yet what comes into it notifies (see `backend::notify`) and so stays unread, as in
 /// Slack, until the window gets the focus back.
 pub(super) fn in_sight() -> bool {
-    document_visible() && document().has_focus().unwrap_or(true)
+    // The native tests have no window; what they open is seen.
+    cfg!(not(target_arch = "wasm32")) || document_visible() && document().has_focus().unwrap_or(true)
 }
 
 /// Chats in the sections ordered by recency, as in Telemost.
@@ -255,8 +260,9 @@ pub fn add_channel(s: &mut Snapshot, mut chat: Chat) {
     }
 }
 
-/// Deletions [`remove`] remembers: the push of the user's own comes back within seconds.
-const DELETED_KEPT: usize = 100;
+/// Deletions [`remove`] remembers: the push of the user's own comes back within seconds, and a page or
+/// a list asked for before one may have the message still: far more than come during one request.
+const DELETED_KEPT: usize = 1000;
 
 /// How many numbers of deleted feed messages [`DELETED_SEQ`] keeps.
 const DELETED_SEQ_KEPT: usize = 500;

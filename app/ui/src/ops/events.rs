@@ -2,8 +2,9 @@
 
 use leptos::prelude::*;
 use mostik_core::*;
+use mostik_ipc::Pushed;
 
-use crate::app::Ctx;
+use crate::app::{Ctx, Phase};
 use crate::bridge::LiveEvent;
 
 use super::call_activity::{observe_meeting, observe_notes};
@@ -15,10 +16,48 @@ use super::snapshot::{remove, sort_sections, upsert, with_call_length};
 use super::threads::{leave_thread, merge_threads, rejoin_thread};
 
 thread_local! {
-    /// Role changes of chats the UI does not have yet: the snapshot is on its way (at the start,
-    /// after a reconnection), or the chat is being fetched. They apply when the chat comes, if
+    /// Role changes of chats the UI does not have yet: the snapshot is on its way (after a
+    /// reconnection), or the chat is being fetched. They apply when the chat comes, if
     /// still newer than its role there.
     static HELD_ROLES: std::cell::RefCell<std::collections::HashMap<ChatId, MyRole>> = Default::default();
+}
+
+thread_local! {
+    /// What came while the first snapshot of a connection was being prepared, in order, each with the
+    /// connection it came over: the snapshot may be from before it ([`replay_held`]).
+    static HELD: std::cell::RefCell<Vec<Pushed>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `pushed` for the snapshot on its way, not who is typing or online, which is past by then, nor a
+/// read marker that does not say how far: it would read what came after it.
+fn hold(pushed: Pushed) {
+    let past = matches!(
+        pushed.event,
+        LiveEvent::Typing { .. } | LiveEvent::Online { .. } | LiveEvent::Seen { seq_no: 0, .. }
+    );
+    if !past {
+        HELD.with_borrow_mut(|held| held.push(pushed));
+    }
+}
+
+/// Forgets what is held: the connection it came over has no snapshot to bring.
+pub(super) fn forget_held() {
+    HELD.take();
+}
+
+/// The first snapshot is in, over connection `connection`: what came while it was on its way applies to it, in order. What it has
+/// already changes nothing again: a message is known by its time, the counts by its number. Not the
+/// messages of chats not there by then, from the snapshot or added since: it leaves out some on
+/// purpose (the service chats). Nor what came over another connection, lost meanwhile.
+pub(super) fn replay_held(c: Ctx, connection: u64) {
+    let held = HELD.take().into_iter().filter(|p| p.connection == connection);
+    for Pushed { event: ev, .. } in held {
+        let hidden = matches!(&ev, LiveEvent::Upsert { message, .. }
+            if c.snap.with_untracked(|s| s.chat(&message.chat_id).is_none()));
+        if !hidden {
+            handle_event(c, ev);
+        }
+    }
 }
 
 /// How many chats [`HELD_ROLES`] holds role changes for; then it starts afresh.
@@ -64,7 +103,16 @@ pub(super) fn own_seen(
     !kept.contains_key(chat) && s.read_chat_to(chat, seq, ts, deleted)
 }
 
-pub fn handle_event(c: Ctx, ev: LiveEvent) {
+/// A live event from the backend: it applies to the snapshot there, or waits for the one on its way.
+pub(super) fn receive(c: Ctx, pushed: Pushed) {
+    match c.phase.get_untracked() {
+        Phase::Ready => handle_event(c, pushed.event),
+        Phase::Loading(_) => hold(pushed),
+        Phase::Login { .. } => {}
+    }
+}
+
+fn handle_event(c: Ctx, ev: LiveEvent) {
     match ev {
         LiveEvent::Upsert {
             message,
@@ -260,5 +308,141 @@ pub(super) fn apply_mutings(s: &mut Snapshot, threads: &mut [FollowedThread], ch
             .id()
             .and_then(|id| s.thread_mutings.get(&id).copied())
             .unwrap_or(NotifyLevel::All);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::test_ctx;
+
+    fn upsert(chat: &str, ts: Timestamp, seq_no: u64) -> LiveEvent {
+        let mut m = mostik_core::mock::demo(1_794_300_000_000_000).messages.remove(0);
+        (m.chat_id, m.ts, m.seq_no) = (ChatId(chat.into()), ts, seq_no);
+        (m.author, m.thread_parent, m.text) = (UserId("anna".into()), None, "hi".into());
+        LiveEvent::Upsert {
+            message: Box::new(m),
+            payload_id: None,
+            author: None,
+            mentioned: vec![],
+            alert: Default::default(),
+        }
+    }
+
+    /// `event` comes over the second connection.
+    fn push(c: Ctx, event: LiveEvent) {
+        receive(c, Pushed { connection: 2, event });
+    }
+
+    fn times(c: Ctx, chat: &ChatId) -> Vec<Timestamp> {
+        c.snap
+            .with_untracked(|s| s.messages.iter().filter(|m| m.chat_id == *chat).map(|m| m.ts).collect())
+    }
+
+    /// The snapshot `s` comes while the page connects.
+    fn snapshot_in(c: Ctx, s: Snapshot) {
+        c.snap.set(s);
+        c.phase.set(Phase::Ready);
+        replay_held(c, 2);
+    }
+
+    /// A message that came after the history was fetched, before the snapshot was ready, shows and
+    /// counts once; one the history has already does not count again. The messages of a chat the
+    /// snapshot leaves out stay out.
+    #[test]
+    fn what_came_before_the_first_snapshot_is_not_lost() {
+        let c = test_ctx();
+        let (general, service) = (ChatId("general".into()), ChatId("service".into()));
+        for ev in [
+            upsert("general", 900, 9),
+            LiveEvent::Typing {
+                chat_id: general.clone(),
+                user: UserId("anna".into()),
+            },
+            LiveEvent::Seen {
+                chat_id: general.clone(),
+                ts: 0,
+                seq_no: 0,
+            },
+            upsert("service", 950, 1),
+            upsert("general", 1000, 10),
+        ] {
+            push(c, ev);
+        }
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        let ch = s.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.last_seq, ch.seen_seq) = (1, 9, Some(8));
+        s.messages.retain(|m| m.chat_id != general);
+        let LiveEvent::Upsert { message, .. } = upsert("general", 900, 9) else {
+            unreachable!()
+        };
+        s.messages.push(*message);
+        snapshot_in(c, s);
+        assert_eq!(times(c, &general), [900, 1000]);
+        assert!(times(c, &service).is_empty());
+        let counts = || {
+            c.snap
+                .with_untracked(|s| s.chat(&general).map(|ch| (ch.unread, ch.last_seq)))
+        };
+        assert_eq!(counts(), Some((2, 10)));
+        // Taken once.
+        replay_held(c, 2);
+        assert_eq!(counts(), Some((2, 10)));
+    }
+
+    /// A chat the user was added to meanwhile comes with its messages; one left meanwhile goes, with
+    /// what came after.
+    #[test]
+    fn held_events_follow_the_chats_added_and_removed_among_them() {
+        let c = test_ctx();
+        let (new, dev) = (ChatId("new".into()), ChatId("dev".into()));
+        push(c, upsert("new", 800, 1));
+        push(
+            c,
+            LiveEvent::ChatAdded {
+                chat: Chat::new(new.clone(), ChatKind::Group { public: false }),
+                section: "channels".into(),
+                users: vec![],
+            },
+        );
+        push(c, upsert("new", 900, 2));
+        push(c, LiveEvent::ChatRemoved { chat_id: dev.clone() });
+        push(c, upsert("dev", 2_000_000_000_000_000, 99));
+        let s = mostik_core::mock::demo(1_794_300_000_000_000);
+        assert!(s.chat(&dev).is_some());
+        snapshot_in(c, s);
+        assert_eq!(times(c, &new), [900]);
+        assert!(
+            c.snap
+                .with_untracked(|s| s.chat(&new).is_some() && s.chat(&dev).is_none())
+        );
+        assert!(times(c, &dev).is_empty());
+    }
+
+    /// What came over a connection that failed, or after it, is not for the snapshot of the next one.
+    #[test]
+    fn a_failed_connection_leaves_nothing_to_the_next_one() {
+        let c = test_ctx();
+        push(c, upsert("general", 1100, 11));
+        c.phase.set(Phase::Login {
+            reason: None,
+            retry: None,
+        });
+        push(c, upsert("general", 1200, 12));
+        crate::ops::session::connecting(c, "Connecting");
+        // The first connection was still closing.
+        let late = upsert("general", 1250, 13);
+        receive(
+            c,
+            Pushed {
+                connection: 1,
+                event: late,
+            },
+        );
+        push(c, upsert("general", 1300, 13));
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.messages.clear();
+        snapshot_in(c, s);
+        assert_eq!(times(c, &ChatId("general".into())), [1300]);
     }
 }

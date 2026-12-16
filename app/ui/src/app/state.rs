@@ -162,9 +162,6 @@ pub struct Ctx {
     pub call_activity: RwSignal<std::collections::HashMap<ChatId, crate::ops::call_activity::CallActivity>>,
     /// Followed threads with their unread replies, newest first.
     pub threads: RwSignal<Vec<FollowedThread>>,
-    /// People picked from `@` suggestions or named in an edited message, by the name the
-    /// text shows: sending turns `@Name` into their `@<guid>` even when the name is not unique.
-    pub picked: RwSignal<std::collections::HashMap<String, UserId>>,
     /// The latest messages removed as deleted, so a deletion is counted once (see `ops::snapshot::remove`).
     pub deleted: RwSignal<VecDeque<(ChatId, Timestamp)>>,
     /// The latest message outside the loaded history of its chat that a push changed (an edit of

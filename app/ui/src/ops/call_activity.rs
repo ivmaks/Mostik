@@ -305,15 +305,14 @@ pub(crate) fn active_calls(calls: &HashMap<ChatId, CallActivity>) -> BTreeMap<Ch
 /// Take notes from a push or a connection's new snapshot. A chat list only contains the last
 /// message of each chat, so its starts need a full page check.
 pub(super) fn observe_notes(c: Ctx, messages: &[Message], current: bool) {
-    let confirmed_at = current.then(super::now_mcs);
     c.call_activity.maybe_update(|calls| {
         let mut changed = false;
         for m in messages.iter().filter(|m| m.thread_parent.is_none()) {
             if let Some(note) = &m.call {
                 if let Some(call) = calls.entry(m.chat_id.clone()).or_default().note(m.ts, note)
-                    && let Some(at) = confirmed_at
+                    && current
                 {
-                    call.confirm(at);
+                    call.confirm(super::now_mcs());
                 }
                 changed = true;
             }
