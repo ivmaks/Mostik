@@ -52,11 +52,28 @@ pub struct HistoryArgs {
     pub limit: Option<u32>,
 }
 
-/// Just a chat: for `mark_read`, `typing` and the other commands about a whole chat.
+/// Just a chat: for `typing` and the other commands about a whole chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatArgs {
     pub chat_id: ChatId,
+}
+
+/// The chat is read up to its message `ts` with number `seq_no`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadMark {
+    pub ts: Timestamp,
+    pub seq_no: u64,
+}
+
+/// Chat `chat_id` is read up to `up_to`, the latest message the user has seen; with `None` ("Mark as
+/// read") up to the latest message the backend knows of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadArgs {
+    pub chat_id: ChatId,
+    pub up_to: Option<ReadMark>,
 }
 
 /// The thread of message `parent` is read up to its reply `ts` with number `seq_no` (the thread
@@ -953,7 +970,7 @@ commands! {
 
     // History and threads.
     History = "history", HistoryArgs => HistoryPage;
-    MarkRead = "mark_read", ChatArgs => ();
+    MarkRead = "mark_read", ReadArgs => ();
     Typing = "typing", ChatArgs => ();
     FollowedThreads = "followed_threads", () => Threads;
     MarkThreadRead = "mark_thread_read", ThreadReadArgs => ();
@@ -1188,6 +1205,8 @@ mod tests {
                 options: SendOptions::default(),
             }
         );
+        let read: ReadArgs = serde_json::from_value(json!({ "chatId": "c1" })).unwrap();
+        assert_eq!(read.up_to, None);
         let reply: ReplyRef = serde_json::from_value(json!({ "ts": 5 })).unwrap();
         assert_eq!(reply, ReplyRef { ts: 5, quote: None });
         let history: HistoryArgs = serde_json::from_value(json!({ "chatId": "c1" })).unwrap();
@@ -1298,6 +1317,20 @@ mod tests {
             json!({ "chatId": "c1", "before": null, "after": 10, "thread": null, "limit": null }),
         );
         pinned(ChatArgs { chat_id: chat() }, json!({ "chatId": "c1" }));
+        pinned(
+            ReadArgs {
+                chat_id: chat(),
+                up_to: Some(ReadMark { ts: 10, seq_no: 3 }),
+            },
+            json!({ "chatId": "c1", "upTo": { "ts": 10, "seqNo": 3 } }),
+        );
+        pinned(
+            ReadArgs {
+                chat_id: chat(),
+                up_to: None,
+            },
+            json!({ "chatId": "c1", "upTo": null }),
+        );
         pinned(
             EditArgs {
                 chat_id: chat(),

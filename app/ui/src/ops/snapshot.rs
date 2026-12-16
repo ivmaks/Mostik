@@ -17,9 +17,9 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
     }
     let open_thread = super::nav::visible_thread(c);
     // Further up the feed the user does not see it come: it is unread till they are at the bottom, if
-    // that reads it.
+    // that reads it, or till they mark it read with "Mark as read on open" off.
     let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
-    let viewing = reading(c, &m.chat_id) && (!read_on_open || super::nav::feed_at_end(&m.chat_id));
+    let viewing = reading(c, &m.chat_id) && super::nav::feed_at_end(&m.chat_id);
     let start = loaded_from(&m);
     let mut shown = true;
     let mut added = false;
@@ -98,10 +98,10 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
         || reading(c, &m.chat_id)
             && c.snap
                 .with_untracked(|s| s.chat(&m.chat_id).is_none_or(|ch| ch.unread == 0));
-    // Not before the latest page of the chat has come over this connection: Telemost would hear that
-    // what is missing above this message is read too (see `read_feed`).
+    // Not before the latest page of the chat has come over this connection, also for a reply in the
+    // thread open: Telemost would hear that what is missing in the feed is read too (see `read_feed`).
     let loaded = super::chats::history_loaded(&m.chat_id);
-    if c.live && read_on_open && seen && (m.thread_parent.is_none() && loaded || viewing_reply) {
+    if c.live && read_on_open && seen && loaded && (m.thread_parent.is_none() || viewing_reply) {
         mark_read(c, m.chat_id);
     }
 }

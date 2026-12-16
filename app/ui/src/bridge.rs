@@ -162,8 +162,14 @@ pub async fn history(
     call::<cmd::History>(args).await
 }
 
-pub async fn mark_read(chat_id: &str) -> Result<(), String> {
-    call::<cmd::MarkRead>(chat_args(chat_id)).await
+/// Chat `chat_id` is read up to its message `up_to` (time and number); with `None` ("Mark as read")
+/// up to its latest message the backend knows of.
+pub async fn mark_read(chat_id: &str, up_to: Option<(Timestamp, u64)>) -> Result<(), String> {
+    let args = cmd::ReadArgs {
+        chat_id: ChatId(chat_id.into()),
+        up_to: up_to.map(|(ts, seq_no)| cmd::ReadMark { ts, seq_no }),
+    };
+    call::<cmd::MarkRead>(args).await
 }
 
 pub async fn followed_threads() -> Result<Threads, String> {

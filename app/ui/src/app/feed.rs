@@ -397,21 +397,27 @@ pub(super) fn MessageList() -> impl IntoView {
         // After a reconnection the latest page has taken the place of a history that went further back,
         // up to where the user is: that is gone back to as when they come back to the chat. Not over a
         // jump, to whose message the list goes.
-        let here = ops::take_renewed(&id)
-            && opened.with_value(|chat| *chat == id)
-            && !stick.get_untracked()
+        // The browser cuts the list that got shorter, wherever it is kept: also at the place left the
+        // list has gone back to already, which `resume` below keeps.
+        let renewed = ops::take_renewed(&id) && opened.with_value(|chat| *chat == id) && !stick.get_untracked();
+        if renewed && (keep.get_value().is_some() || resuming.get_value().is_some()) {
+            renewing.set_value(true);
+        }
+        let here = renewed
             && resuming.get_value().is_none()
             && !stretch.get_untracked()
             && !ops::jump_pending(&id)
             && c.jumping.with_untracked(Option::is_none)
             && c.place.with_untracked(Option::is_none);
-        if let Some(spot) = keep.get_value().filter(|_| here) {
-            renewing.set_value(true);
-            if place_of(&id, spot) == Resume::Wait {
-                resuming.set_value(Some(spot));
-                asked.set_value(false);
-                stick.set(true);
-            }
+        if let Some(spot) = keep.get_value().filter(|_| here)
+            && place_of(&id, spot) == Resume::Wait
+        {
+            resuming.set_value(Some(spot));
+            asked.set_value(false);
+            stick.set(true);
+            // Kept as the place left: the bottom showing meanwhile is not where the user is, and is
+            // not read (a date open till now kept no place).
+            ops::keep_feed_spot(&id, Some(spot));
         }
         resume(&id);
         restoring.set_value(true);

@@ -654,8 +654,9 @@ fn apply_latest(
             let newest = page.newest.or_else(|| page.messages.iter().map(|m| m.ts).max());
             let mut lost = None;
             let mut unsure = None;
-            // Further up in it (after a reconnection), the user has what came since still to read.
-            let at_end = super::nav::feed_at_end(id);
+            // Further up in it (after a reconnection), or in a date open in it, the user has what came
+            // since still to read; the list goes back to where they are (see `MessageList`).
+            let at_end = super::nav::feed_at_end(id) && !super::dates::detached(c, id);
             let read = read_on_open && at_end && reading(c, id);
             if read {
                 super::unread::keep(c, (id.clone(), None));
@@ -715,20 +716,24 @@ fn apply_latest(
                     e.remove(id);
                 }
             });
-            // A date jumped to is gone with the rest of the history: the list shows the latest, unless
-            // the user has a place further up in the chat to go back to.
-            if super::dates::forget_stretch(c, id) && c.current.with_untracked(|cur| cur == id) && at_end {
-                c.place.set(Some((id.clone(), ListPlace::Bottom)));
-            }
+            // A date jumped to is gone with the rest of the history: the list goes back to the message
+            // the user had at its top, as to a place left, not to the latest ones (see `MessageList`).
+            super::dates::forget_stretch(c, id);
             // Only what is in front of the user is read: not a chat in a hidden or unfocused
             // window after a reconnection, nor one the user marked unread. The window gets it read
             // when it comes back in front ([`read_end`]).
-            if read_on_open {
-                if read {
-                    mark_read(c, id.clone());
-                } else if at_end && c.current.with_untracked(|cur| cur == id) {
-                    READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
+            // A read waiting for this page (the chat just selected) is settled by it: further up, the
+            // chat is read only as the user gets to its bottom.
+            let later = read_on_open && !read && at_end && c.current.with_untracked(|cur| cur == id);
+            READ_LATER.with_borrow_mut(|r| {
+                if later {
+                    *r = Some(id.clone());
+                } else if r.as_ref() == Some(id) {
+                    *r = None;
                 }
+            });
+            if read {
+                mark_read(c, id.clone());
             }
         }
         Err(e) => failed(c, tr().err_history, e),
@@ -959,8 +964,9 @@ fn read_in_sight(c: Ctx) {
 pub fn read_end(c: Ctx) {
     if reads_on_sight(c) {
         super::threads::read_shown_end(c);
-        let id = c.current.get_untracked();
-        if super::nav::feed_at_end(&id) || READ_LATER.with_borrow(|r| r.as_ref() == Some(&id)) {
+        // Only at the bottom, also for a read waiting ([`READ_LATER`]): further up what came since
+        // is not seen.
+        if super::nav::feed_at_end(&c.current.get_untracked()) {
             read_feed(c);
         }
     }
@@ -1106,19 +1112,36 @@ fn confirms_deletion(id: &ChatId, asked: (u64, u64), answer: &Result<Option<Mess
     matches!(answer, Ok(None)) && standing(id) == asked
 }
 
-/// "Mark as read" from the chat menu.
+/// "Mark as read" from the chat menu: up to the latest message Telemost has, shown or not.
 pub fn mark_chat_read(c: Ctx, id: ChatId) {
     release_unread(c, &id);
     c.snap.update(|s| s.read_chat(&id));
-    mark_read(c, id);
+    send_read(c, id, None);
 }
 
+/// Telemost hears that chat `id` is read up to the latest message of its feed, the one the user has
+/// in front of them now: not up to one that comes while the marker is on its way.
 pub fn mark_read(c: Ctx, id: ChatId) {
+    if let Some(up_to) = c.snap.with_untracked(|s| latest_in_feed(s, &id)) {
+        send_read(c, id, Some(up_to));
+    }
+}
+
+/// The time and number of the latest message of the feed of chat `id` that Telemost has numbered.
+fn latest_in_feed(s: &Snapshot, id: &ChatId) -> Option<(Timestamp, u64)> {
+    s.messages
+        .iter()
+        .filter(|m| &m.chat_id == id && m.thread_parent.is_none() && m.seq_no > 0)
+        .map(|m| (m.ts, m.seq_no))
+        .max()
+}
+
+fn send_read(c: Ctx, id: ChatId, up_to: Option<(Timestamp, u64)>) {
     if !c.live {
         return;
     }
     spawn_local(async move {
-        if let Err(e) = bridge::mark_read(&id.0).await {
+        if let Err(e) = bridge::mark_read(&id.0, up_to).await {
             leptos::logging::warn!("mark_read: {e}");
         }
     });
@@ -1324,6 +1347,26 @@ mod tests {
         page[0].keep_reads(&live);
         assert_eq!(page[0].reads, live.reads);
         assert_eq!(page[1].reads, older.reads);
+    }
+
+    #[test]
+    fn a_read_goes_up_to_the_latest_message_of_the_feed() {
+        let mut s = mostik_core::mock::demo(0);
+        s.messages.clear();
+        let id = ChatId("c".into());
+        assert_eq!(latest_in_feed(&s, &id), None);
+        let numbered = |ts, seq_no| Message { seq_no, ..m(ts, "") };
+        let reply = Message {
+            thread_parent: Some(10),
+            ..numbered(40, 9)
+        };
+        let elsewhere = Message {
+            chat_id: ChatId("d".into()),
+            ..numbered(50, 9)
+        };
+        // A reply, another chat's message and one on its way (no number yet) are not the feed's latest.
+        s.messages = vec![numbered(20, 2), numbered(10, 1), reply, elsewhere, numbered(30, 0)];
+        assert_eq!(latest_in_feed(&s, &id), Some((20, 2)));
     }
 
     fn m(ts: Timestamp, text: &str) -> Message {
