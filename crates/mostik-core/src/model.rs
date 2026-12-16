@@ -107,6 +107,9 @@ pub struct PresenceInfo {
     pub heartbeat_ago_ms: Option<u64>,
     pub availability: Availability,
     pub status: Option<CustomStatus>,
+    /// The availability and the status are not known, only the heartbeat: they stay as they were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_unknown: bool,
 }
 
 /// Notifications paused on every device of the user: Telemost's "Do not disturb".

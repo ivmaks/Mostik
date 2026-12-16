@@ -105,6 +105,20 @@ thread_local! {
         Default::default();
     /// The people the last poll asked about, and those asked about since.
     static ASKED: std::cell::RefCell<std::collections::HashSet<UserId>> = Default::default();
+    /// When the status shown of each person was told (local time, ms): a push when it came, a poll
+    /// when it was asked for.
+    static STATUS_AT: std::cell::RefCell<std::collections::HashMap<UserId, f64>> = Default::default();
+}
+
+/// Leaves out the statuses of `list`, told at `at`, that are older than those shown: a poll that
+/// answers late, after a push or a poll asked later.
+fn drop_stale_statuses(told: &mut std::collections::HashMap<UserId, f64>, list: &mut [PresenceInfo], at: f64) {
+    for p in list.iter_mut().filter(|p| !p.status_unknown) {
+        match told.get(&p.user) {
+            Some(&shown) if shown > at => p.status_unknown = true,
+            _ => _ = told.insert(p.user.clone(), at),
+        }
+    }
 }
 
 /// Records what a poll found, unless a push has brought a newer heartbeat.
@@ -133,10 +147,16 @@ fn set_online(s: &mut Snapshot, user: &UserId) -> bool {
     false
 }
 
-/// Applies presence and statuses to the people of the snapshot. We always count ourselves as online:
-/// while Mostik runs, it sends `Heartbeat`. Others are online by their last heartbeat, pushed or
-/// polled: the poll may lag behind the push.
+/// Applies presence and statuses pushed or set now to the people of the snapshot.
 pub fn apply_presence(c: Ctx, list: Vec<PresenceInfo>) {
+    apply_told(c, list, js_sys::Date::now());
+}
+
+/// Applies presence and statuses to the people of the snapshot, as they were at `at`. We always count
+/// ourselves as online: while Mostik runs, it sends `Heartbeat`. Others are online by their last
+/// heartbeat, pushed or polled: the poll may lag behind the push.
+fn apply_told(c: Ctx, mut list: Vec<PresenceInfo>, at: f64) {
+    STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut list, at));
     let now = js_sys::Date::now();
     LAST_HEARTBEAT.with_borrow_mut(|m| {
         note_polled(m, &list, now);
@@ -151,6 +171,9 @@ fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&Us
         let Some(u) = s.users.iter_mut().find(|u| u.id == p.user) else {
             continue;
         };
+        if p.status_unknown {
+            (p.availability, p.status) = (u.availability, u.status.clone());
+        }
         // A pause echo carries no separate status timer. Keep the one we know only
         // while the same status is still set, including across presence polls.
         if u.id == s.me
@@ -218,37 +241,44 @@ fn direct_peers(s: &Snapshot) -> Vec<UserId> {
     s.chats.iter().filter_map(peer).collect()
 }
 
+/// The people a poll asks about: the open profile, every direct chat peer and ourselves, then others
+/// of the snapshot while there is room in one request.
+fn to_poll(s: &Snapshot, profile: Option<UserId>) -> Vec<UserId> {
+    let mut seen = std::collections::HashSet::new();
+    // One not known would be asked about in vain, and seem asked about once they are.
+    let profile = profile.filter(|id| s.user(id).is_some());
+    let mut ids: Vec<UserId> = profile
+        .into_iter()
+        .chain(direct_peers(s))
+        .chain([s.me.clone()])
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let room = mostik_ipc::cmd::PRESENCE_MAX.saturating_sub(ids.len());
+    let others = s.users.iter().map(|u| u.id.clone());
+    ids.extend(others.filter(|id| seen.insert(id.clone())).take(room));
+    ids
+}
+
 /// Requests the presence of everyone in the snapshot (the open profile and direct chat peers first).
 pub fn refresh_presence(c: Ctx) {
     if !c.live {
         return;
     }
     let profile = c.profile.get_untracked();
-    let ids = c.snap.with_untracked(|s| {
-        let mut ids: Vec<UserId> = vec![];
-        let mut seen = std::collections::HashSet::new();
-        let all = s.users.iter().map(|u| u.id.clone());
-        for id in profile
-            .into_iter()
-            .chain(direct_peers(s))
-            .chain([s.me.clone()])
-            .chain(all)
-        {
-            if ids.len() < mostik_ipc::cmd::PRESENCE_MAX && seen.insert(id.clone()) {
-                ids.push(id);
-            }
-        }
-        ids
-    });
+    let ids = c.snap.with_untracked(|s| to_poll(s, profile));
     ASKED.set(ids.iter().cloned().collect());
     ask_presence(c, ids);
 }
 
+/// Asks about `ids` as many at a time as one request takes, one request after another.
 fn ask_presence(c: Ctx, ids: Vec<UserId>) {
     spawn_local(async move {
-        match bridge::presence(ids.into_iter().map(|id| id.0).collect()).await {
-            Ok(list) => apply_presence(c, list),
-            Err(e) => leptos::logging::warn!("presence: {e}"),
+        for batch in ids.chunks(mostik_ipc::cmd::PRESENCE_MAX) {
+            let at = js_sys::Date::now();
+            match bridge::presence(batch.iter().map(|id| id.0.clone()).collect()).await {
+                Ok(list) => apply_told(c, list, at),
+                Err(e) => return leptos::logging::warn!("presence: {e}"),
+            }
         }
     });
 }
@@ -263,7 +293,11 @@ pub fn watch_new_people(c: Ctx) {
         if !c.live || c.phase.get() != Phase::Ready || ASKED.with_borrow(|a| a.is_empty()) {
             return;
         }
-        let new: Vec<UserId> = ASKED.with_borrow_mut(|a| shown.into_iter().filter(|id| a.insert(id.clone())).collect());
+        // One not in the snapshot is asked about once a direct chat brings them in.
+        let known: Vec<UserId> = c
+            .snap
+            .with_untracked(|s| shown.into_iter().filter(|id| s.user(id).is_some()).collect());
+        let new: Vec<UserId> = ASKED.with_borrow_mut(|a| known.into_iter().filter(|id| a.insert(id.clone())).collect());
         if !new.is_empty() {
             ask_presence(c, new);
         }
@@ -367,6 +401,7 @@ pub fn set_status(c: Ctx, change: StatusChange) {
                 heartbeat_ago_ms: None,
                 availability,
                 status: status.clone(),
+                status_unknown: false,
             }],
         );
         // What Telemost will say in the `status` bucket a moment later.
@@ -446,6 +481,7 @@ mod tests {
                 heartbeat_ago_ms: None,
                 availability,
                 status,
+                status_unknown: false,
             };
             update_presence(&mut s, vec![echo.clone()], |_| false);
             echo.status.as_mut().unwrap().until = None;
@@ -495,6 +531,7 @@ mod tests {
                 heartbeat_ago_ms: None,
                 availability,
                 status,
+                status_unknown: false,
             };
             update_presence(&mut s, vec![echo.clone()], |_| false);
             echo.status.as_mut().unwrap().until = None;
@@ -572,6 +609,7 @@ mod tests {
             heartbeat_ago_ms: ago,
             availability: Availability::Default,
             status: None,
+            status_unknown: false,
         };
         let pushed = 1_000.0;
         let mut last = std::collections::HashMap::from([(user.clone(), pushed)]);
@@ -587,6 +625,91 @@ mod tests {
         assert!(2.0 * PRESENCE_EVERY.as_millis() as f64 + 90_000.0 < ONLINE_WINDOW_MS);
     }
 
+    /// Every direct chat peer is asked about in each poll, past what one request takes; the rest of
+    /// the snapshot fills one request at most. A profile of someone not known is not asked about.
+    #[test]
+    fn a_poll_covers_every_direct_peer_and_fills_one_request_with_others() {
+        let max = mostik_ipc::cmd::PRESENCE_MAX;
+        let mut s = mostik_core::mock::demo(0);
+        let dm = s
+            .chats
+            .iter()
+            .find(|ch| matches!(ch.kind, ChatKind::Direct { .. }))
+            .unwrap()
+            .clone();
+        let person = s.users[0].clone();
+        s.chats.retain(|ch| !matches!(ch.kind, ChatKind::Direct { .. }));
+        s.users.retain(|u| u.id == s.me);
+        for i in 0..max + 30 {
+            let id = UserId(format!("peer{i}"));
+            s.users.push(User {
+                id: id.clone(),
+                ..person.clone()
+            });
+            s.chats.push(Chat {
+                id: ChatId(format!("dm{i}")),
+                kind: ChatKind::Direct { peer: id },
+                ..dm.clone()
+            });
+        }
+        for i in 0..40 {
+            s.users.push(User {
+                id: UserId(format!("other{i}")),
+                ..person.clone()
+            });
+        }
+        let ids = to_poll(&s, Some(UserId("stranger".into())));
+        assert_eq!(ids.len(), max + 31);
+        assert_eq!(ids[max + 29], UserId(format!("peer{}", max + 29)));
+        assert_eq!(ids[max + 30], s.me);
+        // With few peers, others fill the request.
+        s.chats.truncate(s.chats.len() - (max + 30) + 10);
+        let ids = to_poll(&s, Some(UserId("other39".into())));
+        assert_eq!(ids.len(), max);
+        assert_eq!(ids[0], UserId("other39".into()));
+        assert!(!ids.contains(&UserId("stranger".into())));
+    }
+
+    /// A poll that answers after a push, or after a poll asked later, does not bring an older status back.
+    #[test]
+    fn a_late_poll_does_not_bring_an_older_status_back() {
+        let anna = UserId("anna".into());
+        let told = |availability| PresenceInfo {
+            user: anna.clone(),
+            heartbeat_ago_ms: Some(1_000),
+            availability,
+            status: None,
+            status_unknown: false,
+        };
+        let mut at = std::collections::HashMap::new();
+        let mut push = [told(Availability::Busy)];
+        drop_stale_statuses(&mut at, &mut push, 100.0);
+        assert!(!push[0].status_unknown);
+        let mut late = [told(Availability::Default)];
+        drop_stale_statuses(&mut at, &mut late, 50.0);
+        assert!(late[0].status_unknown);
+        let mut next = [told(Availability::Away)];
+        drop_stale_statuses(&mut at, &mut next, 150.0);
+        assert!(!next[0].status_unknown);
+        assert_eq!(at[&anna], 150.0);
+        // An unknown status leaves the one shown, but the heartbeat counts.
+        let mut s = mostik_core::mock::demo(0);
+        let user = s.users.iter().find(|u| u.id != s.me).unwrap().id.clone();
+        s.users.iter_mut().find(|u| u.id == user).unwrap().availability = Availability::Busy;
+        let status = s.user(&user).unwrap().status.clone();
+        let p = PresenceInfo {
+            user: user.clone(),
+            status_unknown: true,
+            ..told(Availability::Default)
+        };
+        update_presence(&mut s, vec![p], |_| true);
+        let u = s.user(&user).unwrap();
+        assert_eq!(
+            (u.availability, &u.status, u.presence),
+            (Availability::Busy, &status, Presence::Online)
+        );
+    }
+
     #[test]
     fn presence_updates_compare_status_availability_and_effective_presence() {
         let mut s = mostik_core::mock::demo(0);
@@ -597,12 +720,14 @@ mod tests {
             heartbeat_ago_ms: Some(3_600_000),
             availability: Availability::Default,
             status,
+            status_unknown: false,
         };
         let me = PresenceInfo {
             user: s.me.clone(),
             heartbeat_ago_ms: Some(3_600_000),
             availability: Availability::Default,
             status: s.user(&s.me).unwrap().status.clone(),
+            status_unknown: false,
         };
         assert!(!update_presence(&mut s, vec![poll.clone(), me], |_| true));
         assert!(update_presence(&mut s, vec![poll.clone()], |_| false));

@@ -1,9 +1,9 @@
 //! Presence: people's availability and statuses, the user's own status, and the heartbeat that
 //! keeps the user online.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mostik_core::UserId;
 use mostik_ipc::cmd::{self, Args, GuidsArgs, Out, StatusArgs};
@@ -44,8 +44,8 @@ pub async fn presence(
     let live = live(&state).await?;
     let guids: Vec<String> = guids.into_iter().take(cmd::PRESENCE_MAX).map(|g| g.0).collect();
     let mut out: BTreeMap<String, mostik_core::PresenceInfo> = BTreeMap::new();
-    // Only the people whose statuses came: without one the person would be shown with none set.
-    let mut asked: Vec<String> = vec![];
+    // The people whose statuses did not come: without one a person would be shown with none set.
+    let mut unknown: BTreeSet<String> = BTreeSet::new();
     for chunk in guids.chunks(50) {
         let body = subscribe_body(&live, json!({ "ToGuids": chunk, "MessageBodyTypes": [26] })).await?;
         match live.xiva.call("subscribe", &body, 20).await {
@@ -53,12 +53,16 @@ pub async fn presence(
                 for p in convert::statuses_from_subscribe(&v) {
                     out.insert(p.user.0.clone(), p);
                 }
-                asked.extend_from_slice(chunk);
             }
-            Err(e) => eprintln!("presence: no statuses of {} people: {e}", chunk.len()),
+            Err(e) => {
+                eprintln!("presence: no statuses of {} people: {e}", chunk.len());
+                unknown.extend(chunk.iter().cloned());
+            }
         }
     }
-    for chunk in asked.chunks(10) {
+    // Their heartbeats are asked for all the same: they keep a person online.
+    let mut heard = vec![];
+    for chunk in guids.chunks(10) {
         let jobs = chunk.iter().map(|g| {
             let live = live.clone();
             let g = g.clone();
@@ -67,21 +71,35 @@ pub async fn presence(
                     .await
                     .ok()?;
                 let v = live.xiva.call("subscribe", &body, 20).await.ok()?;
-                Some((g, convert::heartbeat_ago_ms(&v)))
+                Some((g, convert::heartbeat_ago_ms(&v), Instant::now()))
             }
         });
-        for (g, ago) in futures_util::future::join_all(jobs).await.into_iter().flatten() {
-            out.entry(g.clone())
-                .or_insert(mostik_core::PresenceInfo {
-                    user: UserId(g),
-                    heartbeat_ago_ms: None,
-                    availability: Default::default(),
-                    status: None,
-                })
-                .heartbeat_ago_ms = ago;
-        }
+        heard.extend(futures_util::future::join_all(jobs).await.into_iter().flatten());
     }
-    Ok(out.into_values().collect())
+    let heard = heard.into_iter().map(|(g, ago, at)| (g, ago, at.elapsed()));
+    Ok(with_heartbeats(out, &unknown, heard))
+}
+
+/// The statuses that came with the heartbeats `heard`: each with how long ago it was and how long ago
+/// that was told, for the whole answer is late by the slowest of the requests.
+fn with_heartbeats(
+    mut out: BTreeMap<String, mostik_core::PresenceInfo>,
+    unknown: &BTreeSet<String>,
+    heard: impl Iterator<Item = (String, Option<u64>, Duration)>,
+) -> Vec<mostik_core::PresenceInfo> {
+    for (g, ago, told) in heard {
+        let ago = ago.map(|ms| ms.saturating_add(told.as_millis() as u64));
+        out.entry(g.clone())
+            .or_insert(mostik_core::PresenceInfo {
+                status_unknown: unknown.contains(&g),
+                user: UserId(g),
+                heartbeat_ago_ms: None,
+                availability: Default::default(),
+                status: None,
+            })
+            .heartbeat_ago_ms = ago;
+    }
+    out.into_values().collect()
 }
 
 /// Own availability and status: `availability` 0–3, emoji and text (empty means no status),
@@ -177,4 +195,43 @@ pub(super) fn start_heartbeat(app: &AppHandle) {
             tokio::time::sleep(pause).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A heartbeat told early in a slow poll is as old as it is when the poll answers, and a person
+    /// whose status did not come keeps the one they have.
+    #[test]
+    fn heartbeats_age_till_the_answer_and_a_missing_status_is_unknown() {
+        let status = mostik_core::PresenceInfo {
+            user: UserId("anna".into()),
+            heartbeat_ago_ms: None,
+            availability: mostik_core::Availability::Away,
+            status: None,
+            status_unknown: false,
+        };
+        let out = BTreeMap::from([("anna".to_owned(), status.clone())]);
+        let unknown = BTreeSet::from(["boris".to_owned()]);
+        let heard = [
+            ("anna".to_owned(), Some(20_000), Duration::from_secs(180)),
+            ("boris".to_owned(), Some(1_000), Duration::from_millis(5)),
+            ("vera".to_owned(), None, Duration::ZERO),
+        ];
+        let list = with_heartbeats(out, &unknown, heard.into_iter());
+        let of = |id: &str| list.iter().find(|p| p.user.0 == id).unwrap();
+        assert_eq!(
+            of("anna"),
+            &mostik_core::PresenceInfo {
+                heartbeat_ago_ms: Some(200_000),
+                ..status
+            }
+        );
+        assert_eq!(
+            (of("boris").heartbeat_ago_ms, of("boris").status_unknown),
+            (Some(1_005), true)
+        );
+        assert_eq!((of("vera").heartbeat_ago_ms, of("vera").status_unknown), (None, false));
+    }
 }

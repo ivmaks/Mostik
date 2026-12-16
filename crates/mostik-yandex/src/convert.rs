@@ -982,6 +982,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
             heartbeat_ago_ms: None,
             availability,
             status,
+            status_unknown: false,
         }));
     }
     if let Some(r) = cm.get("Reaction") {
@@ -1352,6 +1353,7 @@ pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
                 heartbeat_ago_ms: None,
                 availability,
                 status,
+                status_unknown: false,
             })
         })
         .collect()
