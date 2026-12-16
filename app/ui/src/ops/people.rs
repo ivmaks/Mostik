@@ -103,30 +103,125 @@ thread_local! {
     /// When the last `Heartbeat` of each person was (local time, ms), pushed or found by a poll.
     static LAST_HEARTBEAT: std::cell::RefCell<std::collections::HashMap<UserId, f64>> =
         Default::default();
-    /// The people the last poll asked about, and those asked about since.
-    static ASKED: std::cell::RefCell<std::collections::HashSet<UserId>> = Default::default();
-    /// When the status shown of each person was told (local time, ms): a push when it came, a poll
-    /// when it was asked for.
-    static STATUS_AT: std::cell::RefCell<std::collections::HashMap<UserId, f64>> = Default::default();
+    /// Who the polls of presence have asked about, and who they are still to ask.
+    static POLLS: std::cell::RefCell<Polls> = Default::default();
+    /// The last revision of what is told of statuses: a push or a status set takes the next one when it
+    /// comes, a poll when it is asked for, a status that ends here when it ends. One told later is
+    /// newer, whatever the wall clock does meanwhile.
+    static STATUS_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The revision the status shown of each person was told at.
+    static STATUS_AT: std::cell::RefCell<std::collections::HashMap<UserId, u64>> = Default::default();
 }
 
-/// Leaves out the statuses of `list`, told at `at`, that are older than those shown: a poll that
-/// answers late, after a push or a poll asked later.
-fn drop_stale_statuses(told: &mut std::collections::HashMap<UserId, f64>, list: &mut [PresenceInfo], at: f64) {
+/// The next revision of what is told of statuses ([`STATUS_REV`]).
+fn next_status_rev() -> u64 {
+    STATUS_REV.with(|r| {
+        r.set(r.get() + 1);
+        r.get()
+    })
+}
+
+/// Records that the status shown of `user` changed here now, as when a pause ends: a poll asked
+/// before does not bring the old one back.
+pub fn status_ended(user: UserId) {
+    let rev = next_status_rev();
+    STATUS_AT.with_borrow_mut(|told| told.insert(user, rev));
+}
+
+/// Leaves out the statuses of `list`, told at revision `rev`, that are older than those shown: a poll
+/// that answers late, after a push, a poll asked later or a status that ended here.
+fn drop_stale_statuses(told: &mut std::collections::HashMap<UserId, u64>, list: &mut [PresenceInfo], rev: u64) {
     for p in list.iter_mut().filter(|p| !p.status_unknown) {
         match told.get(&p.user) {
-            Some(&shown) if shown > at => p.status_unknown = true,
-            _ => _ = told.insert(p.user.clone(), at),
+            Some(&shown) if shown > rev => p.status_unknown = true,
+            _ => _ = told.insert(p.user.clone(), rev),
         }
     }
 }
 
-/// Records what a poll found, unless a push has brought a newer heartbeat.
+/// Records what a poll found, unless a push has brought a newer heartbeat. Its time is the one the
+/// backend reckoned when the age came, or `now` less the age.
 fn note_polled(last: &mut std::collections::HashMap<UserId, f64>, list: &[PresenceInfo], now: f64) {
     for p in list {
         if let Some(ago) = p.heartbeat_ago_ms {
+            let when = p.heartbeat_at_ms.map_or(now - ago as f64, |at| at as f64);
             let at = last.entry(p.user.clone()).or_insert(f64::MIN);
-            *at = at.max(now - ago as f64);
+            *at = at.max(when);
+        }
+    }
+}
+
+/// The people the polls of presence ask about. A poll asks one request after another; a person shown
+/// meanwhile is asked about at once if no request has gone for them yet.
+#[derive(Default)]
+struct Polls {
+    /// Whether a poll has begun in this session: the first one covers everyone.
+    begun: bool,
+    /// The number of the last poll: a poll begun anew stops the one before.
+    number: u64,
+    /// Those the poll is still to ask about, in turn.
+    queued: std::collections::VecDeque<UserId>,
+    /// Those asked about since the poll began: the request is on its way or has answered.
+    asked: std::collections::HashSet<UserId>,
+}
+
+impl Polls {
+    /// Begins a poll of `ids`; returns its number.
+    fn begin(&mut self, ids: Vec<UserId>) -> u64 {
+        self.begun = true;
+        self.number += 1;
+        self.asked.clear();
+        self.queued = ids.into();
+        self.number
+    }
+
+    /// The next request of poll `number`, of those still to ask about; empty when it is done or begun anew.
+    fn next(&mut self, number: u64) -> Vec<UserId> {
+        if number != self.number {
+            return vec![];
+        }
+        let mut batch = vec![];
+        while batch.len() < mostik_ipc::cmd::PRESENCE_MAX
+            && let Some(id) = self.queued.pop_front()
+        {
+            if self.asked.insert(id.clone()) {
+                batch.push(id);
+            }
+        }
+        batch
+    }
+
+    /// Those of `shown` the poll is not to ask about and no request has gone for, and the open
+    /// `profile` if none has gone for it: asked about now, the profile before its turn.
+    fn now(&mut self, shown: Vec<UserId>, profile: Option<UserId>) -> Vec<UserId> {
+        let mut new: Vec<UserId> = shown
+            .into_iter()
+            .filter(|id| !self.queued.contains(id) && !self.asked.contains(id))
+            .collect();
+        if let Some(id) = profile
+            && !self.asked.contains(&id)
+            && !new.contains(&id)
+        {
+            new.push(id);
+        }
+        self.asked.extend(new.iter().cloned());
+        self.queued.retain(|id| !new.contains(id));
+        new
+    }
+
+    /// The requests for `ids` failed or were not sent: they are asked about again when shown, or by
+    /// the next poll.
+    fn failed(&mut self, ids: &[UserId]) {
+        for id in ids {
+            self.asked.remove(id);
+        }
+    }
+
+    /// Poll `number` stopped on a request that failed: those it was still to ask about are asked about
+    /// when shown, or by the next poll.
+    fn stopped(&mut self, number: u64) {
+        if number == self.number {
+            self.queued.clear();
         }
     }
 }
@@ -149,14 +244,14 @@ fn set_online(s: &mut Snapshot, user: &UserId) -> bool {
 
 /// Applies presence and statuses pushed or set now to the people of the snapshot.
 pub fn apply_presence(c: Ctx, list: Vec<PresenceInfo>) {
-    apply_told(c, list, js_sys::Date::now());
+    apply_told(c, list, next_status_rev());
 }
 
-/// Applies presence and statuses to the people of the snapshot, as they were at `at`. We always count
-/// ourselves as online: while Mostik runs, it sends `Heartbeat`. Others are online by their last
+/// Applies presence and statuses to the people of the snapshot, as told at revision `rev`. We always
+/// count ourselves as online: while Mostik runs, it sends `Heartbeat`. Others are online by their last
 /// heartbeat, pushed or polled: the poll may lag behind the push.
-fn apply_told(c: Ctx, mut list: Vec<PresenceInfo>, at: f64) {
-    STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut list, at));
+fn apply_told(c: Ctx, mut list: Vec<PresenceInfo>, rev: u64) {
+    STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut list, rev));
     let now = js_sys::Date::now();
     LAST_HEARTBEAT.with_borrow_mut(|m| {
         note_polled(m, &list, now);
@@ -266,40 +361,62 @@ pub fn refresh_presence(c: Ctx) {
     }
     let profile = c.profile.get_untracked();
     let ids = c.snap.with_untracked(|s| to_poll(s, profile));
-    ASKED.set(ids.iter().cloned().collect());
-    ask_presence(c, ids);
-}
-
-/// Asks about `ids` as many at a time as one request takes, one request after another.
-fn ask_presence(c: Ctx, ids: Vec<UserId>) {
+    let number = POLLS.with_borrow_mut(|p| p.begin(ids));
     spawn_local(async move {
-        for batch in ids.chunks(mostik_ipc::cmd::PRESENCE_MAX) {
-            let at = js_sys::Date::now();
-            match bridge::presence(batch.iter().map(|id| id.0.clone()).collect()).await {
-                Ok(list) => apply_told(c, list, at),
-                Err(e) => return leptos::logging::warn!("presence: {e}"),
+        loop {
+            let batch = POLLS.with_borrow_mut(|p| p.next(number));
+            if batch.is_empty() {
+                return;
+            }
+            if !ask_presence(c, &batch).await {
+                return POLLS.with_borrow_mut(|p| p.stopped(number));
             }
         }
     });
 }
 
-/// Asks at once about a person the last poll did not cover, when their profile opens or a direct
-/// chat with them appears: they would look offline until the next poll.
+/// Asks about `ids`, as many as one request takes; returns whether it answered. Those of a request that
+/// failed are left to be asked about again.
+async fn ask_presence(c: Ctx, ids: &[UserId]) -> bool {
+    let rev = next_status_rev();
+    match bridge::presence(ids.iter().map(|id| id.0.clone()).collect()).await {
+        Ok(list) => {
+            apply_told(c, list, rev);
+            true
+        }
+        Err(e) => {
+            leptos::logging::warn!("presence: {e}");
+            POLLS.with_borrow_mut(|p| p.failed(ids));
+            false
+        }
+    }
+}
+
+/// Asks at once about a person no request of the poll has gone for, when their profile opens or a
+/// direct chat with them appears: they would look offline until their turn or the next poll.
 pub fn watch_new_people(c: Ctx) {
     let peers = Memo::new(move |_| c.snap.with(direct_peers));
     Effect::new(move |_| {
-        let shown: Vec<UserId> = peers.get().into_iter().chain(c.profile.get()).collect();
+        let (peers, profile) = (peers.get(), c.profile.get());
         // The first poll of a session covers everyone.
-        if !c.live || c.phase.get() != Phase::Ready || ASKED.with_borrow(|a| a.is_empty()) {
+        if !c.live || c.phase.get() != Phase::Ready || !POLLS.with_borrow(|p| p.begun) {
             return;
         }
         // One not in the snapshot is asked about once a direct chat brings them in.
-        let known: Vec<UserId> = c
-            .snap
-            .with_untracked(|s| shown.into_iter().filter(|id| s.user(id).is_some()).collect());
-        let new: Vec<UserId> = ASKED.with_borrow_mut(|a| known.into_iter().filter(|id| a.insert(id.clone())).collect());
+        let (peers, profile): (Vec<UserId>, _) = c.snap.with_untracked(|s| {
+            let known = |id: &UserId| s.user(id).is_some();
+            (peers.into_iter().filter(known).collect(), profile.filter(known))
+        });
+        let new = POLLS.with_borrow_mut(|p| p.now(peers, profile));
         if !new.is_empty() {
-            ask_presence(c, new);
+            spawn_local(async move {
+                let max = mostik_ipc::cmd::PRESENCE_MAX;
+                for (i, batch) in new.chunks(max).enumerate() {
+                    if !ask_presence(c, batch).await {
+                        return POLLS.with_borrow_mut(|p| p.failed(&new[((i + 1) * max).min(new.len())..]));
+                    }
+                }
+            });
         }
     });
 }
@@ -399,6 +516,7 @@ pub fn set_status(c: Ctx, change: StatusChange) {
             vec![PresenceInfo {
                 user: me.clone(),
                 heartbeat_ago_ms: None,
+                heartbeat_at_ms: None,
                 availability,
                 status: status.clone(),
                 status_unknown: false,
@@ -479,6 +597,7 @@ mod tests {
             let mut echo = PresenceInfo {
                 user: s.me.clone(),
                 heartbeat_ago_ms: None,
+                heartbeat_at_ms: None,
                 availability,
                 status,
                 status_unknown: false,
@@ -529,6 +648,7 @@ mod tests {
             let mut echo = PresenceInfo {
                 user: s.me.clone(),
                 heartbeat_ago_ms: None,
+                heartbeat_at_ms: None,
                 availability,
                 status,
                 status_unknown: false,
@@ -607,6 +727,7 @@ mod tests {
         let poll = |ago| PresenceInfo {
             user: user.clone(),
             heartbeat_ago_ms: ago,
+            heartbeat_at_ms: None,
             availability: Availability::Default,
             status: None,
             status_unknown: false,
@@ -623,6 +744,78 @@ mod tests {
         assert_eq!(last[&user], now - 20_000.0);
         // The next poll comes before that heartbeat grows old, even if one fails.
         assert!(2.0 * PRESENCE_EVERY.as_millis() as f64 + 90_000.0 < ONLINE_WINDOW_MS);
+        // The time the backend reckoned holds, however late the answer comes: the computer may have
+        // slept meanwhile.
+        let slept = PresenceInfo {
+            heartbeat_at_ms: Some(1_000),
+            ..poll(Some(20_000))
+        };
+        let mut last = std::collections::HashMap::new();
+        note_polled(&mut last, &[slept], 1_000.0 + 20_000.0 + ONLINE_WINDOW_MS);
+        assert_eq!(last[&user], 1_000.0);
+    }
+
+    /// A poll asks one request after another. The open profile is asked about at once, before its turn,
+    /// and a new direct chat peer the poll does not cover too, but not a peer waiting for their turn. A
+    /// request that fails leaves its people, and those the poll did not get to, to be asked again.
+    #[test]
+    fn a_poll_asks_in_turn_and_an_open_profile_at_once() {
+        let max = mostik_ipc::cmd::PRESENCE_MAX;
+        let id = |i: usize| UserId(format!("u{i}"));
+        let mut polls = Polls::default();
+        let number = polls.begin((0..max + 50).map(id).collect());
+        let first = polls.next(number);
+        assert_eq!(first, (0..max).map(id).collect::<Vec<_>>());
+        // While the first request is on its way: peer max + 10 waits, the profile of max + 20 and a new
+        // peer do not, a peer asked already is not asked again.
+        let new = polls.now(vec![id(max + 10), id(5), id(999)], Some(id(max + 20)));
+        assert_eq!(new, vec![id(999), id(max + 20)]);
+        assert!(polls.now(vec![id(999)], Some(id(max + 20))).is_empty());
+        let second = polls.next(number);
+        assert_eq!(second.len(), 49);
+        assert!(second.contains(&id(max + 10)) && !second.contains(&id(max + 20)));
+        assert!(polls.next(number).is_empty());
+        // The profile's request failed: it is asked about again when shown.
+        polls.failed(&[id(max + 20)]);
+        assert_eq!(polls.now(vec![], Some(id(max + 20))), vec![id(max + 20)]);
+        // A poll that stops on a failed request leaves the rest to be asked when shown.
+        let number = polls.begin((0..max + 50).map(id).collect());
+        let first = polls.next(number);
+        polls.failed(&first);
+        polls.stopped(number);
+        assert!(polls.next(number).is_empty());
+        assert_eq!(polls.now(vec![id(3), id(max + 3)], None), vec![id(3), id(max + 3)]);
+        // One begun anew stops the one before.
+        let old = number;
+        polls.begin(vec![id(1)]);
+        assert!(polls.next(old).is_empty());
+    }
+
+    /// A pause that ended here is newer than a poll asked before it ended: the poll that answers after
+    /// does not bring "Do not disturb" back.
+    #[test]
+    fn a_poll_asked_before_a_pause_ended_does_not_bring_it_back() {
+        let me = UserId("me".into());
+        let asked = next_status_rev();
+        status_ended(me.clone());
+        let mut late = [PresenceInfo {
+            user: me.clone(),
+            heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
+            availability: Availability::DoNotDisturb,
+            status: None,
+            status_unknown: false,
+        }];
+        STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut late, asked));
+        assert!(late[0].status_unknown);
+        // A poll asked after it ended is newer.
+        let mut next = [PresenceInfo {
+            status_unknown: false,
+            ..late[0].clone()
+        }];
+        let rev = next_status_rev();
+        STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut next, rev));
+        assert!(!next[0].status_unknown);
     }
 
     /// Every direct chat peer is asked about in each poll, past what one request takes; the rest of
@@ -677,21 +870,22 @@ mod tests {
         let told = |availability| PresenceInfo {
             user: anna.clone(),
             heartbeat_ago_ms: Some(1_000),
+            heartbeat_at_ms: None,
             availability,
             status: None,
             status_unknown: false,
         };
         let mut at = std::collections::HashMap::new();
         let mut push = [told(Availability::Busy)];
-        drop_stale_statuses(&mut at, &mut push, 100.0);
+        drop_stale_statuses(&mut at, &mut push, 100);
         assert!(!push[0].status_unknown);
         let mut late = [told(Availability::Default)];
-        drop_stale_statuses(&mut at, &mut late, 50.0);
+        drop_stale_statuses(&mut at, &mut late, 50);
         assert!(late[0].status_unknown);
         let mut next = [told(Availability::Away)];
-        drop_stale_statuses(&mut at, &mut next, 150.0);
+        drop_stale_statuses(&mut at, &mut next, 150);
         assert!(!next[0].status_unknown);
-        assert_eq!(at[&anna], 150.0);
+        assert_eq!(at[&anna], 150);
         // An unknown status leaves the one shown, but the heartbeat counts.
         let mut s = mostik_core::mock::demo(0);
         let user = s.users.iter().find(|u| u.id != s.me).unwrap().id.clone();
@@ -718,6 +912,7 @@ mod tests {
         let mut poll = PresenceInfo {
             user: user.clone(),
             heartbeat_ago_ms: Some(3_600_000),
+            heartbeat_at_ms: None,
             availability: Availability::Default,
             status,
             status_unknown: false,
@@ -725,6 +920,7 @@ mod tests {
         let me = PresenceInfo {
             user: s.me.clone(),
             heartbeat_ago_ms: Some(3_600_000),
+            heartbeat_at_ms: None,
             availability: Availability::Default,
             status: s.user(&s.me).unwrap().status.clone(),
             status_unknown: false,

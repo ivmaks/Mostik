@@ -980,6 +980,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
         return Some(LiveEvent::Status(PresenceInfo {
             user: from?,
             heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
             availability,
             status,
             status_unknown: false,
@@ -1351,6 +1352,7 @@ pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
             Some(PresenceInfo {
                 user,
                 heartbeat_ago_ms: None,
+                heartbeat_at_ms: None,
                 availability,
                 status,
                 status_unknown: false,

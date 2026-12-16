@@ -105,6 +105,10 @@ pub struct PresenceInfo {
     /// How long ago the last `Heartbeat` was, by Telemost's clock. `None` means nothing is known
     /// about the presence.
     pub heartbeat_ago_ms: Option<u64>,
+    /// When the last `Heartbeat` was by the local wall clock (ms since the Unix epoch), as estimated when
+    /// its age came: unlike the age, it does not get younger while the answer waits, the computer asleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_at_ms: Option<u64>,
     pub availability: Availability,
     pub status: Option<CustomStatus>,
     /// The availability and the status are not known, only the heartbeat: they stay as they were.

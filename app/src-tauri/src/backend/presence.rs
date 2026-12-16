@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mostik_core::UserId;
 use mostik_ipc::cmd::{self, Args, GuidsArgs, Out, StatusArgs};
-use mostik_yandex::convert;
 use mostik_yandex::wire::request_id;
+use mostik_yandex::{clock, convert};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
@@ -49,10 +49,15 @@ pub async fn presence(
     for chunk in guids.chunks(50) {
         let body = subscribe_body(&live, json!({ "ToGuids": chunk, "MessageBodyTypes": [26] })).await?;
         match live.xiva.call("subscribe", &body, 20).await {
-            Ok(v) => {
+            Ok(v) if answered(&v) => {
                 for p in convert::statuses_from_subscribe(&v) {
                     out.insert(p.user.0.clone(), p);
                 }
+            }
+            // An error answer has no statuses: none of the people would be told as having none.
+            Ok(v) => {
+                eprintln!("presence: no statuses of {} people: {}", chunk.len(), refusal(&v));
+                unknown.extend(chunk.iter().cloned());
             }
             Err(e) => {
                 eprintln!("presence: no statuses of {} people: {e}", chunk.len());
@@ -71,33 +76,46 @@ pub async fn presence(
                     .await
                     .ok()?;
                 let v = live.xiva.call("subscribe", &body, 20).await.ok()?;
-                Some((g, convert::heartbeat_ago_ms(&v), Instant::now()))
+                // Of an error answer nothing is known, not that there has been no heartbeat.
+                answered(&v).then(|| (g, convert::heartbeat_ago_ms(&v), clock::now_ms()))
             }
         });
         heard.extend(futures_util::future::join_all(jobs).await.into_iter().flatten());
     }
-    let heard = heard.into_iter().map(|(g, ago, at)| (g, ago, at.elapsed()));
-    Ok(with_heartbeats(out, &unknown, heard))
+    Ok(with_heartbeats(out, &unknown, heard.into_iter()))
 }
 
-/// The statuses that came with the heartbeats `heard`: each with how long ago it was and how long ago
-/// that was told, for the whole answer is late by the slowest of the requests.
+/// Whether a `subscribe` answer is one: Telemost's time is in it, and no error status, as with
+/// `{"Status": 8, "MessageInfo": {}, …}` for too many requests at once.
+fn answered(v: &Value) -> bool {
+    v.get("CurrentTime").is_some() && v.get("Status").and_then(Value::as_u64).is_none_or(|s| s == 0)
+}
+
+/// What an error answer says, for the log.
+fn refusal(v: &Value) -> String {
+    let status = v.get("Status").map_or_else(|| "none".to_owned(), Value::to_string);
+    let details = v.get("Details").and_then(Value::as_str).unwrap_or_default();
+    format!("status {status} {details}")
+}
+
+/// The statuses that came with the heartbeats `heard`: each with how long ago it was and when that was
+/// told (local wall time, ms). The time of the heartbeat is reckoned then: the answer may wait for the
+/// slowest of the requests, and a computer asleep meanwhile would make it look younger by an age alone.
 fn with_heartbeats(
     mut out: BTreeMap<String, mostik_core::PresenceInfo>,
     unknown: &BTreeSet<String>,
-    heard: impl Iterator<Item = (String, Option<u64>, Duration)>,
+    heard: impl Iterator<Item = (String, Option<u64>, u64)>,
 ) -> Vec<mostik_core::PresenceInfo> {
     for (g, ago, told) in heard {
-        let ago = ago.map(|ms| ms.saturating_add(told.as_millis() as u64));
-        out.entry(g.clone())
-            .or_insert(mostik_core::PresenceInfo {
-                status_unknown: unknown.contains(&g),
-                user: UserId(g),
-                heartbeat_ago_ms: None,
-                availability: Default::default(),
-                status: None,
-            })
-            .heartbeat_ago_ms = ago;
+        let p = out.entry(g.clone()).or_insert(mostik_core::PresenceInfo {
+            status_unknown: unknown.contains(&g),
+            user: UserId(g),
+            heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
+            availability: Default::default(),
+            status: None,
+        });
+        (p.heartbeat_ago_ms, p.heartbeat_at_ms) = (ago, ago.map(|ms| told.saturating_sub(ms)));
     }
     out.into_values().collect()
 }
@@ -201,13 +219,14 @@ pub(super) fn start_heartbeat(app: &AppHandle) {
 mod tests {
     use super::*;
 
-    /// A heartbeat told early in a slow poll is as old as it is when the poll answers, and a person
-    /// whose status did not come keeps the one they have.
+    /// A heartbeat has the time it was when its age was told, however late the whole answer comes, and
+    /// a person whose status did not come keeps the one they have.
     #[test]
-    fn heartbeats_age_till_the_answer_and_a_missing_status_is_unknown() {
+    fn heartbeats_are_timed_when_told_and_a_missing_status_is_unknown() {
         let status = mostik_core::PresenceInfo {
             user: UserId("anna".into()),
             heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
             availability: mostik_core::Availability::Away,
             status: None,
             status_unknown: false,
@@ -215,23 +234,35 @@ mod tests {
         let out = BTreeMap::from([("anna".to_owned(), status.clone())]);
         let unknown = BTreeSet::from(["boris".to_owned()]);
         let heard = [
-            ("anna".to_owned(), Some(20_000), Duration::from_secs(180)),
-            ("boris".to_owned(), Some(1_000), Duration::from_millis(5)),
-            ("vera".to_owned(), None, Duration::ZERO),
+            ("anna".to_owned(), Some(20_000), 1_000_000),
+            ("boris".to_owned(), Some(1_000), 1_180_000),
+            ("vera".to_owned(), None, 1_180_000),
         ];
         let list = with_heartbeats(out, &unknown, heard.into_iter());
         let of = |id: &str| list.iter().find(|p| p.user.0 == id).unwrap();
         assert_eq!(
             of("anna"),
             &mostik_core::PresenceInfo {
-                heartbeat_ago_ms: Some(200_000),
+                heartbeat_ago_ms: Some(20_000),
+                heartbeat_at_ms: Some(980_000),
                 ..status
             }
         );
-        assert_eq!(
-            (of("boris").heartbeat_ago_ms, of("boris").status_unknown),
-            (Some(1_005), true)
-        );
-        assert_eq!((of("vera").heartbeat_ago_ms, of("vera").status_unknown), (None, false));
+        let boris = of("boris");
+        assert_eq!((boris.heartbeat_at_ms, boris.status_unknown), (Some(1_179_000), true));
+        let vera = of("vera");
+        assert_eq!((vera.heartbeat_at_ms, vera.status_unknown), (None, false));
+    }
+
+    /// An error answer to `subscribe` is no answer: its statuses and heartbeat are not known. One that
+    /// has Telemost's time is, with no status or heartbeat in it.
+    #[test]
+    fn an_error_answer_tells_nothing() {
+        assert!(!answered(&json!({"Status": 8, "MessageInfo": {}, "DebugInfo": {}})));
+        assert!(!answered(&json!({"Status": 7, "CurrentTime": 5})));
+        assert!(!answered(&json!({"RequestId": "r"})));
+        assert!(answered(&json!({"CurrentTime": 5, "LastMessages": []})));
+        assert!(answered(&json!({"CurrentTime": 5, "RequestId": "r"})));
+        assert!(answered(&json!({"CurrentTime": 5, "Status": 0})));
     }
 }

@@ -274,6 +274,8 @@ pub fn App() -> impl IntoView {
                 {
                     u.availability = Availability::Default;
                 }
+                // A poll asked before does not bring the pause back.
+                ops::status_ended(me);
             });
         }
     });

@@ -314,6 +314,7 @@ mod tests {
         let json = round_trip(LiveEvent::Status(PresenceInfo {
             user: UserId("u1".into()),
             heartbeat_ago_ms: Some(1000),
+            heartbeat_at_ms: None,
             availability: Availability::Away,
             status: None,
             status_unknown: false,
@@ -336,6 +337,7 @@ mod tests {
             LiveEvent::Status(PresenceInfo {
                 user: UserId("u1".into()),
                 heartbeat_ago_ms: Some(1000),
+                heartbeat_at_ms: None,
                 availability: Availability::DoNotDisturb,
                 status: Some(CustomStatus {
                     until: None,
