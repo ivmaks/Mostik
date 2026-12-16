@@ -64,7 +64,7 @@ pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.
 #[cfg(feature = "demo")]
 pub use threads::load_threads;
-pub use threads::{Thread, load_replies, open_followed_thread, open_thread};
+pub use threads::{Thread, follows_thread, load_replies, open_followed_thread, open_thread, saw_first_new_reply};
 pub use unread::{
     First, Mark, Part, chat_part, dismiss_new, first_new, forget_new, jump_to_new, new_mark, see_new, watch_new,
 };

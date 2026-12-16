@@ -183,11 +183,17 @@ impl ThreadPages {
         }
     }
 
+    /// Where the latest replies loaded start, with none missing up to the present: none before the latest
+    /// page has come over this connection.
+    pub(super) fn latest_from(&self) -> Option<Timestamp> {
+        self.stretches.last().filter(|s| s.to == Timestamp::MAX).map(|s| s.from)
+    }
+
     /// The page before the latest replies loaded, going back toward the start of the thread: none
     /// before the latest page has come over this connection, nor once they reach the start.
     pub(super) fn before_latest(&self) -> Option<Page> {
-        let latest = self.stretches.last().filter(|s| s.to == Timestamp::MAX)?;
-        (latest.from > 0).then_some(Page::Before(latest.from))
+        let from = self.latest_from()?;
+        (from > 0).then_some(Page::Before(from))
     }
 
     /// The page after the stretch with time `ts` in it, toward the present: none when it goes on to

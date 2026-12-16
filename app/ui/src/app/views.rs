@@ -95,6 +95,17 @@ pub(super) fn ThreadPane() -> impl IntoView {
             ops::keep_thread_spot(&chat, parent, spot);
         }
     };
+    // The line "New" in view where the pane has settled: what comes after it is the user's to read.
+    let note_line = move |el: &web_sys::Element| {
+        let settled = restoring.try_get_value() == Some(false) && settling.try_get_value() == Some(false);
+        if settled
+            && ops::in_sight()
+            && super::feed::line_in_view(el)
+            && let Some((chat, parent)) = open.try_get_untracked().flatten()
+        {
+            ops::saw_first_new_reply(&chat, parent);
+        }
+    };
     // What came while the user was further up is read once they are at the bottom.
     let read_end = move || {
         if end_shown.try_get_value() == Some(true) {
@@ -111,6 +122,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
         hold.try_set_value(parent.filter(|_| !bottom).and_then(|parent| top_reply(el, parent)));
         last_top.try_set_value(Some(el.scroll_top()));
         keep_spot();
+        note_line(el);
         read_end();
         new.moved.notify();
     };
@@ -149,9 +161,26 @@ pub(super) fn ThreadPane() -> impl IntoView {
         last_top.try_set_value(Some(el.scroll_top()));
         end_shown.try_set_value(below(&el) < 2 && follows());
         keep_spot();
+        note_line(&el);
         read_end();
         new.moved.notify();
     };
+    // The line may show with no scroll to tell it: as the list of threads counts what a reconnection
+    // skipped, or with the window back in front.
+    let look_at_line = move || {
+        request_animation_frame(move || {
+            if let Some(el) = pane.try_get_untracked().flatten() {
+                note_line(&el);
+                read_end();
+            }
+        });
+    };
+    Effect::new(move |_| {
+        if new.line.get().is_some() {
+            look_at_line();
+        }
+    });
+    super::scoped_window_listener(leptos::ev::focus, move |_| look_at_line());
     // The message of this thread a jump has just led to, still highlighted.
     let jumped_to = move || {
         let here = ops::jump_thread().is_some_and(|to| open.try_get_untracked().flatten() == Some(to));

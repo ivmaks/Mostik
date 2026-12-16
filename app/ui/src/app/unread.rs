@@ -77,14 +77,61 @@ struct Seen {
     newest: (u64, Timestamp),
 }
 
+/// How many threads [`SEEN`] keeps: the one seen longest ago goes first.
+const SEEN_KEPT: usize = 50;
+
+thread_local! {
+    /// What the user has seen of the threads they do not follow, the latest last: nothing else tells what
+    /// came in one while they were elsewhere.
+    static SEEN: std::cell::RefCell<Vec<Seen>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `seen` of a thread not followed for coming back to it.
+fn keep_seen(seen: &Seen) {
+    SEEN.with_borrow_mut(|all| {
+        all.retain(|s| s.feed != seen.feed);
+        if all.len() >= SEEN_KEPT {
+            all.remove(0);
+        }
+        all.push(seen.clone());
+    });
+}
+
+/// What the user had seen of the thread `feed` ([`keep_seen`]).
+fn seen_before(feed: &FeedKey) -> Option<Seen> {
+    SEEN.with_borrow(|all| all.iter().find(|s| s.feed == *feed).cloned())
+}
+
 /// Where the bar of `feed` with `mark` leads: to the first new message till the user has had it in view,
-/// then to the first of those that came after that.
-fn aim(feed: &FeedKey, mark: Option<Mark>, seen: Option<&Seen>, list: &[Message], me: &UserId) -> Option<Mark> {
+/// then to the first of those that came after that. `list` is `part` of the feed.
+fn aim(
+    feed: &FeedKey,
+    mark: Option<Mark>,
+    seen: Option<&Seen>,
+    list: &[Message],
+    me: &UserId,
+    part: Part,
+) -> Option<Mark> {
     let seen = seen.filter(|s| s.feed == *feed);
+    let others = |from: u64, to: u64| {
+        let count = list
+            .iter()
+            .filter(|m| m.seq_no > from && m.seq_no <= to && m.author != *me);
+        count.count() as u32
+    };
+    let left = |s: &Seen| {
+        let loaded = others(s.newest.0, u64::MAX);
+        // All of them are there to count; else those new but for the ones seen, as far as known.
+        let whole = part.latest && part.start <= s.newest.1;
+        let known = mark
+            .filter(|_| !whole)
+            .map_or(0, |mark| mark.count.saturating_sub(others(mark.seq, s.newest.0)));
+        loaded.max(known)
+    };
     let after = |s: &Seen| Mark {
         seq: s.newest.0,
         ts: s.newest.1,
-        count: list.iter().filter(|m| m.seq_no > s.newest.0 && m.author != *me).count() as u32,
+        count: left(s),
         read: false,
         upto: 0,
         seen: false,
@@ -106,6 +153,7 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
     let c = ctx();
     let lead = RwSignal::new(None::<(Side, Mark)>);
     let seen = StoredValue::new(None::<Seen>);
+    let unfollowed = move |feed: &FeedKey| feed.1.is_some_and(|parent| !ops::follows_thread(c, &feed.0, parent));
     let newest = move || {
         new.messages
             .try_with_untracked(|list| list.iter().map(|m| (m.seq_no, m.ts)).max())
@@ -126,6 +174,11 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
             if el.client_height() == 0 || away || gap {
                 return None;
             }
+            // Back in a thread not followed: what came since the user left it is new.
+            let unfollowed = unfollowed(&feed);
+            if unfollowed && seen.with_value(|s| s.as_ref().is_none_or(|s| s.feed != feed)) {
+                seen.set_value(seen_before(&feed));
+            }
             let me = c.snap.with_untracked(|s| s.me.clone());
             let at_end = part.latest && el.scroll_height() - el.scroll_top() - el.client_height() < 2;
             // Seen up to the message `upto` (the newest one with none), or further down before.
@@ -142,6 +195,9 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
                         mark,
                         newest: further.map_or(upto, |further| further.max(upto)),
                     });
+                    if let Some(s) = s.as_ref().filter(|_| unfollowed) {
+                        keep_seen(s);
+                    }
                 });
             };
             // What the user has got to: all at the bottom, else down to the last message in view.
@@ -155,7 +211,7 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
             };
             let to = seen.with_value(|s| {
                 new.messages
-                    .with_untracked(|list| aim(&feed, mark, s.as_ref(), list, &me))
+                    .with_untracked(|list| aim(&feed, mark, s.as_ref(), list, &me, part))
             });
             let Some(to) = to else {
                 // Opened with nothing new: what comes from now on is.
@@ -230,11 +286,15 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
         let Some(feed) = new.feed.get_untracked() else { return };
         ops::dismiss_new(c, &feed);
         if let Some(newest) = newest() {
-            seen.set_value(Some(Seen {
+            let all = Seen {
                 feed,
                 mark: None,
                 newest,
-            }));
+            };
+            if unfollowed(&all.feed) {
+                keep_seen(&all);
+            }
+            seen.set_value(Some(all));
         }
     };
     view! {
@@ -405,7 +465,10 @@ mod tests {
             mark,
             newest: (newest, newest * 10),
         };
-        let to = |mark, seen: Option<&Seen>| aim(&feed, mark, seen, &list, &me).map(|to| (to.seq, to.count));
+        let all = Part { start: 0, latest: true };
+        let in_part =
+            |part, mark, seen: Option<&Seen>| aim(&feed, mark, seen, &list, &me, part).map(|to| (to.seq, to.count));
+        let to = |mark, seen: Option<&Seen>| in_part(all, mark, seen);
         assert_eq!(to(Some(mark), None), Some((1, 3)));
         assert_eq!(to(Some(mark), Some(&seen(Some(1), 3))), Some((3, 1)));
         // Seen before these were new.
@@ -418,5 +481,36 @@ mod tests {
             ..seen(None, 2)
         };
         assert_eq!(to(None, Some(&other)), None);
+        // 200 new, seen down to the second of them, and not all of the rest loaded: 198 are left.
+        let many = Some(Mark { count: 200, ..mark });
+        let first = Part {
+            start: 0,
+            latest: false,
+        };
+        assert_eq!(in_part(first, many, Some(&seen(Some(1), 3))), Some((3, 198)));
+        // All of them loaded, they are counted.
+        assert_eq!(to(many, Some(&seen(Some(1), 3))), Some((3, 1)));
+        // With none known unread, those loaded.
+        assert_eq!(in_part(first, None, Some(&seen(None, 2))), Some((2, 2)));
+    }
+
+    /// What was seen of a thread is there as the user comes back to it, for the threads seen last.
+    #[test]
+    fn what_was_seen_of_a_thread_outlives_its_pane() {
+        let seen = |parent: Timestamp, newest: u64| Seen {
+            feed: (ChatId("general".into()), Some(parent)),
+            mark: None,
+            newest: (newest, newest * 10),
+        };
+        let newest = |parent| seen_before(&seen(parent, 0).feed).map(|s| s.newest.0);
+        assert_eq!(newest(1), None);
+        keep_seen(&seen(1, 5));
+        keep_seen(&seen(2, 7));
+        keep_seen(&seen(1, 6));
+        assert_eq!((newest(1), newest(2)), (Some(6), Some(7)));
+        for parent in 3..=SEEN_KEPT as Timestamp + 1 {
+            keep_seen(&seen(parent, 1));
+        }
+        assert_eq!((newest(1), newest(2)), (Some(6), None));
     }
 }

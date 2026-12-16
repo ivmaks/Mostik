@@ -201,6 +201,9 @@ pub(super) fn MessageList() -> impl IntoView {
     // The stretch of history open is the one opened for the place left, not a date the user picked:
     // where they scroll in it is kept, for coming back to it the same way.
     let resumed = StoredValue::new(false);
+    // The list has been cut short for a jump (see `lost_place`): it is not where the user is till the jump
+    // scrolls it, or turns out not to (see `settle`).
+    let adrift = StoredValue::new(false);
     // The list goes to the place left as it has it: its message, or the next one if it was deleted.
     // One older than the history loaded again is opened with a page from it on, as for a date.
     let place_of = move |id: &ChatId, spot: (Timestamp, f64)| {
@@ -256,6 +259,7 @@ pub(super) fn MessageList() -> impl IntoView {
             waiting.set_value(false);
             asked.set_value(false);
             resumed.set_value(false);
+            adrift.set_value(false);
             stick.set(true);
             keep.set_value(None);
             opened.set_value(id.clone());
@@ -282,12 +286,31 @@ pub(super) fn MessageList() -> impl IntoView {
             }
         });
     });
+    // Whether a message highlighted in this chat holds the list where it is (see below).
+    // Only a message the list shows holds it: not one the jump shows in the thread pane (a reply,
+    // or the parent of the thread opened for it).
+    let holds_here = Memo::new(move |_| {
+        let id = c.current.get();
+        c.highlight.with(|h| match h {
+            Some((chat, ts)) if *chat == id && !ops::last_jump().1 => {
+                messages.with(|list| list.iter().any(|m| m.ts == *ts))
+            }
+            _ => false,
+        })
+    });
+    // Whether the list has lost the message it keeps in place, with all before its first one: a date, or the
+    // history around a place left, has closed for a jump. Cut short, the list is where the browser has put
+    // it, maybe at its end.
+    let lost_place = move |el: &web_sys::Element| {
+        let kept = keep.try_get_value().flatten();
+        stick.try_get_untracked() == Some(false) && kept.is_some_and(|(ts, _)| row_from(el, ts).is_none())
+    };
     // Where the user is in this chat, for coming back to it: after their scroll and after the list
     // has moved by itself. Not in a stretch of history, which closes when they leave, nor while the
     // place left waits for its message.
     let remember = move |el: &web_sys::Element| {
         let kept_here = stretch.try_get_untracked() == Some(false) || resumed.try_get_value() == Some(true);
-        if kept_here && waiting.try_get_value() == Some(false) {
+        if kept_here && waiting.try_get_value() == Some(false) && adrift.try_get_value() == Some(false) {
             // A list that has come to its end without a scroll of the user's follows it from there on.
             let end = stretch.try_get_untracked() == Some(false) && below(el) < 2;
             if end && stick.try_get_untracked() == Some(false) {
@@ -305,6 +328,15 @@ pub(super) fn MessageList() -> impl IntoView {
             if end {
                 ops::read_end(c);
             }
+        }
+    };
+    // Adrift with no jump to scroll it, the list is where the user is after all.
+    let settle = move || {
+        if let Some(el) = list_ref.try_get_untracked().flatten()
+            && holds_here.try_get_untracked() == Some(false)
+            && adrift.try_update_value(std::mem::take) == Some(true)
+        {
+            remember(&el);
         }
     };
     // The list may be gone by the time it runs (another view opened).
@@ -326,7 +358,13 @@ pub(super) fn MessageList() -> impl IntoView {
         // A scroll whose event has not come yet (a wheel step just now) is the user's: the kept
         // message has moved by it in the view, and that is not to be undone. A step up lets go of
         // the bottom, as in `on_scroll`.
-        let unseen = last_top.try_get_value().flatten().map_or(0, |last| top - last);
+        let mut unseen = last_top.try_get_value().flatten().map_or(0, |last| top - last);
+        // One of a list cut short is the jump's: the list is where that has put it.
+        if unseen != 0 && adrift.try_get_value() == Some(true) {
+            adrift.try_set_value(false);
+            keep.try_set_value(top_row(&el));
+            unseen = 0;
+        }
         let target = if stick.try_get_untracked() == Some(true) && unseen >= 0 {
             el.scroll_height() - el.client_height()
         } else if let Some((ts, offset)) = keep.try_get_value().flatten()
@@ -347,6 +385,15 @@ pub(super) fn MessageList() -> impl IntoView {
         // it at the top, to ask for the next one, down to the start of the chat.
         if stick.try_get_untracked() == Some(false) && keep.try_get_value() == Some(None) {
             keep.try_set_value(top_row(&el));
+        }
+        if lost_place(&el) {
+            // It stays where it is now as older pages come, the message kept before among them.
+            keep.try_set_value(top_row(&el));
+            adrift.try_set_value(true);
+            // After a place asked for, if any, has been gone to.
+            request_animation_frame(move || request_animation_frame(settle));
+        } else if stick.try_get_untracked() == Some(true) {
+            adrift.try_set_value(false);
         }
         remember(&el);
         new.moved.notify();
@@ -480,6 +527,7 @@ pub(super) fn MessageList() -> impl IntoView {
             el.set_scroll_top(el.scroll_top() + shift.round() as i32);
             last_top.try_set_value(Some(el.scroll_top()));
             keep.try_set_value(row_offset(el, row_ts).map(|offset| (row_ts, offset)));
+            adrift.try_set_value(false);
             note_line(el);
         };
         request_animation_frame(move || go(list_ref, ts, 0, done));
@@ -494,6 +542,7 @@ pub(super) fn MessageList() -> impl IntoView {
         resuming.set_value(None);
         waiting.set_value(false);
         resumed.set_value(matches!(place, ListPlace::At(..)));
+        adrift.set_value(false);
         match place {
             ListPlace::At(ts, offset) => {
                 stick.set(false);
@@ -526,6 +575,7 @@ pub(super) fn MessageList() -> impl IntoView {
                     el.set_scroll_top(0);
                     last_top.try_set_value(Some(el.scroll_top()));
                     keep.try_set_value(top_row(&el));
+                    adrift.try_set_value(false);
                     note_line(&el);
                 });
             }
@@ -541,17 +591,6 @@ pub(super) fn MessageList() -> impl IntoView {
     // message already in view, as the latest one from a notification), and with no scroll event
     // nothing set it back, so new messages came in below the view. A list moved meanwhile goes by
     // where it is; a hidden one (the thread pane over the whole window) is left as it was.
-    // Only a message the list shows holds it: not one the jump shows in the thread pane (a reply,
-    // or the parent of the thread opened for it).
-    let holds_here = Memo::new(move |_| {
-        let id = c.current.get();
-        c.highlight.with(|h| match h {
-            Some((chat, ts)) if *chat == id && !ops::last_jump().1 => {
-                messages.with(|list| list.iter().any(|m| m.ts == *ts))
-            }
-            _ => false,
-        })
-    });
     Effect::new(move |held: Option<(ChatId, bool)>| {
         let id = c.current.get();
         c.highlight.track();
@@ -585,9 +624,13 @@ pub(super) fn MessageList() -> impl IntoView {
                     return;
                 }
                 let below = el.scroll_height() - el.scroll_top() - el.client_height();
-                if before.unwrap_or(below < 2) {
+                // The jump had nowhere to scroll the list cut short for it.
+                let unmoved = adrift.try_get_value() == Some(true);
+                if before == Some(true) || (before.is_none() || unmoved) && below < 2 {
                     stick.try_set(true);
                     restore();
+                } else {
+                    settle();
                 }
             });
         }
@@ -809,6 +852,15 @@ pub(super) fn MessageList() -> impl IntoView {
         if (waiting.get_value() || renewing.get_value()) && restoring.get_value() {
             return;
         }
+        // Nor is one cut as a date closes for a jump; the jump's own scroll, or the user's, ends that.
+        if restoring.get_value() && lost_place(&el) {
+            return;
+        }
+        if up || down {
+            adrift.set_value(false);
+        } else if adrift.get_value() {
+            return;
+        }
         // The user scrolls: the place left is not gone back to any more, nor asked for.
         if up || down {
             if resuming.get_value().is_some() {
@@ -895,7 +947,7 @@ pub(super) fn MessageList() -> impl IntoView {
 }
 
 /// Whether the line "New" of `list` is in its view.
-fn line_in_view(list: &web_sys::Element) -> bool {
+pub(super) fn line_in_view(list: &web_sys::Element) -> bool {
     let Ok(Some(line)) = list.query_selector(".new-line") else {
         return false;
     };

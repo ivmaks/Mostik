@@ -55,6 +55,8 @@ thread_local! {
     /// Chats the user has left this session, and how many times: a list of threads asked for before
     /// may have theirs still ([`drop_departed`]).
     static GONE: std::cell::RefCell<std::collections::HashMap<ChatId, u64>> = Default::default();
+    /// The thread not to be read at its bottom for now ([`held`]).
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
     /// The load of each thread's latest page on its way ([`load_latest_replies`]).
     static LATEST: std::cell::RefCell<std::collections::HashMap<Thread, LatestLoad>> = Default::default();
 }
@@ -66,6 +68,14 @@ struct LatestLoad {
     connection: u64,
     opened: Option<(Timestamp, u64)>,
     done: std::rc::Rc<Done>,
+}
+
+/// The open thread whose latest page, after a reconnection, did not reach back to its first unread reply,
+/// as a chat's may not (see `chats::held`).
+struct Held {
+    thread: Thread,
+    /// The user has had the line "New" in view.
+    line_seen: bool,
 }
 
 /// What is known of the followed-thread list ([`load_threads`]).
@@ -791,7 +801,7 @@ pub(super) fn read_shown(c: Ctx) {
             .any(|t| t.parent.chat_id == id && t.parent.ts == parent && t.unread > 0)
     });
     let thread = (id.clone(), parent);
-    if !at_latest(c, &thread) {
+    if !at_latest(c, &thread) || held(c, &thread) {
         return;
     }
     let opened = to_read_now(c, &thread);
@@ -807,6 +817,91 @@ pub(super) fn read_shown_end(c: Ctx) {
     if thread.is_some_and(|thread| super::nav::thread_at_bottom(&thread.0, thread.1)) {
         read_shown(c);
     }
+}
+
+/// Whether thread `thread` is not to be read at its bottom: a reconnection skipped replies of it, and the
+/// user has not had the line "New" in view yet, or the latest replies loaded do not reach back to it.
+fn held(c: Ctx, thread: &Thread) -> bool {
+    let Some(line_seen) = HELD.with_borrow(|h| h.as_ref().filter(|h| h.thread == *thread).map(|h| h.line_seen)) else {
+        return false;
+    };
+    // Read up to the latest meanwhile (by the user's own reply, on another device), or not followed.
+    let caught_up = c.threads.with_untracked(|list| {
+        list.iter()
+            .find(|t| t.parent.chat_id == thread.0 && t.parent.ts == thread.1)
+            .is_none_or(|t| t.seen_seq.is_some_and(|seen| seen >= t.last_seq))
+    });
+    // Older pages may load by themselves below the user at the bottom: they have not seen them.
+    let holds = !caught_up && (misses_unread(c, thread) || !line_seen && has_unread(c, thread));
+    if !holds {
+        HELD.with_borrow_mut(|h| *h = None);
+    }
+    holds
+}
+
+/// How far the user has read followed thread `thread`: the number and the time of the last reply read.
+/// `None` when that is not known, with nothing counted unread.
+fn read_up_to(c: Ctx, (chat, parent): &Thread) -> Option<(u64, Timestamp)> {
+    c.threads.with_untracked(|list| {
+        let t = list
+            .iter()
+            .find(|t| t.parent.chat_id == *chat && t.parent.ts == *parent)?;
+        // One followed since it got its first reply, or a mention: nothing of it is read.
+        let seen = t.seen_seq.or((t.unread > 0).then_some(0))?;
+        Some((seen, t.seen_ts))
+    })
+}
+
+/// Whether the latest replies loaded of thread `thread`, with none missing between them, start further on
+/// than the first one the user has not read.
+fn misses_unread(c: Ctx, thread: &Thread) -> bool {
+    let Some((seen, seen_ts)) = read_up_to(c, thread) else {
+        return false;
+    };
+    let from = c
+        .thread_pages
+        .with_untracked(|all| all.get(thread).and_then(ThreadPages::latest_from));
+    let Some(from) = from else { return true };
+    let oldest = || {
+        c.snap.with_untracked(|s| {
+            s.messages
+                .iter()
+                .filter(|m| m.chat_id == thread.0 && m.thread_parent == Some(thread.1))
+                .filter(|m| m.seq_no > 0 && m.ts >= from)
+                .map(|m| m.seq_no)
+                .min()
+        })
+    };
+    // From 0 they start with the thread.
+    from > seen_ts && oldest().is_none_or(|oldest| oldest > seen.saturating_add(1))
+}
+
+/// Whether a reply of others after the last one read is among those loaded of thread `thread`.
+fn has_unread(c: Ctx, thread: &Thread) -> bool {
+    let seen = read_up_to(c, thread).map_or(0, |(seen, _)| seen);
+    c.snap.with_untracked(|s| {
+        s.messages
+            .iter()
+            .any(|m| m.chat_id == thread.0 && m.thread_parent == Some(thread.1) && m.author != s.me && m.seq_no > seen)
+    })
+}
+
+/// The user has the line "New" of the thread of message `parent` of chat `chat` in view: what comes after it
+/// is theirs to read as they get to the bottom ([`held`]).
+pub fn saw_first_new_reply(chat: &ChatId, parent: Timestamp) {
+    HELD.with_borrow_mut(|h| {
+        if let Some(held) = h.as_mut().filter(|h| h.thread.0 == *chat && h.thread.1 == parent) {
+            held.line_seen = true;
+        }
+    });
+}
+
+/// Whether the user follows the thread of message `parent` of chat `chat`, as far as known: without the list
+/// of those followed it may well be one.
+pub fn follows_thread(c: Ctx, chat: &ChatId, parent: Timestamp) -> bool {
+    LIST.get() != Listed::Known
+        || c.threads
+            .with_untracked(|list| list.iter().any(|t| t.parent.chat_id == *chat && t.parent.ts == parent))
 }
 
 /// Whether the right pane shows the thread of message `parent` of chat `id`.
@@ -1117,6 +1212,18 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, opened:
     let seen = in_sight() && super::nav::thread_at_bottom(&id, parent);
     let on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
     let read = reads_latest(opened.is_some(), on_open, seen);
+    // Loaded after a reconnection, the page may not reach back to the first reply unread: what is between
+    // was never shown. One the user opens shows its first new reply, unless more came while it opened.
+    let known = opened.is_some_and(|known| !came_since(known, last_reply(c, &thread)));
+    if is_open(c, &thread) {
+        let gap = !known && misses_unread(c, &thread);
+        HELD.with_borrow_mut(|h| {
+            *h = gap.then(|| Held {
+                thread: thread.clone(),
+                line_seen: false,
+            })
+        });
+    }
     // Opened by the user, it is read once they get to its last reply, whatever the setting ([`TO_READ`]);
     // not for replies come while it opened, which they may not have got to.
     match opened {
@@ -1128,7 +1235,7 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, opened:
     }
     // Not while the pane is on its way to a place (the first new reply, after a failed page): where it
     // was says nothing of what the user will see; it is read once it is there and at the bottom.
-    if !(unread && latest && shows(c, &id, parent)) || awaited(&thread).is_some() {
+    if !(unread && latest && shows(c, &id, parent)) || awaited(&thread).is_some() || held(c, &thread) {
         return;
     }
     if read {
@@ -1366,6 +1473,8 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
     // In sight at the bottom, whatever the setting: that only says whether Telemost hears of it.
     let at_end = super::nav::thread_at_end(&m.chat_id, parent);
     let open = there && at_end && shows(c, &m.chat_id, parent) && in_sight();
+    // Seen as well, but what a reconnection skipped before it is not.
+    let held = held(c, &key);
     let mut read_now = false;
     c.threads.update(|list| {
         let at = list
@@ -1402,13 +1511,13 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
             _ => return,
         };
         let t = &mut list[at];
-        read_now = !mine && open && (t.unread > 0 || m.seq_no > 0);
-        if open && !mine && !read_on_open && t.unread > 0 {
+        read_now = !mine && open && !held && (t.unread > 0 || m.seq_no > 0);
+        if open && !mine && (!read_on_open || held) && t.unread > 0 {
             // Seen, so not counted; but the replies before it the user has not seen stay unread.
             (t.last_ts, t.last_seq) = (t.last_ts.max(m.ts), t.last_seq.max(m.seq_no));
             note_uncounted(&key, m.seq_no);
         } else {
-            t.receive_reply(m, mine || open);
+            t.receive_reply(m, mine || open && !held);
         }
         list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
     });
@@ -1800,6 +1909,132 @@ mod tests {
         late(&left);
         assert_eq!(waiting(), Some(10));
         TO_READ.set(None);
+    }
+
+    /// Thread 10 open at its bottom with replies up to 10 read and `unread` after them.
+    fn open_unread(unread: u32) -> (Ctx, Thread) {
+        let c = crate::ops::test_ctx();
+        let key: Thread = (ChatId("c".into()), 10);
+        c.snap.update(|s| {
+            s.me = UserId("me".into());
+            s.messages = vec![thread(10).parent];
+        });
+        let last = 10 + u64::from(unread);
+        c.threads.set(vec![FollowedThread {
+            unread,
+            last_ts: last as Timestamp * 100,
+            last_seq: last,
+            seen_seq: Some(10),
+            seen_ts: 1000,
+            ..thread(10)
+        }]);
+        c.current.set(key.0.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(10)]);
+        super::super::nav::keep_thread_spot(&key.0, 10, Spot::Bottom);
+        c.thread_pages.update(|all| _ = all.entry(key.clone()).or_default());
+        HELD.set(None);
+        (c, key)
+    }
+
+    fn replies_page(seqs: std::ops::RangeInclusive<u64>, more: bool) -> HistoryPage {
+        let messages: Vec<_> = seqs.map(|n| reply_of(n as Timestamp * 100, n, "anna")).collect();
+        HistoryPage {
+            oldest: messages.first().map(|m| m.ts),
+            newest: messages.last().map(|m| m.ts),
+            messages,
+            users: vec![],
+            more,
+            peer_seen: 0,
+            replies: None,
+        }
+    }
+
+    fn latest_in(c: Ctx, key: &Thread, page: HistoryPage, opened: Option<(Timestamp, u64)>) {
+        take_latest(c, key.clone(), &Asked::new(c, key, Page::Latest), page, opened);
+    }
+
+    fn unread_of(c: Ctx) -> (u32, Option<u64>) {
+        c.threads.with_untracked(|l| (l[0].unread, l[0].seen_seq))
+    }
+
+    /// After a reconnection that skipped replies, the open thread is read at its bottom only once the user has
+    /// had the line "New" in view with no reply missing after it; not for one that comes meanwhile either.
+    #[test]
+    fn a_thread_a_reconnection_skipped_replies_of_is_held_till_the_user_has_been_to_them() {
+        let (c, key) = open_unread(90);
+        latest_in(c, &key, replies_page(51..=100, true), None);
+        read_shown_end(c);
+        assert_eq!(unread_of(c), (90, Some(10)));
+        // Seen at the bottom, so not counted; those skipped stay unread.
+        track_thread(c, &reply_of(10_100, 101, "anna"), 10);
+        assert_eq!(unread_of(c), (90, Some(10)));
+        // The line in view in an older stretch: the latest replies do not reach back to it yet.
+        saw_first_new_reply(&key.0, 10);
+        read_shown_end(c);
+        assert_eq!(unread_of(c), (90, Some(10)));
+
+        // Older replies come by themselves below the user at the bottom: not seen yet.
+        let (c, key) = open_unread(90);
+        latest_in(c, &key, replies_page(51..=100, true), None);
+        let before = Page::Before(5100);
+        take_page(c, &key, &Asked::new(c, &key, before), replies_page(5..=50, true));
+        read_shown_end(c);
+        assert_eq!(unread_of(c), (90, Some(10)));
+        saw_first_new_reply(&key.0, 10);
+        read_shown_end(c);
+        assert_eq!(unread_of(c), (0, Some(100)));
+        assert!(HELD.with_borrow(Option::is_none));
+    }
+
+    /// The followed-thread list may come after the page: the thread is held by what the page has, and a reply
+    /// that comes before the list does not have it read.
+    #[test]
+    fn a_thread_is_held_before_the_list_counts_what_was_skipped() {
+        let (c, key) = open_unread(0);
+        latest_in(c, &key, replies_page(51..=100, true), None);
+        track_thread(c, &reply_of(10_100, 101, "anna"), 10);
+        assert_eq!(unread_of(c).1, Some(10));
+        assert!(held(c, &key));
+        // The user's own reply reads the thread, as Telemost does.
+        track_thread(c, &reply_of(10_200, 102, "me"), 10);
+        assert_eq!(unread_of(c), (0, Some(102)));
+        assert!(!held(c, &key));
+    }
+
+    /// A page that reaches back to the last reply read, or of a thread the user has just opened, is read at
+    /// the bottom as before; so is one whose skipped replies are all gone.
+    #[test]
+    fn a_thread_with_no_reply_skipped_is_read_at_its_bottom() {
+        let (c, key) = open_unread(20);
+        latest_in(c, &key, replies_page(11..=30, true), None);
+        assert_eq!(unread_of(c), (0, Some(30)));
+
+        let (c, key) = open_unread(90);
+        latest_in(c, &key, replies_page(51..=100, true), Some((10_000, 100)));
+        assert_eq!(unread_of(c), (0, Some(100)));
+
+        // Not when more came since it was opened.
+        let (c, key) = open_unread(90);
+        latest_in(c, &key, replies_page(51..=100, true), Some((1000, 10)));
+        assert_eq!(unread_of(c), (90, Some(10)));
+
+        // Deleted records alone, then the replies read: nothing is left to see.
+        let (c, key) = open_unread(50);
+        let gone = HistoryPage {
+            oldest: Some(1100),
+            newest: Some(6000),
+            ..replies_page(std::ops::RangeInclusive::new(1, 0), true)
+        };
+        latest_in(c, &key, gone, None);
+        assert_eq!(unread_of(c), (50, Some(10)));
+        take_page(
+            c,
+            &key,
+            &Asked::new(c, &key, Page::Before(1100)),
+            replies_page(1..=10, false),
+        );
+        read_shown_end(c);
+        assert_eq!(unread_of(c).0, 0);
     }
 
     /// Telemost's count taken with the list takes in a reply seen as it came: deleted later, it leaves the
