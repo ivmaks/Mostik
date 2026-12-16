@@ -654,10 +654,15 @@ mod tests {
                 start.send(()).unwrap();
                 std::future::pending::<(Ended, ())>().await
             });
-            tokio::select! {
-                result = started => result.expect("the request starts before cancellation"),
-                result = request => panic!("the request ended before cancellation: {result:?}"),
-            }
+            let wait = async {
+                tokio::select! {
+                    result = started => result.expect("the request starts before cancellation"),
+                    result = request => panic!("the request ended before cancellation: {result:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), wait)
+                .await
+                .expect("the request starts in time");
         }
         assert!(next.info(&dir).closed_until_ms.is_some());
         assert!(
