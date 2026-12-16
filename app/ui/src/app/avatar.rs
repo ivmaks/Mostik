@@ -363,6 +363,7 @@ mod tests {
     #[test]
     fn status_tip_shows_text() {
         let st = |emoji: &str, text: &str, in_meeting| CustomStatus {
+            until: None,
             emoji: emoji.into(),
             text: text.into(),
             in_meeting,

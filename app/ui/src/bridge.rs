@@ -547,14 +547,20 @@ pub async fn search_messages(
     chat_ids: Vec<String>,
     org: Option<u64>,
     filter: SearchFilter,
-) -> Result<FoundMessages, String> {
+) -> FoundMessages {
     let args = cmd::MessageSearchArgs {
         query: query.into(),
         chat_ids: chat_ids.into_iter().map(ChatId).collect(),
         org,
         filter,
     };
-    call::<cmd::SearchMessages>(args).await
+    // A failed command and a failed search in just one chat both leave an incomplete result.
+    call::<cmd::SearchMessages>(args)
+        .await
+        .unwrap_or_else(|e| FoundMessages {
+            error: Some(e),
+            ..Default::default()
+        })
 }
 
 pub async fn set_notify_level(chat_id: &str, level: mostik_core::NotifyLevel) -> Result<(), String> {

@@ -1124,6 +1124,7 @@ pub(super) fn Feed(messages: Memo<Vec<Message>>, #[prop(optional)] in_thread: bo
         }
         .into_any();
     }
+    let today = Memo::new(move |_| time::day_key((c.now.get() * 1000.0) as Timestamp));
     let day_keys = Memo::new(move |_| {
         days.with(|d| {
             d.iter()
@@ -1145,7 +1146,7 @@ pub(super) fn Feed(messages: Memo<Vec<Message>>, #[prop(optional)] in_thread: bo
                 };
                 view! {
                     <div class="day-group">
-                        <DayDivider ts=first/>
+                        <DayDivider ts=first today=today/>
                         <For each=keys key=|k| k.clone() children=line/>
                     </div>
                 }
@@ -1354,9 +1355,17 @@ fn SystemRow(msg: Message) -> impl IntoView {
     .into_any()
 }
 
+/// A feed divider or DM row can stay mounted across midnight. Only its label follows the calendar.
+pub(super) fn calendar_label(today: Memo<(u32, u32, u32)>, format: impl Fn() -> String) -> impl Fn() -> String {
+    move || {
+        let _ = today.get();
+        format()
+    }
+}
+
 /// The line of a day in the feed. Its pill opens "Jump to…", as in Slack (see `dates.rs`).
 #[component]
-fn DayDivider(ts: Timestamp) -> impl IntoView {
+fn DayDivider(ts: Timestamp, today: Memo<(u32, u32, u32)>) -> impl IntoView {
     let c = ctx();
     let open = move || {
         c.ctx_menu
@@ -1373,7 +1382,7 @@ fn DayDivider(ts: Timestamp) -> impl IntoView {
                         open_menu_below_center(c, &e, CtxTarget::DayJump(ts));
                     }
                 }>
-                <span>{time::day_label(ts)}</span>
+                <span>{calendar_label(today, move || time::day_label(ts))}</span>
                 <Icon icon=I::ChevronDown size=14/>
             </button>
         </div>
@@ -1383,6 +1392,27 @@ fn DayDivider(ts: Timestamp) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mounted_divider_updates_when_the_day_changes() {
+        Owner::new().with(|| {
+            let day = RwSignal::new(1);
+            let today = Memo::new(move |_| (2026, 11, day.get()));
+            // The browser formatter reads the date outside Leptos.
+            let label = calendar_label(today, move || {
+                if day.get_untracked() == 1 {
+                    tr().today
+                } else {
+                    tr().yesterday
+                }
+                .to_owned()
+            });
+            let shown = Memo::new(move |_| label());
+            assert_eq!(shown.get(), tr().today);
+            day.set(2);
+            assert_eq!(shown.get(), tr().yesterday);
+        });
+    }
 
     fn m(ts: Timestamp) -> Message {
         Message {

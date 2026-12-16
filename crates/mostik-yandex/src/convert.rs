@@ -974,7 +974,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
         return Some(LiveEvent::Online { user: from? });
     }
     if let Some(us) = cm.get("UserStatus") {
-        let (availability, status) = user_status(us);
+        let (availability, status) = user_status(us, sm, crate::clock::now_mcs())?;
         return Some(LiveEvent::Status(PresenceInfo {
             user: from?,
             online: None,
@@ -1286,18 +1286,32 @@ pub fn snapshot(me: User, organization: String, mut data: HistoryData) -> Snapsh
 }
 
 /// `UserStatus` → availability and custom status (emoji and text).
-fn user_status(v: &Value) -> (Availability, Option<CustomStatus>) {
+fn user_status(v: &Value, message: &Value, now: Timestamp) -> Option<(Availability, Option<CustomStatus>)> {
     let availability = Availability::from_code(n(v, &["Availability"]).unwrap_or(0));
+    // A subscription can replay an old message. Duration starts at the server timestamp.
+    let mut until = n(v, &["Duration"]).filter(|&d| d > 0).and_then(|d| {
+        let sent = n(message, &["ServerMessageInfo", "Timestamp"])?;
+        sent.checked_add(d.checked_mul(1_000_000)?)
+            .filter(|&t| t <= MAX_SAFE_INTEGER)
+    });
+    if availability == Availability::DoNotDisturb {
+        if until.is_some_and(|t| t <= now) {
+            return None;
+        }
+        // This duration belongs to the pause. The status's own deadline is unknown.
+        until = None;
+    }
     let status = v.get("CustomStatus").and_then(|c| {
         let emoji = s(c, &["Emoji"]).unwrap_or_default().to_owned();
         let text = s(c, &["Text"]).unwrap_or_default().to_owned();
         (!emoji.is_empty() || !text.is_empty()).then_some(CustomStatus {
+            until,
             emoji,
             text,
             in_meeting: is_meeting_status(v),
         })
     });
-    (availability, status)
+    Some((availability, status))
 }
 
 /// Whether a `UserStatus` is the "In meeting" status that Telemost itself sets for the time of a
@@ -1322,13 +1336,15 @@ pub fn own_user_status<'a>(v: &'a Value, me: &UserId) -> Option<&'a Value> {
 
 /// Statuses from the `subscribe` response with `MessageBodyTypes: [26]`.
 pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
+    let now = n(v, &["CurrentTime"]).unwrap_or_else(crate::clock::now_mcs);
     v.get("LastMessages")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let user = UserId(s(m, &["ServerMessageInfo", "From", "Guid"])?.to_owned());
-            let (availability, status) = user_status(m.pointer("/ClientMessage/UserStatus").unwrap_or(&Value::Null));
+            let (availability, status) =
+                user_status(m.pointer("/ClientMessage/UserStatus").unwrap_or(&Value::Null), m, now)?;
             Some(PresenceInfo {
                 user,
                 online: None,
@@ -2197,10 +2213,19 @@ mod tests {
 
     #[test]
     fn meeting_status_is_marked() {
-        let (_, st) =
-            user_status(&json!({"CustomStatus": {"Emoji": "📞", "Text": "На встрече", "IconName": "telemost"}}));
+        let (_, st) = user_status(
+            &json!({"CustomStatus": {"Emoji": "📞", "Text": "На встрече", "IconName": "telemost"}}),
+            &Value::Null,
+            0,
+        )
+        .unwrap();
         assert!(st.unwrap().in_meeting);
-        let (_, st) = user_status(&json!({"CustomStatus": {"Emoji": "🏖", "Text": "Vacation"}}));
+        let (_, st) = user_status(
+            &json!({"CustomStatus": {"Emoji": "🏖", "Text": "Vacation"}}),
+            &Value::Null,
+            0,
+        )
+        .unwrap();
         assert!(!st.unwrap().in_meeting);
     }
 
@@ -3058,6 +3083,49 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_replayed_pause_expires_even_without_a_custom_status() {
+        let mut msg = json!({"ClientMessage": {"UserStatus": {
+            "Availability": 3, "Duration": 60, "CustomStatus": {"Text": "Vacation"}
+        }}, "ServerMessageInfo": {"From": {"Guid": "me"}, "Timestamp": 100_000_000}});
+        let poll =
+            |msg: &Value, now: Timestamp| statuses_from_subscribe(&json!({"CurrentTime": now, "LastMessages": [msg]}));
+        let active = poll(&msg, 159_999_999);
+        assert_eq!(active[0].availability, Availability::DoNotDisturb);
+        assert_eq!(active[0].status.as_ref().unwrap().until, None);
+        assert!(poll(&msg, 160_000_000).is_empty());
+        assert_eq!(from_push(&msg, None), None);
+        msg["ClientMessage"]["UserStatus"]
+            .as_object_mut()
+            .unwrap()
+            .remove("CustomStatus");
+        assert!(poll(&msg, 160_000_000).is_empty());
+        msg["ClientMessage"]["UserStatus"]["Duration"] = json!(0);
+        assert_eq!(poll(&msg, 160_000_000)[0].availability, Availability::DoNotDisturb);
+    }
+
+    #[test]
+    fn timed_status_has_the_same_deadline_on_push_and_subscription() {
+        let mut msg = json!({"ClientMessage": {"UserStatus": {"Duration": 60, "CustomStatus": {"Text": "Lunch"}}},
+            "ServerMessageInfo": {"From": {"Guid": "me"}, "Timestamp": 100_000_000}});
+        let Some(LiveEvent::Status(p)) = from_push(&msg, None) else {
+            panic!()
+        };
+        assert_eq!(p.status.unwrap().until, Some(160_000_000));
+        let deadline = |m: &Value| {
+            statuses_from_subscribe(&json!({"LastMessages": [m]}))[0]
+                .status
+                .as_ref()
+                .unwrap()
+                .until
+        };
+        assert_eq!(deadline(&msg), Some(160_000_000));
+        msg["ClientMessage"]["UserStatus"]["Duration"] = json!(0);
+        assert_eq!(deadline(&msg), None);
+        msg["ClientMessage"]["UserStatus"]["Duration"] = json!(MAX_SAFE_INTEGER);
+        assert_eq!(deadline(&msg), None);
     }
 
     /// A `StateSync` push the way the JSON one carries it: `Data` in base64.

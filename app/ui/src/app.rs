@@ -166,6 +166,7 @@ pub fn App() -> impl IntoView {
         status_dialog: RwSignal::new(false),
         pending_files: RwSignal::new(std::collections::HashMap::new()),
         sending: RwSignal::new(HashSet::new()),
+        running_commands: RwSignal::new(HashSet::new()),
         outbox: RwSignal::new(drafts::load_outbox()),
         new_message: RwSignal::new(false),
         creating_channel: RwSignal::new(None),

@@ -1,7 +1,7 @@
 //! The thread pane and the pages in place of a chat: direct messages, mentions, threads, drafts and
 //! sent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use leptos::ev;
 use leptos::prelude::*;
@@ -16,7 +16,7 @@ use crate::{bridge, ops, time};
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, place_title, status_badge};
 use super::composer::Composer;
 use super::drafts::{self, DraftKey};
-use super::feed::{Feed, NEAR_TOP, call_title, chat_note_text, first_row_from, row_offset, top_row};
+use super::feed::{Feed, NEAR_TOP, calendar_label, call_title, chat_note_text, first_row_from, row_offset, top_row};
 use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
@@ -435,52 +435,75 @@ fn to_bottom(pane: NodeRef<leptos::html::Div>, still: impl Fn() -> bool + 'stati
     });
 }
 
+#[derive(Clone, PartialEq)]
+struct DmRow {
+    chat: Chat,
+    title: String,
+    face: Option<User>,
+    last: Option<Timestamp>,
+    preview: String,
+}
+
+fn dm_rows(s: &Snapshot) -> Vec<DmRow> {
+    let mut latest: HashMap<&ChatId, &Message> = HashMap::new();
+    for m in s.messages.iter().filter(|m| m.thread_parent.is_none()) {
+        let last = latest.entry(&m.chat_id).or_insert(m);
+        if m.ts >= last.ts {
+            *last = m;
+        }
+    }
+    let mut rows: Vec<_> = s
+        .chats
+        .iter()
+        .filter(|ch| matches!(ch.kind, ChatKind::Direct { .. } | ChatKind::Notes))
+        .map(|ch| {
+            let last = latest.get(&ch.id).copied();
+            DmRow {
+                chat: ch.clone(),
+                title: display_title(s, ch),
+                face: super::avatar::chat_person(s, ch).map(super::avatar::face),
+                last: last.map(|m| m.ts),
+                preview: last.map(|m| dm_preview(s, ch, m)).unwrap_or_default(),
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.last.unwrap_or(r.chat.last_ts)));
+    rows
+}
+
+fn dm_preview(s: &Snapshot, ch: &Chat, m: &Message) -> String {
+    if let Some(note) = &m.call {
+        let end = matches!(note, CallNote::Ended { .. }).then_some(m);
+        return format!("📞 {}", call_title(note, end, &s.me).0);
+    }
+    if let Some(text) = chat_note_text(s, m) {
+        let who = s.user(&m.author).map(|u| u.display_name.as_str()).unwrap_or_default();
+        return format!("{who} {text}");
+    }
+    let text = message_preview(s, m);
+    if m.author == s.me && ch.kind != ChatKind::Notes {
+        format!("{}: {text}", tr().you_label)
+    } else {
+        text
+    }
+}
+
 /// The "DMs" view in the rail: all direct conversations with their last message, like DMs in Slack.
 #[component]
 pub(super) fn DmList() -> impl IntoView {
     let c = ctx();
-    let rows = Memo::new(move |_| {
-        c.snap.with(|s| {
-            let mut list: Vec<(Chat, String, Option<User>, Option<Message>)> = s
-                .chats
-                .iter()
-                .filter(|ch| matches!(ch.kind, ChatKind::Direct { .. } | ChatKind::Notes))
-                .map(|ch| {
-                    let last = s
-                        .messages
-                        .iter()
-                        .filter(|m| m.chat_id == ch.id && m.thread_parent.is_none())
-                        .max_by_key(|m| m.ts)
-                        .cloned();
-                    (ch.clone(), display_title(s, ch), chat_face(s, ch), last)
-                })
-                .collect();
-            list.sort_by_key(|(ch, _, _, last)| std::cmp::Reverse(last.as_ref().map_or(ch.last_ts, |m| m.ts)));
-            list
-        })
-    });
+    let rows = Memo::new(move |_| c.snap.with(dm_rows));
+    let today = Memo::new(move |_| time::day_key((c.now.get() * 1000.0) as Timestamp));
     view! {
         <div class="dm-list">
             <div class="dm-list-title">{tr().sec_dms}</div>
-            {move || rows.get().into_iter().map(|(ch, title, face, last)| {
+            {move || rows.get().into_iter().map(|row| {
+                let DmRow { chat: ch, title, face, preview, last } = row;
                 let status = face.as_ref().and_then(status_badge);
                 let id = ch.id.clone();
                 let ctx_id = ch.id.clone();
                 let selected = c.current.with(|cur| cur == &id);
-                let me = c.snap.with(|s| s.me.clone());
-                let preview = last.as_ref().map(|m| {
-                    if let Some(note) = &m.call {
-                        let end = matches!(note, CallNote::Ended { .. }).then_some(m);
-                        return format!("📞 {}", call_title(note, end, &me).0);
-                    }
-                    if let Some(text) = c.snap.with(|s| chat_note_text(s, m)) {
-                        let who = c.snap.with(|s| s.user(&m.author).map(|u| u.display_name.clone())).unwrap_or_default();
-                        return format!("{who} {text}");
-                    }
-                    let text = c.snap.with(|s| message_preview(s, m));
-                    if m.author == me && ch.kind != ChatKind::Notes { format!("{}: {text}", tr().you_label) } else { text }
-                }).unwrap_or_default();
-                let when = last.as_ref().map(|m| time::short_date(m.ts)).unwrap_or_default();
+                let when = calendar_label(today, move || last.map(time::short_date).unwrap_or_default());
                 let unread = ch.shows_unread();
                 view! {
                     <button class=format!("dm-row{}{}", if selected { " selected" } else { "" }, if unread { " unread" } else { "" })
@@ -517,6 +540,18 @@ enum ActivityTab {
     Reactions,
 }
 
+fn activity_empty(tab: ActivityTab, loading: bool, error: Option<&str>) -> String {
+    if loading {
+        return tr().searching.to_owned();
+    }
+    if matches!(tab, ActivityTab::All | ActivityTab::Mentions)
+        && let Some(e) = error
+    {
+        return format!("{}: {}", tr().err_search_mentions, ops::in_own_words(e));
+    }
+    tr().act_empty.to_owned()
+}
+
 /// An event of the "Mentions" feed: a mention, a thread reply or reactions to your message.
 #[derive(Clone, PartialEq)]
 enum ActivityKind {
@@ -533,6 +568,7 @@ pub(super) fn ActivityList() -> impl IntoView {
     let tab = RwSignal::new(ActivityTab::All);
     let found: RwSignal<Vec<Message>> = RwSignal::new(vec![]);
     let loading = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
     // In the app also search for mentions by name: across the current organization, again when
     // another one is picked, or in recent chats without one.
     if c.live {
@@ -551,6 +587,7 @@ pub(super) fn ActivityList() -> impl IntoView {
             let n = seq.get_untracked() + 1;
             seq.set(n);
             found.set(vec![]);
+            error.set(None);
             if name.is_empty() {
                 return;
             }
@@ -566,12 +603,13 @@ pub(super) fn ActivityList() -> impl IntoView {
             });
             let name = name.clone();
             spawn_local(async move {
-                let found_now = bridge::search_messages(&name, chats, org, Default::default()).await;
+                let f = bridge::search_messages(&name, chats, org, Default::default()).await;
                 // Another organization picked meanwhile: its own search answers.
                 if seq.try_get_untracked() != Some(n) {
                     return;
                 }
-                if let Ok(f) = found_now {
+                error.set(f.error);
+                if !f.users.is_empty() {
                     c.snap.update(|s| {
                         for u in f.users {
                             if s.user(&u.id).is_none() {
@@ -579,9 +617,9 @@ pub(super) fn ActivityList() -> impl IntoView {
                             }
                         }
                     });
-                    found.try_set(f.messages);
                 }
-                loading.try_set(false);
+                found.set(f.messages);
+                loading.set(false);
             });
         });
     }
@@ -655,7 +693,7 @@ pub(super) fn ActivityList() -> impl IntoView {
                 if list.is_empty() {
                     return view! {
                         <div class="empty-state small">
-                            {move || if loading.get() { tr().searching } else { tr().act_empty }}
+                            {move || error.with(|e| activity_empty(t, loading.get(), e.as_deref()))}
                         </div>
                     }.into_any();
                 }
@@ -915,6 +953,73 @@ pub(super) fn DraftsView() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dm_rows_use_the_latest_top_level_message_and_fall_back_to_chat_time() {
+        let mut s = mostik_core::mock::demo(0);
+        let msg = |id: &str, ts, text: &str, thread_parent| Message {
+            chat_id: ChatId(id.into()),
+            ts,
+            author: s.me.clone(),
+            text: text.into(),
+            thread_parent,
+            call: None,
+            system: None,
+            ..s.messages[0].clone()
+        };
+        s.messages = vec![
+            msg("dm-anna", 30, "latest", None),
+            msg("notes", 10, "note", None),
+            msg("dm-anna", 20, "older", None),
+            msg("notes", 40, "reply", Some(10)),
+        ];
+        s.chats.iter_mut().find(|c| c.id.0 == "dm-boris").unwrap().last_ts = 25;
+        let rows = dm_rows(&s);
+        assert_eq!(
+            rows.iter().map(|r| r.chat.id.0.as_str()).collect::<Vec<_>>(),
+            ["dm-anna", "dm-boris", "notes"]
+        );
+        assert_eq!(rows[0].preview, format!("{}: latest", tr().you_label));
+        assert_eq!(rows[1].last, None);
+        assert!(rows[1].preview.is_empty());
+        assert_eq!(rows[2].preview, "note");
+        // Avatar tracks presence itself, so the list need not redraw for a heartbeat.
+        s.users.iter_mut().find(|u| u.id.0 == "anna").unwrap().presence = Presence::Offline;
+        assert!(rows == dm_rows(&s));
+    }
+
+    #[test]
+    fn dm_time_updates_at_midnight_without_a_new_message() {
+        Owner::new().with(|| {
+            let day = RwSignal::new(1);
+            let today = Memo::new(move |_| (2026, 11, day.get()));
+            let when = calendar_label(today, move || {
+                if day.get_untracked() == 1 {
+                    "14:32"
+                } else {
+                    tr().yesterday
+                }
+                .to_owned()
+            });
+            let shown = Memo::new(move |_| when());
+            assert_eq!(shown.get(), "14:32");
+            day.set(2);
+            assert_eq!(shown.get(), tr().yesterday);
+        });
+    }
+
+    #[test]
+    fn a_failed_mention_search_is_not_an_empty_activity_feed() {
+        for tab in [ActivityTab::All, ActivityTab::Mentions] {
+            assert!(activity_empty(tab, false, Some("offline")).contains("offline"));
+            assert_eq!(activity_empty(tab, true, None), tr().searching);
+            assert_eq!(activity_empty(tab, false, None), tr().act_empty);
+        }
+        assert_eq!(
+            activity_empty(ActivityTab::Threads, false, Some("offline")),
+            tr().act_empty
+        );
+    }
 
     /// Older replies come under the message the thread is under: the first reply in view stays where
     /// it is, not that message, unless it fills the view.

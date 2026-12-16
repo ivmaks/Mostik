@@ -126,6 +126,9 @@ impl Pause {
 /// Custom status: an emoji and a short text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomStatus {
+    /// When Telemost clears the status (µs), if timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
     pub emoji: String,
     pub text: String,
     /// Telemost's own "In meeting" status for the time of a call, shown as a call icon

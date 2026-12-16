@@ -75,10 +75,13 @@ pub struct Reacted {
 }
 
 /// Server-side message search result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundMessages {
     pub messages: Vec<Message>,
     pub users: Vec<User>,
+    /// A failed search in one or more chats. Results from other chats are still useful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A direct chat `open_dm` opened and the person it is with, as the directory knows them: a new
@@ -428,6 +431,7 @@ mod tests {
         );
         pinned(
             FoundMessages {
+                error: None,
                 messages: vec![],
                 users: vec![ann()],
             },

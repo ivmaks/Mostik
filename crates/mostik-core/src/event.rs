@@ -337,6 +337,7 @@ mod tests {
                 online: Some(true),
                 availability: Availability::DoNotDisturb,
                 status: Some(CustomStatus {
+                    until: None,
                     emoji: "🌴".into(),
                     text: "Vacation".into(),
                     in_meeting: false,

@@ -122,6 +122,8 @@ pub struct Ctx {
     pub pending_files: RwSignal<std::collections::HashMap<Place, Vec<bridge::PendingFile>>>,
     /// One worker sends the text parts of each field in order, across composer rebuilds.
     pub sending: RwSignal<HashSet<super::drafts::DraftKey>>,
+    /// Plugin commands still running, even if their composer has been rebuilt.
+    pub running_commands: RwSignal<HashSet<super::drafts::DraftKey>>,
     /// Pending messages and failed sends, shown in the feed until they are sent.
     pub outbox: RwSignal<Vec<crate::ops::Outgoing>>,
     pub new_message: RwSignal<bool>,

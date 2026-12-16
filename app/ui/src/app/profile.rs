@@ -23,8 +23,7 @@ pub(super) fn MeMenu() -> impl IntoView {
     let close = move || c.me_menu.set(false);
     let set = move |availability: Availability, duration: Option<u64>| {
         close();
-        let status = me.get_untracked().and_then(|u| u.status);
-        ops::set_status(c, availability, status, duration);
+        ops::set_status(c, ops::StatusChange::Availability(availability, duration));
     };
     // Paused here or on another device; an ended pause is cleared every second.
     let paused = Memo::new(move |_| c.snap.with(|s| s.paused));
@@ -185,9 +184,7 @@ fn remember_status(list: &mut Vec<RecentStatus>, status: RecentStatus) {
 pub(super) fn StatusDialog() -> impl IntoView {
     let c = ctx();
     let current = c.snap.with_untracked(|s| s.user(&s.me).and_then(|u| u.status.clone()));
-    let availability = c
-        .snap
-        .with_untracked(|s| s.user(&s.me).map(|u| u.availability).unwrap_or_default());
+    let paused = Memo::new(move |_| c.snap.with(|s| s.paused.is_some()));
     let emoji = RwSignal::new(current.as_ref().map(|s| s.emoji.clone()).unwrap_or_default());
     let text = RwSignal::new(current.as_ref().map(|s| s.text.clone()).unwrap_or_default());
     let clear = RwSignal::new(ClearAfter::Never);
@@ -201,6 +198,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
                 emoji: e.trim().to_owned(),
                 text: t.trim().to_owned(),
                 in_meeting: false,
+                until: None,
             });
             let when = clear.get_untracked();
             // Kept for "Recent" next time, with when it was to clear; not the "In a meeting" that
@@ -225,7 +223,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
             }
             // A status taken off has nothing to clear.
             let seconds = status.as_ref().map(|_| when.seconds()).filter(|&d| d > 0);
-            ops::set_status(c, availability, status, seconds);
+            ops::set_status(c, ops::StatusChange::Custom(status, seconds));
             close();
         }
     };
@@ -292,7 +290,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
             <label class="field-label">{tr().clear_after}</label>
             // Set from "Recent" too: the property, not the attribute, which a choice of the user's
             // would leave behind.
-            <select class="pref-select" on:change=move |e| {
+            <select class="pref-select" disabled=move || paused.get() on:change=move |e| {
                 let i: usize = event_target_value(&e).parse().unwrap_or(0);
                 clear.set(ClearAfter::ALL.get(i).copied().unwrap_or(ClearAfter::Never));
             }>
@@ -300,6 +298,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
                     <option value=i.to_string() prop:selected=move || clear.get() == when>{when.label()}</option>
                 }).collect_view()}
             </select>
+            {move || paused.get().then(|| view! { <div class="pref-hint flush">{tr().status_pause_timer}</div> })}
             <div class="modal-actions">
                 <button class="btn" on:click=move |_| close()>{tr().cancel}</button>
                 <button class="btn primary" on:click=move |_| save()>{tr().save}</button>

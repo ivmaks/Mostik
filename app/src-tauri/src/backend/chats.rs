@@ -187,25 +187,35 @@ pub async fn search_messages(
             })
             .collect(),
     };
-    let jobs = jobs.into_iter().map(|p| {
-        let mut web = live.web.clone_light();
-        async move { web.rpc("search", p).await.ok().filter(|v| rpc_ok(v).is_ok()) }
-    });
-    let (mut messages, mut users) = (Vec::new(), Vec::new());
-    for v in futures_util::future::join_all(jobs).await.into_iter().flatten() {
-        let (m, u) = convert::search_messages(&v, Some(&live.me));
-        messages.extend(m);
+    let jobs = jobs.into_iter().map(|p| rpc(&live, "search", p));
+    let mut found = search_results(futures_util::future::join_all(jobs).await, &live.me);
+    if query.trim().is_empty() {
+        drop_deleted(&live, &mut found.messages).await;
+    }
+    note_files(&state, &live.me, &found.messages);
+    Ok(found)
+}
+
+/// Keep successful replies when searching chat by chat, but report an incomplete search.
+fn search_results(replies: Vec<Result<Value, String>>, me: &UserId) -> FoundMessages {
+    let mut found = FoundMessages::default();
+    for reply in replies {
+        let v = match reply {
+            Ok(v) => v,
+            Err(e) => {
+                found.error.get_or_insert(e);
+                continue;
+            }
+        };
+        let (m, u) = convert::search_messages(&v, Some(me));
+        found.messages.extend(m);
         for x in u {
-            if !users.iter().any(|y: &User| y.id == x.id) {
-                users.push(x);
+            if !found.users.iter().any(|y| y.id == x.id) {
+                found.users.push(x);
             }
         }
     }
-    if query.trim().is_empty() {
-        drop_deleted(&live, &mut messages).await;
-    }
-    note_files(&state, &live.me, &messages);
-    Ok(FoundMessages { messages, users })
+    found
 }
 
 /// How many messages of a chat are asked for to check what a search found in it.
@@ -742,6 +752,24 @@ pub async fn join_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_keeps_successes_and_reports_failures_even_without_hits() {
+        let me = UserId("me".into());
+        let error = Err("offline".to_owned());
+        assert_eq!(
+            search_results(vec![error.clone()], &me).error.as_deref(),
+            Some("offline")
+        );
+        assert_eq!(search_results(vec![Ok(json!({}))], &me).error, None);
+        let hit = json!({"data": {"messages": {"items": [{"data": {
+            "ServerMessageInfo": {"Timestamp": 100, "From": {"Guid": "u1"}},
+            "ClientMessage": {"Plain": {"ChatId": "c", "Text": {"MessageText": "hello"}}}
+        }}]}}});
+        let found = search_results(vec![error, Ok(hit)], &me);
+        assert_eq!(found.error.as_deref(), Some("offline"));
+        assert_eq!(found.messages[0].text, "hello");
+    }
 
     #[test]
     fn the_filter_goes_as_the_web_client_sends_it() {

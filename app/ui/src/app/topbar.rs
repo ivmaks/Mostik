@@ -315,6 +315,55 @@ fn HistoryMenu(on_close: Callback<()>) -> impl IntoView {
     }
 }
 
+/// Results from the part that succeeded stay visible, but only a complete answer is cached.
+#[derive(Debug)]
+struct SearchFailure {
+    reason: String,
+    messages: Vec<Message>,
+    people: Vec<User>,
+}
+
+fn search_answer(
+    snap: RwSignal<Snapshot>,
+    query: String,
+    filter: bridge::SearchFilter,
+    org: Option<u64>,
+    found: bridge::FoundMessages,
+    profiles: Result<Vec<UserProfile>, String>,
+) -> Result<ops::Found, SearchFailure> {
+    let bridge::FoundMessages { messages, users, error } = found;
+    let (people, people_error) = match profiles {
+        Ok(list) => (list.iter().map(profile_face).collect::<Vec<_>>(), None),
+        Err(e) => (vec![], Some(e)),
+    };
+    if !users.is_empty() || !people.is_empty() {
+        snap.update(|s| {
+            for u in users.into_iter().chain(people.iter().cloned()) {
+                if s.user(&u.id).is_none() {
+                    s.users.push(u);
+                }
+            }
+        });
+    }
+    let failure = error
+        .map(|e| (tr().err_search_messages, e))
+        .or_else(|| people_error.map(|e| (tr().err_search, e)));
+    if let Some((what, e)) = failure {
+        return Err(SearchFailure {
+            reason: format!("{what}: {}", ops::in_own_words(&e)),
+            messages,
+            people,
+        });
+    }
+    Ok(ops::Found {
+        query,
+        filter,
+        org,
+        messages,
+        people,
+    })
+}
+
 /// The search results. `remote`: the server results, messages from all chats and people from the
 /// directory (app only), for the words and the filter they were asked with. `top`: how far the
 /// results are scrolled, kept as they close; `back_to` changes as a search comes back with its
@@ -353,6 +402,8 @@ fn SearchResults(
         });
     });
     let loading = RwSignal::new(false);
+    let failed = RwSignal::new(None::<SearchFailure>);
+    let retry = Trigger::new();
     let seq = RwSignal::new(0u32);
     // Where the pointer last was, anywhere in the window. Results that come in move rows under a resting pointer,
     // and WebKit tells the row under it as if the mouse moved: only a pointer that did move picks a row. A row
@@ -362,6 +413,8 @@ fn SearchResults(
         pointer.set_value(Some((e.screen_x(), e.screen_y())))
     });
     Effect::new(move |_| {
+        retry.track();
+        failed.set(None);
         let q = c.search.get().trim().to_owned();
         let f = filter.get();
         // Whatever changes (the words, the filter, the chat the search is of, the organization),
@@ -412,25 +465,10 @@ fn SearchResults(
                     {
                         return;
                     }
-                    let mut users = found.as_ref().map(|f| f.users.clone()).unwrap_or_default();
-                    let people: Vec<User> = people.unwrap_or_default().iter().map(profile_face).collect();
-                    c.snap.update(|s| {
-                        for u in users.drain(..).chain(people.iter().cloned()) {
-                            if s.user(&u.id).is_none() {
-                                s.users.push(u);
-                            }
-                        }
-                    });
-                    if let Err(e) = &found {
-                        leptos::logging::warn!("search: {e}");
+                    match search_answer(c.snap, q, f, org, found, people) {
+                        Ok(answer) => remote.set(answer),
+                        Err(e) => failed.set(Some(e)),
                     }
-                    remote.try_set(ops::Found {
-                        query: q,
-                        filter: f,
-                        org,
-                        messages: found.map(|f| f.messages).unwrap_or_default(),
-                        people,
-                    });
                     loading.try_set(false);
                 });
             },
@@ -474,15 +512,18 @@ fn SearchResults(
                 .filter(|u| by_name && !u.is_robot && u.display_name.to_lowercase().contains(&q))
                 .cloned()
                 .collect();
-            remote.with(|r| {
-                if r.answers(&q, &f, org) {
-                    for u in &r.people {
-                        if !people.iter().any(|p| p.id == u.id) {
-                            people.push(u.clone());
-                        }
-                    }
+            let cached = remote.read();
+            let partial = failed.read();
+            let (extra_people, extra_messages) = match partial.as_ref() {
+                Some(r) => (&r.people[..], &r.messages[..]),
+                None if cached.answers(&q, &f, org) => (&cached.people[..], &cached.messages[..]),
+                None => (&[][..], &[][..]),
+            };
+            for u in extra_people {
+                if !people.iter().any(|p| p.id == u.id) {
+                    people.push(u.clone());
                 }
-            });
+            }
             out.extend(people.into_iter().take(6).map(Hit::Person));
             let mut messages: Vec<Message> = s.mention_names().with(|who| {
                 s.messages
@@ -492,15 +533,11 @@ fn SearchResults(
                     .cloned()
                     .collect()
             });
-            remote.with(|r| {
-                if r.answers(&q, &f, org) {
-                    for m in &r.messages {
-                        if !gone(s, m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
-                            messages.push(m.clone());
-                        }
-                    }
+            for m in extra_messages {
+                if !gone(s, m) && !messages.iter().any(|x| x.chat_id == m.chat_id && x.ts == m.ts) {
+                    messages.push(m.clone());
                 }
-            });
+            }
             messages.sort_by_key(|m| std::cmp::Reverse(m.ts));
             out.extend(messages.into_iter().take(10).map(|m| {
                 let chat = s.chat(&m.chat_id).map(|ch| display_title(s, ch)).unwrap_or_default();
@@ -625,9 +662,16 @@ fn SearchResults(
         view! {
             <>
                 {chips.clone()}
+                {move || failed.with(|f| f.as_ref().map(|e| view! {
+                    <div class="sr-empty">
+                        {e.reason.clone()}" "
+                        <button class="link" on:mousedown=|e: ev::MouseEvent| e.prevent_default()
+                            on:click=move |_| retry.notify()>{tr().retry}</button>
+                    </div>
+                }))}
                 {rows}
                 {move || loading.get().then(|| view! { <div class="sr-empty">{tr().searching}</div> })}
-                {move || (empty && !loading.get()).then(|| view! { <div class="sr-empty">{tr().nothing_found}</div> })}
+                {move || (empty && !loading.get() && failed.with(Option::is_none)).then(|| view! { <div class="sr-empty">{tr().nothing_found}</div> })}
             </>
         }
         .into_any()
@@ -661,6 +705,28 @@ fn top_of(list: &web_sys::Element) -> Option<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_search_can_answer_the_same_query_again() {
+        Owner::new().with(|| {
+            let snap = RwSignal::new(mostik_core::mock::demo(0));
+            let answer = |found, people| search_answer(snap, "hello".into(), Default::default(), None, found, people);
+            let offline = bridge::FoundMessages {
+                error: Some("offline".into()),
+                ..Default::default()
+            };
+            assert!(answer(offline, Ok(vec![])).unwrap_err().reason.contains("offline"));
+            let hit = bridge::FoundMessages {
+                messages: vec![snap.with(|s| s.messages[0].clone())],
+                ..Default::default()
+            };
+            let partial = answer(hit, Err("busy".into())).unwrap_err();
+            assert!(partial.reason.contains("busy"));
+            assert_eq!(partial.messages.len(), 1);
+            let retried = answer(Default::default(), Ok(vec![])).unwrap();
+            assert!(retried.answers("hello", &Default::default(), None));
+        });
+    }
 
     /// The results go back to the one that was at the top of their view: the first that ends below
     /// the top, even partly hidden above it.

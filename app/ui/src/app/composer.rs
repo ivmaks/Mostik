@@ -1,5 +1,6 @@
 //! The message fields: the in-place editor of a message and the composer of a chat or thread.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use leptos::ev;
@@ -237,6 +238,10 @@ pub(super) fn Composer(#[prop(optional)] thread: bool) -> impl IntoView {
     }
 }
 
+fn command_running(running: RwSignal<HashSet<DraftKey>>, field: Memo<Option<DraftKey>>) -> Memo<bool> {
+    Memo::new(move |_| field.with(|key| key.as_ref().is_some_and(|k| running.with(|r| r.contains(k)))))
+}
+
 #[component]
 fn MessageField(thread: bool) -> impl IntoView {
     let c = ctx();
@@ -246,13 +251,6 @@ fn MessageField(thread: bool) -> impl IntoView {
         c.fields.try_update(|n| *n = n.wrapping_add(1));
     });
     let (draft, set_draft) = signal(String::new());
-    // The field a plugin command typed in it is running for: that field waits for it, not the
-    // field of another chat or thread this one moves to meanwhile.
-    let running: RwSignal<Vec<DraftKey>> = RwSignal::new(Vec::new());
-    let running_here = move || {
-        let here = DraftKey::field(c.current.get(), if thread { c.thread.get() } else { None });
-        running.with(|r| r.contains(&here))
-    };
     let area = NodeRef::<html::Div>::new();
     let parent = move || if thread { c.thread.get_untracked() } else { None };
     let suggestions: RwSignal<Vec<Suggestion>> = RwSignal::new(vec![]);
@@ -301,6 +299,7 @@ fn MessageField(thread: bool) -> impl IntoView {
             Some(DraftKey::Chat(chat))
         }
     });
+    let running_here = command_running(c.running_commands, field_key);
     let options = Memo::new(move |_| {
         field_key
             .get()
@@ -395,7 +394,7 @@ fn MessageField(thread: bool) -> impl IntoView {
     // An offered text goes after what the field has, never over it, and never as a command; the
     // offer is done then.
     let insert_offer = move |o: ops::Offer| {
-        if running_here() || offers_still.get_untracked() {
+        if running_here.get() || offers_still.get_untracked() {
             return;
         }
         let edited = field.edit(|el| {
@@ -445,14 +444,12 @@ fn MessageField(thread: bool) -> impl IntoView {
         let key = DraftKey::field(chat.clone(), thread_parent);
         // The message the field replies to goes with the command: it stays, for the answer to reply to it too.
         let quote = reply.get_untracked().map(|r| r.msg.clone());
-        running.update(|r| r.push(key.clone()));
+        c.running_commands.update(|r| {
+            r.insert(key.clone());
+        });
         spawn_local(async move {
             let result = bridge::run_plugin_command(&chat, thread_parent, &typed, quote).await;
-            running.try_update(|r| {
-                if let Some(i) = r.iter().position(|k| *k == key) {
-                    r.remove(i);
-                }
-            });
+            c.running_commands.try_update(|r| r.remove(&key));
             match result {
                 Ok(()) => clear_sent(&key, &chat, thread_parent, &typed),
                 Err(e) => ops::failed(c, tr().err_plugin_command, e),
@@ -462,7 +459,7 @@ fn MessageField(thread: bool) -> impl IntoView {
     let submit = move || {
         let typed = draft.get_untracked().trim().to_owned();
         let with_files = ops::has_attachments(c, &c.current.get_untracked(), parent());
-        if (typed.is_empty() && !with_files) || untrack(running_here) {
+        if (typed.is_empty() && !with_files) || running_here.get_untracked() {
             return;
         }
         // Telemost has no commands: any other `/text` goes as it is, and `//text` as `/text`. A
@@ -785,7 +782,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                             <Icon icon=I::Bookmark size=16/>
                         </button>
                     </Show>
-                    {move || running_here().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
+                    {move || running_here.get().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
                     // Follows the Enter choice in Preferences at once, not only in a field made after it.
                     <span class="composer-hint">{move || {
                         let enter_sends = c.settings.with(|s| s.enter_sends);
@@ -793,7 +790,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         if enter_sends { tr().hint_newline(&newline) } else { tr().hint_send(&send) }
                     }}</span>
                     <div class="spacer"></div>
-                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here() { "send-group empty" } else { "send-group" }>
+                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here.get() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
                     </div>
                 </div>
@@ -983,6 +980,28 @@ fn FileThumb(file: bridge::PendingFile, thumb: bool) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_command_follows_its_draft_across_composer_rebuilds() {
+        Owner::new().with(|| {
+            let running = RwSignal::new(HashSet::new());
+            let field = |id: &str, parent| {
+                let key = DraftKey::field(ChatId(id.into()), parent);
+                command_running(running, Memo::new(move |_| Some(key.clone())))
+            };
+            let first = field("a", None);
+            let key = DraftKey::Chat(ChatId("a".into()));
+            assert!(!first.get());
+            running.set(HashSet::from([key]));
+            assert!(first.get());
+            assert!(!field("b", None).get());
+            assert!(!field("a", Some(42)).get());
+            let reopened = field("a", None);
+            assert!(reopened.get());
+            running.update(HashSet::clear);
+            assert!(!reopened.get());
+        });
+    }
 
     #[test]
     fn send_options_are_consumed_at_submit() {

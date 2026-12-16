@@ -129,10 +129,22 @@ pub fn apply_presence(c: Ctx, list: Vec<PresenceInfo>) {
 
 fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&UserId) -> bool) -> bool {
     let mut changed = set_online(s, &s.me.clone());
-    for p in list {
+    for mut p in list {
         let Some(u) = s.users.iter_mut().find(|u| u.id == p.user) else {
             continue;
         };
+        // A pause echo carries no separate status timer. Keep the one we know only
+        // while the same status is still set, including across presence polls.
+        if u.id == s.me
+            && p.availability == Availability::DoNotDisturb
+            && let (Some(current), Some(incoming)) = (&u.status, &mut p.status)
+            && incoming.until.is_none()
+            && current.emoji == incoming.emoji
+            && current.text == incoming.text
+            && current.in_meeting == incoming.in_meeting
+        {
+            incoming.until = current.until;
+        }
         let presence = match p.online {
             Some(online) if u.id != s.me => {
                 if online || fresh(&u.id) {
@@ -242,10 +254,59 @@ pub fn refresh_me(c: Ctx) {
     });
 }
 
-/// Own availability and status, for `duration` seconds or until changed. "Do not disturb" also
-/// pauses notifications on every device, as in Telemost.
-pub fn set_status(c: Ctx, availability: Availability, status: Option<CustomStatus>, duration: Option<u64>) {
-    let me = c.snap.with_untracked(|s| s.me.clone());
+/// Telemost has one duration for availability, the custom status and a notification pause.
+pub enum StatusChange {
+    Availability(Availability, Option<u64>),
+    Custom(Option<CustomStatus>, Option<u64>),
+}
+
+impl StatusChange {
+    fn resolve(self, s: &Snapshot, now: Timestamp) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
+        let me = s.user(&s.me);
+        let deadline = |seconds: u64| now + seconds * 1_000_000;
+        match self {
+            Self::Availability(availability, seconds) => {
+                let status = me
+                    .and_then(|u| u.status.as_ref())
+                    .filter(|st| st.until.is_none_or(|t| t > now))
+                    .cloned();
+                // A new pause sets the wire duration but leaves the status timer intact.
+                let until = seconds.map(deadline).or_else(|| status.as_ref()?.until);
+                (availability, status, until)
+            }
+            Self::Custom(mut status, seconds) => {
+                let pause = s.paused.filter(|p| p.active_at(now));
+                let until = seconds.map(deadline);
+                if let Some(st) = &mut status {
+                    // The pause takes the wire duration. Keep the status timer for an early resume.
+                    st.until = match me.and_then(|u| u.status.as_ref()) {
+                        Some(old) if pause.is_some() && old.emoji == st.emoji && old.text == st.text => old.until,
+                        _ => until,
+                    };
+                }
+                if let Some(p) = pause {
+                    return (Availability::DoNotDisturb, status, p.until);
+                }
+                // A stale availability must not restart a pause the clock already cleared.
+                let availability = me
+                    .map(|u| u.availability)
+                    .filter(|&a| a != Availability::DoNotDisturb)
+                    .unwrap_or_default();
+                (availability, status, until)
+            }
+        }
+    }
+}
+
+/// Even a fraction of a second left must not turn a timed status into an indefinite one.
+fn remaining(until: Timestamp, now: Timestamp) -> u64 {
+    (until - now).div_ceil(1_000_000)
+}
+
+pub fn set_status(c: Ctx, change: StatusChange) {
+    let now = now_mcs();
+    let (me, (availability, status, until)) = c.snap.with_untracked(|s| (s.me.clone(), change.resolve(s, now)));
+    let duration = until.map(|t| remaining(t, now));
     let (emoji, text) = status
         .clone()
         .map_or((String::new(), String::new()), |s| (s.emoji, s.text));
@@ -260,9 +321,7 @@ pub fn set_status(c: Ctx, availability: Availability, status: Option<CustomStatu
             }],
         );
         // What Telemost will say in the `status` bucket a moment later.
-        let pause = (availability == Availability::DoNotDisturb).then(|| Pause {
-            until: duration.map(|d| now_mcs() + d * 1_000_000),
-        });
+        let pause = (availability == Availability::DoNotDisturb).then_some(Pause { until });
         if c.snap.with_untracked(|s| s.paused != pause) {
             c.snap.update(|s| s.paused = pause);
         }
@@ -282,6 +341,145 @@ pub fn set_status(c: Ctx, availability: Availability, status: Option<CustomStatu
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn saving_or_clearing_a_status_keeps_the_current_pause() {
+        let mut s = mostik_core::mock::demo(0);
+        let status = s.user(&s.me).unwrap().status.clone();
+        let now = 100_000_000;
+        let end = now + 3_600_000_000;
+        s.paused = Some(Pause { until: Some(end) });
+        for (st, seconds) in [(status.clone(), None), (status.clone(), Some(1800)), (None, None)] {
+            let (a, saved, until) = StatusChange::Custom(st.clone(), seconds).resolve(&s, now);
+            assert_eq!(a, Availability::DoNotDisturb);
+            assert_eq!(remaining(until.unwrap(), now), 3600);
+            assert_eq!(saved, st);
+        }
+        s.users.iter_mut().find(|u| u.id == s.me).unwrap().availability = Availability::DoNotDisturb;
+        let (a, _, until) = StatusChange::Custom(status.clone(), Some(1800)).resolve(&s, end);
+        assert_eq!(a, Availability::Default);
+        assert_eq!(until, Some(end + 1_800_000_000));
+        s.paused = Some(Pause { until: None });
+        assert_eq!(StatusChange::Custom(status, Some(1800)).resolve(&s, now).2, None);
+    }
+
+    #[test]
+    fn saving_during_a_pause_then_resuming_uses_only_the_status_timer() {
+        let four_hours = Some(14_400_000_000);
+        for (original, edit_text, edit_emoji, seconds, expected) in [
+            (None, false, false, None, None),
+            (four_hours, false, false, None, four_hours),
+            (None, true, false, None, None),
+            (four_hours, true, false, None, None),
+            (four_hours, false, true, Some(3600), Some(3_700_000_000)),
+        ] {
+            let mut s = mostik_core::mock::demo(0);
+            s.paused = Some(Pause {
+                until: Some(1_800_000_000),
+            });
+            let me = s.users.iter_mut().find(|u| u.id == s.me).unwrap();
+            me.availability = Availability::DoNotDisturb;
+            let old = me.status.as_mut().unwrap();
+            old.until = original;
+            let mut edited = old.clone();
+            edited.until = None;
+            if edit_text {
+                edited.text = "Vacation".into();
+            }
+            if edit_emoji {
+                edited.emoji = "🏖".into();
+            }
+            let (availability, status, until) = StatusChange::Custom(Some(edited), seconds).resolve(&s, 100_000_000);
+            assert_eq!(availability, Availability::DoNotDisturb);
+            assert_eq!(until, Some(1_800_000_000));
+            let mut echo = PresenceInfo {
+                user: s.me.clone(),
+                online: Some(true),
+                availability,
+                status,
+            };
+            update_presence(&mut s, vec![echo.clone()], |_| false);
+            echo.status.as_mut().unwrap().until = None;
+            update_presence(&mut s, vec![echo], |_| false);
+            let (_, saved, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, 300_000_000);
+            assert_eq!(saved.unwrap().until, expected);
+            assert_eq!(until, expected);
+        }
+    }
+
+    #[test]
+    fn changing_availability_sends_only_the_time_left_on_the_status() {
+        let mut s = mostik_core::mock::demo(0);
+        let status = s.user(&s.me).unwrap().status.clone();
+        let (_, timed, end) = StatusChange::Custom(status, Some(3600)).resolve(&s, 0);
+        s.users.iter_mut().find(|u| u.id == s.me).unwrap().status = timed;
+        for a in [Availability::Away, Availability::Default] {
+            let now = 600_000_000;
+            let (_, status, until) = StatusChange::Availability(a, None).resolve(&s, now);
+            assert_eq!(status.unwrap().until, end);
+            assert_eq!(remaining(until.unwrap(), now), 3000);
+            assert_eq!(remaining(until.unwrap(), end.unwrap() - 1), 1);
+            assert_eq!(
+                StatusChange::Availability(a, None).resolve(&s, end.unwrap()),
+                (a, None, None)
+            );
+        }
+        let (_, status, until) = StatusChange::Availability(Availability::DoNotDisturb, Some(60)).resolve(&s, 0);
+        assert_eq!(until, Some(60_000_000));
+        assert_eq!(status.unwrap().until, end);
+    }
+
+    #[test]
+    fn resuming_early_keeps_the_status_deadline_across_pause_echoes() {
+        for seconds in [None, Some(4 * 3600), Some(60)] {
+            let mut s = mostik_core::mock::demo(0);
+            let original = s.user(&s.me).unwrap().status.clone();
+            let (_, status, end) = StatusChange::Custom(original, seconds).resolve(&s, 0);
+            s.users.iter_mut().find(|u| u.id == s.me).unwrap().status = status;
+            let (availability, status, until) =
+                StatusChange::Availability(Availability::DoNotDisturb, Some(1800)).resolve(&s, 0);
+            assert_eq!(until, Some(1_800_000_000));
+            assert_eq!(status.as_ref().unwrap().until, end);
+            s.paused = Some(Pause { until });
+            let mut echo = PresenceInfo {
+                user: s.me.clone(),
+                online: Some(true),
+                availability,
+                status,
+            };
+            update_presence(&mut s, vec![echo.clone()], |_| false);
+            echo.status.as_mut().unwrap().until = None;
+            update_presence(&mut s, vec![echo.clone()], |_| false);
+            let now = 300_000_000;
+            for a in [Availability::Default, Availability::Away] {
+                let (_, saved, until) = StatusChange::Availability(a, None).resolve(&s, now);
+                if seconds == Some(60) {
+                    assert_eq!((saved, until), (None, None));
+                } else {
+                    assert_eq!(saved.unwrap().until, end);
+                    assert_eq!(until.map(|t| remaining(t, now)), seconds.map(|d| d - 300));
+                }
+            }
+            // Another device changed the status during the pause. Its own timer is unknown.
+            echo.status.as_mut().unwrap().text = "Other".into();
+            update_presence(&mut s, vec![echo], |_| false);
+            let (_, saved, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, now);
+            assert_eq!(saved.unwrap().text, "Other");
+            assert_eq!(until, None);
+        }
+    }
+
+    #[test]
+    fn stale_availability_cannot_restart_a_cleared_pause() {
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        let me = s.users.iter_mut().find(|u| u.id == s.me).unwrap();
+        me.availability = Availability::DoNotDisturb;
+        let status = me.status.clone();
+        let (availability, _, until) = StatusChange::Custom(status, None).resolve(&s, 100);
+        assert_eq!(availability, Availability::Default);
+        assert_eq!(until, None);
+    }
 
     #[test]
     fn duplicate_and_unknown_heartbeats_refresh_without_recomputing_snapshot_subscribers() {

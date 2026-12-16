@@ -109,12 +109,14 @@ pub fn demo(now: Timestamp) -> Snapshot {
     let yesterday = today.saturating_sub(DAY);
     let mut me = user("me", "Ivan Petrov", "Developer", Presence::Online);
     me.status = Some(CustomStatus {
+        until: None,
         emoji: "💻".into(),
         text: "Writing a client".into(),
         in_meeting: false,
     });
     let mut anna = user("anna", "Anna Smirnova", "UI designer", Presence::Online);
     anna.status = Some(CustomStatus {
+        until: None,
         emoji: "🎨".into(),
         text: "In mockups".into(),
         in_meeting: false,
