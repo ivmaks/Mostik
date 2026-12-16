@@ -1,6 +1,7 @@
 //! Where the new messages of a chat or a thread start, as in Slack: the line "New" before the first
 //! message the user had not read as they came, and the way to it. A chat in front of the user is read
-//! at once, so where its new messages started is kept ([`Ctx::fresh`]) while it is open.
+//! at once, so where its new messages started is kept ([`Ctx::fresh`]) while it is open. What comes below
+//! while they are further up is unread till they get to its end.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -26,6 +27,8 @@ pub struct Mark {
     pub count: u32,
     /// The messages have been read since: the line stays till the user leaves or scrolls past it.
     pub read: bool,
+    /// The user has had the line of those read in view.
+    pub seen: bool,
 }
 
 /// The messages loaded of a feed: with none missing from time `start` on (0: from its first one),
@@ -104,12 +107,25 @@ fn unread(c: Ctx, (chat, parent): &Feed) -> Option<Mark> {
         ts,
         count,
         read: false,
+        seen: false,
     })
 }
 
-/// What is new in `feed`: unread, or read since the user opened it.
+/// What is new in `feed`: unread, or read since the user opened it, or both, from the first one on.
 pub fn new_mark(c: Ctx, feed: &Feed) -> Option<Mark> {
-    unread(c, feed).or_else(|| c.fresh.with(|f| f.get(feed).copied()))
+    joined(unread(c, feed), c.fresh.with(|f| f.get(feed).copied()))
+}
+
+/// The mark of what is `unread` and what was `fresh` as the user opened the feed, before it.
+fn joined(unread: Option<Mark>, fresh: Option<Mark>) -> Option<Mark> {
+    match (unread, fresh) {
+        (Some(u), Some(f)) if f.seq < u.seq => Some(Mark {
+            count: f.count.saturating_add(u.count),
+            read: false,
+            ..f
+        }),
+        (u, f) => u.or(f),
+    }
 }
 
 fn is_open(c: Ctx, (chat, parent): &Feed) -> bool {
@@ -118,11 +134,26 @@ fn is_open(c: Ctx, (chat, parent): &Feed) -> bool {
 
 /// `feed` is about to be read: where its new messages start is kept while it is open.
 pub(super) fn keep(c: Ctx, feed: Feed) {
-    if let Some(mark) = untrack(|| unread(c, &feed)).filter(|_| is_open(c, &feed)) {
+    if !is_open(c, &feed) || untrack(|| unread(c, &feed)).is_none() {
+        return;
+    }
+    if let Some(mark) = untrack(|| new_mark(c, &feed)) {
         c.fresh.update(|f| {
             f.insert(feed, Mark { read: true, ..mark });
         });
     }
+}
+
+/// The user has the first new message of `feed` in view.
+pub fn see_new(c: Ctx, feed: &Feed) {
+    c.fresh.try_maybe_update(|f| {
+        let unseen = f.get_mut(feed).filter(|mark| !mark.seen);
+        let seen = unseen.is_some();
+        if let Some(mark) = unseen {
+            mark.seen = true;
+        }
+        (seen, ())
+    });
 }
 
 /// Nothing is new in `feed` any more.
@@ -141,7 +172,8 @@ pub fn dismiss_new(c: Ctx, feed: &Feed) {
     forget_new(c, feed);
 }
 
-/// What was new in a chat or thread is so no more once the user leaves it.
+/// What was new in a chat or thread is so no more once the user leaves it, or once something comes unread
+/// after they have seen it: that is what is new then.
 pub fn watch_new(c: Ctx) {
     Effect::new(move |_| {
         let (current, thread) = (c.current.get(), c.thread.get());
@@ -150,6 +182,28 @@ pub fn watch_new(c: Ctx) {
             f.retain(|(chat, parent), _| *chat == current && parent.is_none_or(|p| thread == Some(p)));
             (f.len() != before, ())
         });
+    });
+    Effect::new(move |before: Option<Vec<(Feed, bool)>>| {
+        let chat = c.current.get();
+        let thread = c.thread.get().map(|parent| (chat.clone(), Some(parent)));
+        let now: Vec<_> = std::iter::once((chat, None))
+            .chain(thread)
+            .map(|feed| {
+                let any = unread(c, &feed).is_some();
+                (feed, any)
+            })
+            .collect();
+        for (feed, _) in now.iter().filter(|(_, any)| *any) {
+            if before.iter().flatten().any(|(of, any)| of == feed && !any) {
+                c.fresh.try_maybe_update(|f| {
+                    (
+                        f.get(feed).is_some_and(|mark| mark.seen) && f.remove(feed).is_some(),
+                        (),
+                    )
+                });
+            }
+        }
+        now
     });
 }
 
@@ -166,11 +220,9 @@ pub fn chat_part(c: Ctx, id: &ChatId) -> Part {
     }
 }
 
-/// Goes to the first new message of `feed`, loading the messages around it if they are not there.
-pub fn jump_to_new(c: Ctx, feed: Feed) {
-    let Some(mark) = untrack(|| new_mark(c, &feed)) else {
-        return;
-    };
+/// Goes to the first message of `feed` new by `mark`, loading the messages around it if they are not
+/// there.
+pub fn jump_to_new(c: Ctx, feed: Feed, mark: Mark) {
     let id = match feed {
         (chat, Some(parent)) => return super::threads::go_to_new(c, (chat, parent), mark),
         (chat, None) => chat,
@@ -234,6 +286,7 @@ mod tests {
             ts,
             count: 1,
             read: false,
+            seen: false,
         }
     }
 
@@ -325,6 +378,22 @@ mod tests {
             ),
             First::Away
         );
+    }
+
+    /// Messages that come below what the user has not got to yet add to it; `None` of either is the other.
+    #[test]
+    fn what_comes_unread_joins_what_was_new() {
+        let fresh = Mark {
+            read: true,
+            count: 3,
+            ..mark(7, 70)
+        };
+        let both = joined(Some(mark(10, 100)), Some(fresh)).unwrap();
+        assert_eq!((both.seq, both.ts, both.count, both.read), (7, 70, 4, false));
+        assert_eq!(joined(None, Some(fresh)), Some(fresh));
+        assert_eq!(joined(Some(mark(10, 100)), None), Some(mark(10, 100)));
+        // Marked unread from further up: that counts them all.
+        assert_eq!(joined(Some(mark(5, 50)), Some(fresh)), Some(mark(5, 50)));
     }
 
     #[test]

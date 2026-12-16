@@ -230,6 +230,7 @@ pub struct Tr {
     pub jump_to_recent: &'static str,
     /// The line before the first new message.
     pub new_label: &'static str,
+    pub more_unreads: &'static str,
     pub edited: &'static str,
     pub important: &'static str,
     pub add_reaction: &'static str,
@@ -954,6 +955,7 @@ pub static RU: Tr = Tr {
     p_sunday: "Воскресенье",
     jump_to_recent: "К последним сообщениям",
     new_label: "Новые",
+    more_unreads: "Ещё непрочитанные",
     edited: "(изменено)",
     important: "Важное",
     add_reaction: "Добавить реакцию",
@@ -1675,6 +1677,7 @@ pub static EN: Tr = Tr {
     p_sunday: "Sunday",
     jump_to_recent: "Jump to recent messages",
     new_label: "New",
+    more_unreads: "More unreads",
     edited: "(edited)",
     important: "Important",
     add_reaction: "Add reaction",

@@ -16,7 +16,9 @@ use crate::{bridge, ops, time};
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, place_title, status_badge};
 use super::composer::Composer;
 use super::drafts::{self, DraftKey};
-use super::feed::{Feed, NEAR_TOP, calendar_label, call_title, chat_note_text, first_row_from, row_offset, top_row};
+use super::feed::{
+    Feed, NEAR_TOP, calendar_label, call_title, chat_note_text, first_row_from, row_from, row_offset, top_row,
+};
 use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
@@ -93,6 +95,12 @@ pub(super) fn ThreadPane() -> impl IntoView {
             ops::keep_thread_spot(&chat, parent, spot);
         }
     };
+    // What came while the user was further up is read once they are at the bottom.
+    let read_end = move || {
+        if end_shown.try_get_value() == Some(true) {
+            ops::read_end(c);
+        }
+    };
     // Takes where the pane is as where the user wants it. The bottom of a stretch of older replies
     // is not where new ones come.
     let note = move |el: &web_sys::Element| {
@@ -103,6 +111,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
         hold.try_set_value(parent.filter(|_| !bottom).and_then(|parent| top_reply(el, parent)));
         last_top.try_set_value(Some(el.scroll_top()));
         keep_spot();
+        read_end();
         new.moved.notify();
     };
     // Puts the pane where it is to be once what is in it has changed.
@@ -140,6 +149,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
         last_top.try_set_value(Some(el.scroll_top()));
         end_shown.try_set_value(below(&el) < 2 && follows());
         keep_spot();
+        read_end();
         new.moved.notify();
     };
     // The message of this thread a jump has just led to, still highlighted.
@@ -202,7 +212,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
                 }
                 stick.try_set_value(older || below(&el) < 2);
                 if stick.try_get_value() == Some(false) {
-                    return;
+                    return note(&el);
                 }
             }
             restore();
@@ -390,7 +400,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
 }
 
 /// How far the content of `pane` goes on below its view.
-fn below(pane: &web_sys::Element) -> i32 {
+pub(super) fn below(pane: &web_sys::Element) -> i32 {
     pane.scroll_height() - pane.scroll_top() - pane.client_height()
 }
 
@@ -415,15 +425,14 @@ fn anchor(top: (Timestamp, f64), first: Option<(Timestamp, f64)>, height: f64) -
 /// Puts message `ts` of the thread, or the first one after it if it is gone, `offset` below the top
 /// of `pane`'s view, if the pane shows such a message.
 fn put(pane: &web_sys::Element, ts: Timestamp, offset: f64) {
-    let row = row_offset(pane, ts).or_else(|| first_row_from(pane, ts).and_then(|ts| row_offset(pane, ts)));
-    if let Some(row) = row {
+    if let Some(row) = row_from(pane, ts) {
         pane.set_scroll_top(pane.scroll_top() + (row - offset).round() as i32);
     }
 }
 
 /// Calls `run` as the scrolled `pane` or its content `body` changes its size (a new reply, a picture
 /// that has loaded, the field under the pane growing).
-fn on_resize(
+pub(super) fn on_resize(
     pane: NodeRef<leptos::html::Div>,
     body: NodeRef<leptos::html::Div>,
     run: impl Fn() + Copy + Send + Sync + 'static,

@@ -14,7 +14,7 @@ use crate::bridge::{self, Page};
 use crate::i18n::tr;
 
 use super::chats::{
-    add_page, cursor, history_loaded, is_deleted, load_latest, older_retry_pause, read_in_sight, set_cursor, stop_older,
+    add_page, cursor, history_loaded, is_deleted, load_latest, older_retry_pause, read_end, set_cursor, stop_older,
 };
 use super::failed;
 use super::threads::departures;
@@ -177,7 +177,6 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
         place(c, None);
         if let Some(chat) = left {
             close_gone(c, &chat);
-            read_in_sight(c);
         }
         return;
     }
@@ -299,7 +298,6 @@ fn open_at(c: Ctx, id: &ChatId, after: Timestamp, page: bridge::HistoryPage) -> 
         }
         if left.is_some() {
             close_gone(c, id);
-            read_in_sight(c);
         }
         return None;
     }
@@ -426,8 +424,9 @@ pub fn jump_to_recent(c: Ctx) {
     };
     leave_stretch(c);
     close_gone(c, &chat);
+    super::nav::keep_feed_spot(&chat, None);
     c.place.set(Some((chat, ListPlace::Bottom)));
-    read_in_sight(c);
+    read_end(c);
 }
 
 /// A message is being sent to the feed of chat `chat`: it shows at the bottom, with the latest
@@ -489,7 +488,6 @@ pub fn load_newer(c: Ctx) {
             // The latest part goes on from the stretch: one history from the stretch's start.
             LATEST.with_borrow_mut(|l| *l = None);
             c.detached.set(None);
-            read_in_sight(c);
         } else if let Some(newest) = newest.filter(|n| *n > to) {
             c.detached.set(Some(Detached { chat: id, to: newest }));
         }

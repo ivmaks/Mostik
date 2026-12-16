@@ -38,6 +38,9 @@ thread_local! {
     /// Chats whose latest page was loaded over the current connection: everything new in them
     /// has come as pushes since, so opening them again asks Telemost for nothing.
     static FRESH: std::cell::RefCell<std::collections::HashSet<ChatId>> = Default::default();
+    /// The chats whose history a latest page has taken the place of since their feed last looked
+    /// ([`take_renewed`]).
+    static RENEWED: std::cell::RefCell<std::collections::HashSet<ChatId>> = Default::default();
     /// Group chats where an own message may have been read since its counters came: the
     /// latest page is asked again for them when the chat is open and in sight.
     static RECOUNT: std::cell::RefCell<std::collections::HashSet<ChatId>> = Default::default();
@@ -641,6 +644,7 @@ fn apply_latest(
             super::call_activity::observe_latest(c, id, &page.messages);
             let full = !page.more;
             FRESH.with_borrow_mut(|f| f.insert(id.clone()));
+            RENEWED.with_borrow_mut(|r| r.insert(id.clone()));
             let from = page_start(None, &page);
             set_cursor(id, from);
             let deleted = c.deleted.get_untracked();
@@ -650,7 +654,9 @@ fn apply_latest(
             let newest = page.newest.or_else(|| page.messages.iter().map(|m| m.ts).max());
             let mut lost = None;
             let mut unsure = None;
-            let read = read_on_open && reading(c, id);
+            // Further up in it (after a reconnection), the user has what came since still to read.
+            let at_end = super::nav::feed_at_end(id);
+            let read = read_on_open && at_end && reading(c, id);
             if read {
                 super::unread::keep(c, (id.clone(), None));
             }
@@ -709,17 +715,18 @@ fn apply_latest(
                     e.remove(id);
                 }
             });
-            // A date jumped to is gone with the rest of the history: the list shows the latest.
-            if super::dates::forget_stretch(c, id) && c.current.with_untracked(|cur| cur == id) {
+            // A date jumped to is gone with the rest of the history: the list shows the latest, unless
+            // the user has a place further up in the chat to go back to.
+            if super::dates::forget_stretch(c, id) && c.current.with_untracked(|cur| cur == id) && at_end {
                 c.place.set(Some((id.clone(), ListPlace::Bottom)));
             }
             // Only what is in front of the user is read: not a chat in a hidden or unfocused
             // window after a reconnection, nor one the user marked unread. The window gets it read
-            // when it comes back in front ([`read_in_sight`]).
+            // when it comes back in front ([`read_end`]).
             if read_on_open {
                 if read {
                     mark_read(c, id.clone());
-                } else if c.current.with_untracked(|cur| cur == id) {
+                } else if at_end && c.current.with_untracked(|cur| cur == id) {
                     READ_LATER.with_borrow_mut(|r| *r = Some(id.clone()));
                 }
             }
@@ -870,6 +877,11 @@ pub fn jump_pending(id: &ChatId) -> bool {
     JUMP_TO.with_borrow(|j| j.as_ref() == Some(id))
 }
 
+/// Whether a latest page has taken the place of the history of chat `id` since this was last asked.
+pub fn take_renewed(id: &ChatId) -> bool {
+    RENEWED.with_borrow_mut(|r| r.remove(id))
+}
+
 /// Back in chat `id` at its message `ts`, `offset` below the top of the feed, which the history
 /// loaded again no longer reaches (the latest page came again, without the older pages): the
 /// history opens there with a page from it on, as for a date. Gone meanwhile, the feed stays at
@@ -885,7 +897,7 @@ pub fn resume_feed(c: Ctx, id: ChatId, ts: Timestamp, offset: f64) {
         match super::dates::open_near(c, &id, ts, token).await {
             Some(at) => c.place.set(Some((id, ListPlace::At(at, offset)))),
             None if super::dates::going(token) && c.current.with_untracked(|cur| *cur == id) => {
-                super::nav::keep_feed_spot(&id, None);
+                c.place.set(Some((id, ListPlace::Bottom)));
             }
             None => {}
         }
@@ -902,24 +914,44 @@ fn in_feed(c: Ctx, chat: &ChatId, ts: Timestamp) -> bool {
 }
 
 thread_local! {
-    /// The open chat that Telemost is to hear is read once it is in front ([`read_in_sight`]), even
+    /// The open chat that Telemost is to hear is read once it is in front ([`read_feed`]), even
     /// with no unread messages counted: one just selected, or whose latest page came while it was
     /// out of sight.
     static READ_LATER: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The window is back in front of the user, or the open chat's messages came on screen
-/// ([`front_changed`]): the open chat and thread, which counted what came meanwhile as unread, are
-/// read now, as in Slack.
-pub fn read_in_sight(c: Ctx) {
-    if !c.settings.with_untracked(|s| s.mark_read_on_open) || !in_sight() {
-        return;
+/// The user has come to the chat ([`front_changed`]): it and its thread, which counted what came
+/// meanwhile as unread, are read now, as in Slack.
+fn read_in_sight(c: Ctx) {
+    if reads_on_sight(c) {
+        // The thread pane stays in sight beside a page of the Home view ("Threads") that covers the
+        // chat, so it is read on its own, as a reply coming into it is ([`track_thread`]); not under
+        // a profile.
+        super::threads::read_shown(c);
+        read_feed(c);
     }
+}
+
+/// The window, the chat's messages or the thread are back in front of the user, or they have come to the
+/// bottom of the chat or the thread: what came there while they did not see it is read now. Further up it stays unread till they get to
+/// it, as in Slack.
+pub fn read_end(c: Ctx) {
+    if reads_on_sight(c) {
+        super::threads::read_shown_end(c);
+        let id = c.current.get_untracked();
+        if super::nav::feed_at_end(&id) || READ_LATER.with_borrow(|r| r.as_ref() == Some(&id)) {
+            read_feed(c);
+        }
+    }
+}
+
+fn reads_on_sight(c: Ctx) -> bool {
+    c.settings.with_untracked(|s| s.mark_read_on_open) && in_sight()
+}
+
+/// The open chat is read, if its messages are in front of the user.
+fn read_feed(c: Ctx) {
     let id = c.current.get_untracked();
-    // The thread pane stays in sight beside a page of the Home view ("Threads") that covers the
-    // chat, so it is read on its own, as a reply coming into it is ([`track_thread`]); not under
-    // a profile.
-    super::threads::read_shown(c);
     if !reading(c, &id) {
         return;
     }
@@ -999,11 +1031,11 @@ pub fn front_changed(c: Ctx, was: Option<&Front>, now: &Front) {
     if now.back_from_page(was) {
         release_unread(c, &now.chat);
     }
-    if now.shown_anew(was) {
+    // Uncovered where the user was in them, the chat and the thread are read as they get to the end.
+    if now.back_from_page(was) || was.is_some_and(|w| w.chat != now.chat) {
         read_in_sight(c);
-    }
-    if now.thread_anew(was) {
-        super::threads::read_shown(c);
+    } else if now.shown_anew(was) || now.thread_anew(was) {
+        read_end(c);
     }
 }
 

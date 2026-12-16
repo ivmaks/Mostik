@@ -19,6 +19,7 @@ use super::menus::open_menu_below;
 use super::org::{in_current_org, org_name};
 use super::state::{ChatDrag, Ctx, CtxMenu, CtxTarget, DropAt, NewChannel, ViewMode, ctx};
 use super::typing::typers;
+use super::unread::MoreUnreads;
 use super::views::{ActivityList, DmList};
 
 /// Count a followed thread once, respecting both its own settings and the parent chat's.
@@ -33,6 +34,8 @@ pub(super) fn Sidebar() -> impl IntoView {
     let c = ctx();
     let elsewhere = find_elsewhere(c);
     let thread_count = Memo::new(move |_| c.snap.with(|s| c.threads.with(|list| unread_threads(s, list))));
+    let (list, body) = (NodeRef::<html::Div>::new(), NodeRef::<html::Div>::new());
+    let moved = Trigger::new();
     view! {
         <aside class="sidebar" style=move || format!("width:{:.0}px", c.sidebar_w.get())>
             <div class="sb-header">
@@ -74,7 +77,9 @@ pub(super) fn Sidebar() -> impl IntoView {
                 <ActivityList/>
             </Show>
             <SidebarFind/>
-            <div class="sb-scroll" class:hidden=move || matches!(c.view.get(), ViewMode::Dms | ViewMode::Activity)>
+            <div class="sb-list" class:hidden=move || matches!(c.view.get(), ViewMode::Dms | ViewMode::Activity)>
+            <div class="sb-scroll" node_ref=list on:scroll=move |_| moved.notify()>
+                <div node_ref=body>
                 <div class="sb-quick" hidden=move || searching(c)>
                     {move || {
                         // Bold with the number of threads that have new replies, as in Slack.
@@ -116,6 +121,11 @@ pub(super) fn Sidebar() -> impl IntoView {
                     <div class="sb-find-empty">{tr().no_conversations_found}</div>
                 </Show>
                 <FoundElsewhere found=elsewhere/>
+                </div>
+            </div>
+            <Show when=move || !searching(c)>
+                <MoreUnreads list=list body=body moved=moved/>
+            </Show>
             </div>
             <CallBar/>
         </aside>

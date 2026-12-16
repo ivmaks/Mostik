@@ -305,11 +305,31 @@
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
   animation: new-bar-in 0.15s 0.2s backwards;
 }
-.new-bar.below { top: auto; bottom: 12px; }
-.thread-pane .new-bar:not(.below) { top: 12px; }
+.thread-pane .new-bar { top: 12px; }
 .new-bar button { display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 6px 0 14px; color: inherit; font-weight: 700; cursor: pointer; }
 .new-bar .new-bar-close { padding: 0 12px 0 6px; }
 .new-bar button:hover { filter: brightness(1.2); }
+/* The arrow down to the first message that has come below the view. */
+.new-below {
+  position: absolute;
+  right: 20px;
+  bottom: 12px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--text-strong);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.25);
+  cursor: pointer;
+  animation: new-bar-in 0.15s 0.2s backwards;
+}
+.new-below:hover { background: var(--bg-hover); }
+.new-below .badge { position: absolute; top: -8px; right: -6px; }
 @keyframes new-bar-in { from { opacity: 0; } }
 
 /* "Jump to a specific date": a month of days. */

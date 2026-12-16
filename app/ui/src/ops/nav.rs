@@ -404,6 +404,16 @@ pub fn keep_feed_spot(id: &ChatId, spot: Option<(Timestamp, f64)>) {
     });
 }
 
+/// Whether the feed of chat `id` is at its bottom: what comes shows at once.
+pub(super) fn feed_at_end(id: &ChatId) -> bool {
+    feed_spot(id).is_none()
+}
+
+/// Whether the thread of message `parent` of chat `id` is at its bottom, as far as known.
+pub(super) fn thread_at_end(id: &ChatId, parent: Timestamp) -> bool {
+    !matches!(thread_spot(id, parent), Some(Spot::At(..)))
+}
+
 /// Where the thread of message `parent` of chat `id` was left, if it was.
 pub fn thread_spot(id: &ChatId, parent: Timestamp) -> Option<Spot> {
     MEMORY.with_borrow(|m| {

@@ -16,7 +16,10 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
         return;
     }
     let open_thread = super::nav::visible_thread(c);
-    let viewing = reading(c, &m.chat_id);
+    // Further up the feed the user does not see it come: it is unread till they are at the bottom, if
+    // that reads it.
+    let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
+    let viewing = reading(c, &m.chat_id) && (!read_on_open || super::nav::feed_at_end(&m.chat_id));
     let start = loaded_from(&m);
     let mut shown = true;
     let mut added = false;
@@ -91,8 +94,11 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
         track_thread(c, &m, parent);
     }
     let viewing_reply = m.thread_parent.is_some() && open_thread == m.thread_parent;
-    let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
-    if c.live && read_on_open && reading(c, &m.chat_id) && (m.thread_parent.is_none() || viewing_reply) {
+    let seen = viewing
+        || reading(c, &m.chat_id)
+            && c.snap
+                .with_untracked(|s| s.chat(&m.chat_id).is_none_or(|ch| ch.unread == 0));
+    if c.live && read_on_open && seen && (m.thread_parent.is_none() || viewing_reply) {
         mark_read(c, m.chat_id);
     }
 }

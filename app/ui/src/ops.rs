@@ -28,8 +28,8 @@ use crate::bridge;
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
     Front, front, front_changed, history_loaded, history_start, jump_pending, jump_thread, jump_to_message, last_jump,
-    leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_in_sight, recount_soon,
-    resume_feed, stop_older,
+    leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end, recount_soon, resume_feed,
+    stop_older, take_renewed,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
@@ -65,7 +65,9 @@ pub use thread_pages::{End, ThreadPages, reply_total};
 #[cfg(feature = "demo")]
 pub use threads::load_threads;
 pub use threads::{Thread, load_replies, open_followed_thread, open_thread};
-pub use unread::{First, Mark, Part, chat_part, dismiss_new, first_new, forget_new, jump_to_new, new_mark, watch_new};
+pub use unread::{
+    First, Mark, Part, chat_part, dismiss_new, first_new, forget_new, jump_to_new, new_mark, see_new, watch_new,
+};
 
 /// The state of a page without the backend, for the tests of what changes it.
 #[cfg(test)]
@@ -479,6 +481,71 @@ mod tests {
         assert!(messages::unread_refused(&mut s, &mut kept, id, 2, &[]));
         assert_eq!(counters(&s), (3, 3));
         assert_eq!(s.chats[0].counted_mentions(), 2);
+    }
+
+    /// In an open chat or thread scrolled up, what comes is unread until the user is at its end.
+    #[test]
+    fn what_comes_below_the_view_is_unread_until_its_end_is_reached() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(0);
+        let sample = s.messages.iter().find(|m| m.author != s.me).cloned().unwrap();
+        s.messages.clear();
+        let ch = s.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq, ch.seen_ts) = (0, 0, 5, Some(5), 500);
+        let parent = Message {
+            chat_id: general.clone(),
+            ts: 500,
+            seq_no: 5,
+            thread_parent: None,
+            thread: None,
+            ..sample
+        };
+        c.threads.set(vec![FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
+            parent: parent.clone(),
+            unread: 0,
+            last_ts: 500,
+            last_seq: 0,
+            seen_seq: Some(0),
+            seen_ts: 0,
+        }]);
+        s.messages.push(parent.clone());
+        c.snap.set(s);
+        c.current.set(general.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(500)]);
+        let come = |ts, seq_no, thread_parent| {
+            let m = Message {
+                ts,
+                seq_no,
+                thread_parent,
+                ..parent.clone()
+            };
+            snapshot::upsert(c, m, None);
+        };
+        let unread = || {
+            let chat = c.snap.with_untracked(|s| s.chat(&general).unwrap().unread);
+            (chat, c.threads.with_untracked(|t| t[0].unread))
+        };
+        come(600, 6, None);
+        come(610, 1, Some(500));
+        assert_eq!(unread(), (0, 0));
+        keep_feed_spot(&general, Some((500, 0.0)));
+        keep_thread_spot(&general, 500, Spot::At(500, 0.0));
+        come(700, 7, None);
+        come(710, 2, Some(500));
+        read_end(c);
+        assert_eq!(unread(), (1, 1));
+        keep_feed_spot(&general, None);
+        read_end(c);
+        assert_eq!(unread(), (0, 1));
+        keep_thread_spot(&general, 500, Spot::Bottom);
+        read_end(c);
+        assert_eq!(unread(), (0, 0));
+        // Where they started stays marked.
+        let new = |thread| untrack(|| new_mark(c, &(general.clone(), thread))).map(|m| (m.seq, m.count, m.read));
+        assert_eq!((new(None), new(Some(500))), (Some((6, 1, true)), Some((1, 1, true))));
     }
 
     #[test]

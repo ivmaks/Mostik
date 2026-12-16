@@ -638,7 +638,7 @@ pub fn App() -> impl IntoView {
     });
     scoped_window_listener(ev::focus, move |_| {
         ops::refresh_me(c);
-        ops::read_in_sight(c);
+        ops::read_end(c);
         ops::recount_soon(c);
     });
     scoped_window_listener(ev::resize, move |_| {

@@ -37,9 +37,37 @@
 .ws-name > svg { flex: none; }
 
 /* The rows' right margin leaves room for the overlay scrollbar. */
-.sb-scroll { flex: 1; overflow-y: auto; padding: 4px 0 12px; }
+.sb-list { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.sb-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0 12px; }
 .sb-scroll::-webkit-scrollbar { width: 8px; }
 .sb-scroll::-webkit-scrollbar-thumb { background: rgba(var(--chrome-ink), 0.15); border-radius: 4px; }
+
+/* "More unreads" at the edge of the sidebar an unread chat is beyond. */
+.more-unreads {
+  position: absolute;
+  left: 50%;
+  z-index: 2;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  height: 26px;
+  padding: 0 12px 0 10px;
+  border-radius: 13px;
+  background: var(--sidebar-selected);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.35);
+  cursor: pointer;
+}
+.more-unreads.above { top: 6px; }
+.more-unreads.below { bottom: 8px; }
+.more-unreads.red { background: var(--badge); }
+.more-unreads:hover { filter: brightness(1.15); }
+.more-unreads > span { overflow: hidden; text-overflow: ellipsis; }
 
 .sb-find { flex: none; padding: 4px 16px 6px; }
 .sb-find.hidden { display: none; }

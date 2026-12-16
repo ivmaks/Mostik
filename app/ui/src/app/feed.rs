@@ -19,6 +19,7 @@ use super::menus::{open_menu_below_center, open_menu_below_end};
 use super::message::{MessageRow, Outbox};
 use super::state::{ChatTab, Ctx, CtxMenu, CtxTarget, DetailsTab, ListPlace, close_menus, ctx};
 use super::unread::{NewBar, NewLine, NewMessages};
+use super::views::below;
 
 #[component]
 pub(super) fn ChannelHeader() -> impl IntoView {
@@ -182,6 +183,8 @@ pub(super) fn MessageList() -> impl IntoView {
     // The list has changed and `restore` has not run yet: the scroll events till then are the
     // user's, over a list that moved under them.
     let restoring = StoredValue::new(false);
+    // The chat the message kept is of.
+    let opened = StoredValue::new(ChatId(String::new()));
     // The last scroll position, to tell the user scrolling up from the list moving by itself.
     let last_top = StoredValue::new(None::<i32>);
     // Whether the list followed its bottom when a jump to a message began; forgotten once it moves.
@@ -197,11 +200,14 @@ pub(super) fn MessageList() -> impl IntoView {
     let resumed = StoredValue::new(false);
     // The list goes to the place left as it has it: its message, or the next one if it was deleted.
     // One older than the history loaded again is opened with a page from it on, as for a date.
-    let resume = move |id: &ChatId| {
-        let Some(spot) = resuming.get_value() else { return };
+    let place_of = move |id: &ChatId, spot: (Timestamp, f64)| {
         let whole = !c.live || c.exhausted.with_untracked(|e| e.contains(id));
         let start = ops::history_start(id);
-        match messages.with_untracked(|list| resume_at(spot, list, start, whole)) {
+        messages.with_untracked(|list| resume_at(spot, list, start, whole))
+    };
+    let resume = move |id: &ChatId| {
+        let Some(spot) = resuming.get_value() else { return };
+        match place_of(id, spot) {
             Resume::At(ts, offset) => {
                 waiting.set_value(false);
                 if keep.get_value().is_none_or(|(kept, _)| kept != ts) {
@@ -249,6 +255,7 @@ pub(super) fn MessageList() -> impl IntoView {
             resumed.set_value(false);
             stick.set(true);
             keep.set_value(None);
+            opened.set_value(id.clone());
             resume(&id);
             last_top.set_value(None);
         }
@@ -257,13 +264,22 @@ pub(super) fn MessageList() -> impl IntoView {
     // Where the user is in this chat, for coming back to it: after their scroll and after the list
     // has moved by itself. Not in a stretch of history, which closes when they leave, nor while the
     // place left waits for its message.
-    let remember = move || {
+    let remember = move |el: &web_sys::Element| {
         let kept_here = stretch.try_get_untracked() == Some(false) || resumed.try_get_value() == Some(true);
         if kept_here && waiting.try_get_value() == Some(false) {
+            // A list that has come to its end without a scroll of the user's follows it from there on.
+            let end = stretch.try_get_untracked() == Some(false) && below(el) < 2;
+            if end && stick.try_get_untracked() == Some(false) {
+                stick.set(true);
+            }
             let spot = (stick.try_get_untracked() == Some(false))
                 .then(|| keep.try_get_value().flatten())
                 .flatten();
             ops::keep_feed_spot(&c.current.get_untracked(), spot);
+            // What came while the user was further up is read once they are at the bottom.
+            if end {
+                ops::read_end(c);
+            }
         }
     };
     // The list may be gone by the time it runs (another view opened).
@@ -285,7 +301,7 @@ pub(super) fn MessageList() -> impl IntoView {
         let target = if stick.try_get_untracked() == Some(true) && unseen >= 0 {
             el.scroll_height() - el.client_height()
         } else if let Some((ts, offset)) = keep.try_get_value().flatten()
-            && let Some(now) = row_offset(&el, ts)
+            && let Some(now) = row_from(&el, ts)
         {
             top + (now - (offset - f64::from(unseen))).round() as i32
         } else {
@@ -303,7 +319,7 @@ pub(super) fn MessageList() -> impl IntoView {
         if stick.try_get_untracked() == Some(false) && keep.try_get_value() == Some(None) {
             keep.try_set_value(top_row(&el));
         }
-        remember();
+        remember(&el);
         new.moved.notify();
     };
     // Where the list is as the user leaves it (see `ops::on_leaving`): its last scroll event may not
@@ -367,7 +383,26 @@ pub(super) fn MessageList() -> impl IntoView {
         outgoing.track();
         // When the loading stops, an older page has come or the start of the chat shows above.
         c.loading_older.track();
-        resume(&c.current.get_untracked());
+        let id = c.current.get_untracked();
+        // After a reconnection the latest page has taken the place of a history that went further back,
+        // up to where the user is: that is gone back to as when they come back to the chat. Not over a
+        // jump, to whose message the list goes.
+        let here = ops::take_renewed(&id)
+            && opened.with_value(|chat| *chat == id)
+            && !stick.get_untracked()
+            && resuming.get_value().is_none()
+            && !stretch.get_untracked()
+            && !ops::jump_pending(&id)
+            && c.jumping.with_untracked(Option::is_none)
+            && c.place.with_untracked(Option::is_none);
+        if let Some(spot) = keep.get_value().filter(|_| here)
+            && place_of(&id, spot) == Resume::Wait
+        {
+            resuming.set_value(Some(spot));
+            asked.set_value(false);
+            stick.set(true);
+        }
+        resume(&id);
         restoring.set_value(true);
         request_animation_frame(restore);
     });
@@ -430,12 +465,6 @@ pub(super) fn MessageList() -> impl IntoView {
                 request_animation_frame(move || {
                     if let Some(el) = list_ref.try_get_untracked().flatten() {
                         last_top.try_set_value(Some(el.scroll_top()));
-                        // A message shown as part of another line (the end of a call): the next one.
-                        if row_offset(&el, ts).is_none()
-                            && let Some(next) = first_row_from(&el, ts)
-                        {
-                            keep.try_set_value(Some((next, offset)));
-                        }
                     }
                     restore();
                 });
@@ -599,7 +628,7 @@ pub(super) fn MessageList() -> impl IntoView {
                 e.target()
                     .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok()),
             ) {
-                (Some((ts, _)), Some(media)) => row_offset(&list, ts).is_none_or(|row| {
+                (Some((ts, _)), Some(media)) => row_from(&list, ts).is_none_or(|row| {
                     media.get_bounding_client_rect().top() - list.get_bounding_client_rect().top() < row
                 }),
                 _ => true,
@@ -706,7 +735,7 @@ pub(super) fn MessageList() -> impl IntoView {
                 }
             } else {
                 keep.try_set_value(top_row(&list));
-                remember();
+                remember(&list);
             }
             // Taken up to the top, or no longer filled, the list loads older messages, as when the
             // user scrolls there: its scroll event does not count as the user's.
@@ -737,6 +766,10 @@ pub(super) fn MessageList() -> impl IntoView {
         last_top.set_value(Some(top));
         let up = last.is_some_and(|last| top < last);
         let down = last.is_some_and(|last| top > last);
+        // The browser has cut a list that got shorter with the place in it gone: not the user's scroll.
+        if waiting.get_value() && restoring.get_value() {
+            return;
+        }
         // The user scrolls: the place left is not gone back to any more.
         if up || down {
             resuming.set_value(None);
@@ -760,7 +793,7 @@ pub(super) fn MessageList() -> impl IntoView {
             return;
         }
         keep.set_value(top_row(&el));
-        remember();
+        remember(&el);
         // Older messages load as the user scrolls up near the top. Not when the list moves by itself:
         // another chat is shorter or it goes to the bottom. Newer ones of a stretch of history, as
         // the user scrolls down near its bottom.
@@ -839,9 +872,14 @@ fn resume_at(spot: (Timestamp, f64), shown: &[Message], start: Option<Timestamp>
 pub(super) const NEAR_TOP: i32 = 200;
 
 /// The message at the top edge of the list's view and how far below the edge it starts (less than
-/// zero: partly hidden above it).
+/// zero: partly hidden above it). Not a line about a call, if there is a message after it: the end
+/// of a call goes into the line of its start once an older page brings that.
 pub(super) fn top_row(list: &web_sys::Element) -> Option<(Timestamp, f64)> {
-    let rows = list.query_selector_all(".msg[data-ts]").ok()?;
+    row_at_top(list, ".msg[data-ts]:not(.call-note)").or_else(|| row_at_top(list, ".msg[data-ts]"))
+}
+
+fn row_at_top(list: &web_sys::Element, rows: &str) -> Option<(Timestamp, f64)> {
+    let rows = list.query_selector_all(rows).ok()?;
     let edge = list.get_bounding_client_rect().top();
     let row = |i| {
         rows.item(i)
@@ -889,6 +927,16 @@ pub(super) fn first_row_from(list: &web_sys::Element, ts: Timestamp) -> Option<T
 pub(super) fn row_offset(list: &web_sys::Element, ts: Timestamp) -> Option<f64> {
     let row = list.query_selector(&format!(".msg[data-ts=\"{ts}\"]")).ok()??;
     Some(row.get_bounding_client_rect().top() - list.get_bounding_client_rect().top())
+}
+
+/// The same of message `ts` or, when the list does not show it (deleted, or the end of a call shown
+/// with its start), of the first one after it. None for one older than all the list has: it may come
+/// with the next page.
+pub(super) fn row_from(list: &web_sys::Element, ts: Timestamp) -> Option<f64> {
+    row_offset(list, ts).or_else(|| {
+        first_row_from(list, 0).filter(|first| *first < ts)?;
+        row_offset(list, first_row_from(list, ts)?)
+    })
 }
 
 #[component]

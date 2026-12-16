@@ -444,7 +444,12 @@ fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
             // read for that, and the bar leads to them.
             if settled {
                 c.thread_place.set(Some(thread));
-                read_shown(c);
+                // Gone to from further up, they are read as the user gets to the last of them.
+                if opened.is_some() {
+                    read_shown(c);
+                } else {
+                    read_shown_end(c);
+                }
             }
         }
     });
@@ -590,6 +595,16 @@ pub(super) fn read_shown(c: Ctx) {
     let opened = TO_READ.with_borrow(|t| t.as_ref() == Some(&thread));
     if unread && (opened || c.settings.with_untracked(|s| s.mark_read_on_open)) && in_sight() {
         read_thread(c, id, parent);
+    }
+}
+
+/// The same once the user is at the bottom of the thread, or while it has not been read since they opened
+/// it: what comes while they are further up stays unread till they get to it.
+pub(super) fn read_shown_end(c: Ctx) {
+    let thread = super::nav::visible_thread(c).map(|parent| (c.current.get_untracked(), parent));
+    let to_read = |thread: &Thread| TO_READ.with_borrow(|t| t.as_ref() == Some(thread));
+    if thread.is_some_and(|thread| super::nav::thread_at_end(&thread.0, thread.1) || to_read(&thread)) {
+        read_shown(c);
     }
 }
 
@@ -865,7 +880,8 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, by_user
             .any(|t| t.parent.chat_id == id && t.parent.ts == parent && t.unread > 0)
     });
     let latest = at_latest(c, &(id.clone(), parent));
-    let read = by_user || (c.settings.with_untracked(|s| s.mark_read_on_open) && in_sight());
+    let seen = || in_sight() && super::nav::thread_at_end(&id, parent);
+    let read = by_user || (c.settings.with_untracked(|s| s.mark_read_on_open) && seen());
     if unread && latest && read && shows(c, &id, parent) {
         read_thread(c, id, parent);
     }
@@ -925,8 +941,8 @@ fn ask_replies(c: Ctx, thread: Thread, end: End, number: u64, fails: u32) {
                 if going {
                     take_page(c, &thread, &asked, page);
                     finish(&thread);
-                    // It may have met the latest replies, which came unread meanwhile.
-                    read_shown(c);
+                    // It may have met the latest replies, which the thread was opened for.
+                    read_shown_end(c);
                 }
             }
             // No toast: the spinner stays while the page is asked for again.
@@ -1053,8 +1069,8 @@ fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread
 }
 
 /// A new reply in the thread of message `parent`: the thread list follows it. Someone else's
-/// reply is unread unless that thread is open in front of the user with the reply in it, not a
-/// stretch of older ones, nor while a jump is on its way to a reply not shown yet. A thread not in the list
+/// reply is unread unless that thread is open in front of the user at its bottom, not further up nor at
+/// a stretch of older ones, nor while a jump is on its way to a reply not shown yet. A thread not in the list
 /// yet joins it when the user replied, started it or is mentioned in the reply, as Telemost
 /// subscribes them; when its parent is not loaded, the backend fetches the list again and
 /// sends it as [`LiveEvent::Threads`].
@@ -1080,7 +1096,9 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
         .thread_pages
         .with_untracked(|all| all.get(&key).is_none_or(|pages| pages.shows(m.ts)));
     let there = in_pane && (awaited(&key).is_none() || at_latest(c, &key));
-    let open = there && shows(c, &m.chat_id, parent) && in_sight();
+    let read_on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
+    let at_end = !read_on_open || super::nav::thread_at_end(&m.chat_id, parent);
+    let open = there && at_end && shows(c, &m.chat_id, parent) && in_sight();
     let mut read_now = false;
     c.threads.update(|list| {
         let at = list
@@ -1121,7 +1139,7 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
         t.receive_reply(m, mine || open);
         list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
     });
-    if read_now && c.settings.with_untracked(|s| s.mark_read_on_open) {
+    if read_now && read_on_open {
         read_thread(c, m.chat_id.clone(), parent);
     }
 }
