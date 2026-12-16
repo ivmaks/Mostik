@@ -235,8 +235,9 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
                 First::Away if super::feed::top_row(&el)?.0 <= to.ts => Some(Side::Below),
                 First::Away => Some(Side::Above),
             };
-            // In a window without the focus nothing is seen: it may be behind another one.
-            if (side == Some(Side::In) || caught_up && at_end) && ops::in_sight() {
+            // In a window without the focus nothing is seen: it may be behind another one. Nor under the
+            // details.
+            if (side == Some(Side::In) || caught_up && at_end) && ops::in_view(c, &feed.0, feed.1) {
                 see(reached());
                 if mark.is_some_and(|mark| mark.read) {
                     ops::see_new(c, &feed);

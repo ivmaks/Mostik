@@ -865,6 +865,18 @@ fn Workspace() -> impl IntoView {
     }
 }
 
+/// Has `look` run once nothing is over the messages of the open chat, or over its thread (`thread`), any
+/// more (see `ops::uncovered`).
+fn on_uncovered(c: Ctx, thread: bool, look: impl Fn() + 'static) {
+    Effect::new(move |was: Option<bool>| {
+        let now = ops::uncovered(c, thread);
+        if now && was == Some(false) {
+            look();
+        }
+        now
+    });
+}
+
 /// The width of the window, in pixels.
 fn window_width() -> f64 {
     window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0)

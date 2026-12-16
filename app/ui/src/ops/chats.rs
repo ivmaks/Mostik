@@ -1182,6 +1182,11 @@ impl Front {
         !self.covered && self.feed
     }
 
+    /// Whether the messages of chat `chat`, or of its thread `thread`, are on screen with nothing over them.
+    fn shows(&self, chat: &ChatId, thread: Option<Timestamp>) -> bool {
+        self.chat == *chat && thread.map_or_else(|| self.shown(), |parent| self.thread == Some(parent))
+    }
+
     /// Whether going from `was` to `self` comes back to the chat from a page: a visit anew, as
     /// selecting it again.
     fn back_from_page(&self, was: Option<&Front>) -> bool {
@@ -1211,6 +1216,23 @@ pub fn front(c: Ctx) -> Front {
             && !super::nav::details_on_top(c),
         thread: super::nav::visible_thread(c),
     }
+}
+
+/// Whether the user sees what is in view in the feed of chat `chat`, or in its thread `thread`: the window is
+/// in front of them, with nothing over the messages.
+pub fn in_view(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool {
+    in_sight() && front(c).shows(chat, thread)
+}
+
+/// Whether nothing is over the messages of the open chat, or over its open thread (`thread`): tracked, for
+/// looking at what is in view there again once they are uncovered.
+pub fn uncovered(c: Ctx, thread: bool) -> bool {
+    c.view.track();
+    c.chat_tab.track();
+    c.pane_full.track();
+    c.panes.track();
+    let front = front(c);
+    if thread { front.thread.is_some() } else { front.shown() }
 }
 
 /// The layout changed from `was` to `now`. This is where the open chat is read, as in Slack: once
@@ -2258,5 +2280,24 @@ mod tests {
         assert!(!shown.thread_anew(Some(&shown)));
         assert!(!covered.thread_anew(Some(&shown)));
         assert!(!shown.thread_anew(None));
+    }
+
+    /// The details over the chat and its thread: nothing under them is seen till they close.
+    #[test]
+    fn what_the_details_cover_is_not_in_view() {
+        use crate::app::{DetailsTab, Pane};
+        let (c, id) = open_unread(90);
+        let in_view = || (in_view(c, &id, None), in_view(c, &id, Some(7)));
+        let uncovered = || untrack(|| (uncovered(c, false), uncovered(c, true)));
+        c.panes.set(vec![Pane::Thread(7)]);
+        assert_eq!((in_view(), uncovered()), ((true, true), (true, true)));
+        assert!(!super::in_view(c, &id, Some(8)) && !super::in_view(c, &ChatId("other".into()), None));
+        c.panes.set(vec![Pane::Thread(7), Pane::Details(DetailsTab::About)]);
+        assert_eq!((in_view(), uncovered()), ((false, false), (false, false)));
+        // Closed, both are back; with "Files" in place of the messages, the thread alone is in view.
+        crate::ops::close_details(c);
+        assert_eq!(in_view(), (true, true));
+        c.chat_tab.set(ChatTab::Files);
+        assert_eq!((in_view(), uncovered()), ((false, true), (false, true)));
     }
 }

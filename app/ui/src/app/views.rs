@@ -99,9 +99,9 @@ pub(super) fn ThreadPane() -> impl IntoView {
     let note_line = move |el: &web_sys::Element| {
         let settled = restoring.try_get_value() == Some(false) && settling.try_get_value() == Some(false);
         if settled
-            && ops::in_sight()
             && super::feed::line_in_view(el)
             && let Some((chat, parent)) = open.try_get_untracked().flatten()
+            && ops::in_view(c, &chat, Some(parent))
         {
             ops::saw_first_new_reply(&chat, parent);
         }
@@ -166,12 +166,13 @@ pub(super) fn ThreadPane() -> impl IntoView {
         new.moved.notify();
     };
     // The line may show with no scroll to tell it: as the list of threads counts what a reconnection
-    // skipped, or with the window back in front.
+    // skipped, with the window back in front, or as what covered the pane (the details) closes.
     let look_at_line = move || {
         request_animation_frame(move || {
             if let Some(el) = pane.try_get_untracked().flatten() {
                 note_line(&el);
                 read_end();
+                new.moved.notify();
             }
         });
     };
@@ -181,6 +182,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
         }
     });
     super::scoped_window_listener(leptos::ev::focus, move |_| look_at_line());
+    super::on_uncovered(c, true, look_at_line);
     // The message of this thread a jump has just led to, still highlighted.
     let jumped_to = move || {
         let here = ops::jump_thread().is_some_and(|to| open.try_get_untracked().flatten() == Some(to));

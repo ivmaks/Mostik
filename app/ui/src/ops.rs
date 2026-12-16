@@ -27,9 +27,9 @@ use crate::bridge;
 
 pub use calls::{call_request, call_user, leave_call, start_call};
 pub use chats::{
-    Front, drop_resume, front, front_changed, history_loaded, history_start, jump_pending, jump_thread,
+    Front, drop_resume, front, front_changed, history_loaded, history_start, in_view, jump_pending, jump_thread,
     jump_to_message, last_jump, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end,
-    recount_soon, resume_feed, saw_first_new, stop_older, take_renewed,
+    recount_soon, resume_feed, saw_first_new, stop_older, take_renewed, uncovered,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{message_link, open_url};
@@ -58,7 +58,7 @@ pub use sidebar::{
     toggle_star,
 };
 pub use snapshot::add_channel;
-pub(crate) use snapshot::{document_visible, in_sight};
+pub(crate) use snapshot::document_visible;
 pub use thread_check::check_thread;
 pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.

@@ -272,20 +272,25 @@ pub(super) fn MessageList() -> impl IntoView {
     // place).
     let note_line = move |el: &web_sys::Element| {
         let settled = restoring.try_get_value() == Some(false) && waiting.try_get_value() == Some(false);
-        if settled && line_in_view(el) && ops::in_sight() {
-            ops::saw_first_new(&c.current.get_untracked());
+        let id = c.current.get_untracked();
+        if settled && line_in_view(el) && ops::in_view(c, &id, None) {
+            ops::saw_first_new(&id);
         }
     };
-    // The window is back in front: the line "New" that came into view without the focus is seen now, and the
-    // chat is read at its bottom. A list that fits has no scroll to tell it later.
-    super::scoped_window_listener(leptos::ev::focus, move |_| {
+    // The window is back in front, or what covered the list (the details) has closed: the line "New" that came
+    // into view meanwhile is seen now, and the chat is read at its bottom. A list that fits has no scroll to
+    // tell it later.
+    let look_at_line = move || {
         request_animation_frame(move || {
             if let Some(el) = list_ref.try_get_untracked().flatten() {
                 note_line(&el);
                 ops::read_end(c);
+                new.moved.notify();
             }
         });
-    });
+    };
+    super::scoped_window_listener(leptos::ev::focus, move |_| look_at_line());
+    super::on_uncovered(c, false, look_at_line);
     // Whether a message highlighted in this chat holds the list where it is (see below).
     // Only a message the list shows holds it: not one the jump shows in the thread pane (a reply,
     // or the parent of the thread opened for it).
