@@ -799,17 +799,27 @@ pub(super) fn MessageList() -> impl IntoView {
         // Near the bottom the list follows new messages. A step up lets go of it at once: in a
         // short chat the top is near the bottom too, and the list must not snap back down as an
         // older page comes. Right at the bottom it holds on, as when the last message goes away.
-        // The bottom of a stretch of history is not where new messages come.
+        // The bottom of a stretch of history is not where new messages come. Following it, the list lets
+        // go only as the user scrolls up: messages coming fast land below it faster than it gets there.
         let below = el.scroll_height() - top - el.client_height();
         before_jump.set_value(None);
+        let was = stick.get_untracked();
         if placed.get_value() != Some(top) {
-            stick.set(!stretch.get_untracked() && (below < 2 || (!up && below < 120)));
+            stick.set(!stretch.get_untracked() && follows(below, up, was));
         }
         placed.set_value(None);
         if restoring.get_value() {
             // Before `restore` the kept message moves in the view only as far as the user scrolls.
             if let (Some(last), Some((ts, offset))) = (last, keep.get_value()) {
                 keep.set_value(Some((ts, offset - f64::from(top - last))));
+            }
+            // Let go of the bottom, the list keeps this place from now on: what comes till `restore` is
+            // not in view.
+            if was && !stick.get_untracked() {
+                if keep.get_value().is_none() {
+                    keep.set_value(top_row(&el));
+                }
+                remember(&el);
             }
             return;
         }
@@ -857,6 +867,12 @@ pub(super) fn MessageList() -> impl IntoView {
             <NewBar new=new list=list_ref off=Signal::derive(move || stretch.get() || c.jumping.with(Option::is_some))/>
         </div>
     }
+}
+
+/// Whether a list `below` pixels above its bottom, scrolled `up` or not, follows its bottom, having
+/// followed it (`was`) or not: near it, or at it after a step up.
+fn follows(below: i32, up: bool, was: bool) -> bool {
+    below < 2 || (!up && (was || below < 120))
 }
 
 /// Where a feed goes back to for the place it was left at.
@@ -1562,6 +1578,18 @@ mod tests {
             personal_mention: false,
             reads: None,
         }
+    }
+
+    /// Messages coming faster than the list gets to its bottom do not make it let go: only a step up does.
+    #[test]
+    fn a_list_following_its_bottom_lets_go_only_as_the_user_scrolls_up() {
+        // Moved to the bottom by itself, with three more messages come below meanwhile.
+        assert!(follows(130, false, true));
+        assert!(!follows(130, false, false));
+        assert!(follows(80, false, false));
+        assert!(!follows(80, true, true));
+        // Right at the bottom it holds on.
+        assert!(follows(0, true, false));
     }
 
     /// Back in a chat, its feed is where it was left, with what came meanwhile below, as Slack's

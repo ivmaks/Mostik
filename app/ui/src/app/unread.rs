@@ -196,11 +196,21 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
             }
             side.filter(|side| *side != Side::In).map(|side| (side, to))
         };
-        let now = now();
-        if lead.try_get_untracked().is_some_and(|was| was != now) {
-            lead.set(now);
+        // The line in view is seen down to the bottom of the view: what is below it comes next at once,
+        // not after the next scroll.
+        let before = seen.try_get_value().flatten();
+        let mut now_at = now();
+        if now_at.is_none() && seen.try_get_value().flatten() != before {
+            now_at = now();
+        }
+        if lead.try_get_untracked().is_some_and(|was| was != now_at) {
+            lead.set(now_at);
         }
     };
+    // Back in front of the user, the window has what is in view seen: the line, and the way to what is below.
+    super::scoped_window_listener(leptos::ev::focus, move |_| {
+        request_animation_frame(look);
+    });
     Effect::new(move |_| {
         new.moved.track();
         new.mark.track();
