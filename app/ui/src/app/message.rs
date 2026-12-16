@@ -916,7 +916,7 @@ pub(super) fn message_menu_items(
                 <button class="menu-icon-item" on:click=move |_| {
                     close_menus(c);
                     // The edit before it is still on its way: this one would undo it.
-                    if ops::edit_saving(&m_edit) {
+                    if ops::edit_saving(c, &m_edit) {
                         return;
                     }
                     c.editing_in_thread.set(in_pane);

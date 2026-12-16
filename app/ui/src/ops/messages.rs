@@ -806,20 +806,15 @@ pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
     // The people the editor showed by name, as they were in `m`.
     let text = with_mention_ids(c, &text, &named_text(c, &m.text).1);
     let key = (m.chat_id.clone(), m.ts);
-    SAVING.with_borrow_mut(|s| s.insert(key.clone()));
+    c.saving_edits.update(|s| _ = s.insert(key.clone()));
     let sent = if c.live {
         bridge::edit_message(&m, &text).await
     } else {
         Ok(())
     };
-    SAVING.with_borrow_mut(|s| s.remove(&key));
+    c.saving_edits.update(|s| _ = s.remove(&key));
     sent?;
-    let now = c.snap.with_untracked(|s| {
-        s.messages
-            .iter()
-            .find(|x| x.chat_id == m.chat_id && x.ts == m.ts)
-            .cloned()
-    });
+    let now = as_it_is(c, &m);
     // Gone meanwhile (deleted, or the chat was left): nothing to show it in.
     if let Some(now) = now {
         upsert(
@@ -835,15 +830,47 @@ pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
     Ok(())
 }
 
-thread_local! {
-    /// The messages whose edit is on its way.
-    static SAVING: std::cell::RefCell<std::collections::HashSet<(ChatId, Timestamp)>> = Default::default();
+/// Message `m` as the snapshot has it now, if it is still there.
+fn as_it_is(c: Ctx, m: &Message) -> Option<Message> {
+    c.snap.with_untracked(|s| {
+        s.messages
+            .iter()
+            .find(|x| x.chat_id == m.chat_id && x.ts == m.ts)
+            .cloned()
+    })
 }
 
 /// Whether an edit of `m` is on its way: another editor of it would start from the text before that
 /// edit and, saved, undo it.
-pub fn edit_saving(m: &Message) -> bool {
-    SAVING.with_borrow(|s| s.contains(&(m.chat_id.clone(), m.ts)))
+pub fn edit_saving(c: Ctx, m: &Message) -> bool {
+    c.saving_edits
+        .with_untracked(|s| s.contains(&(m.chat_id.clone(), m.ts)))
+}
+
+/// What an editor of a message goes by: the message and its text as the editor shows it, with the people
+/// mentioned by name.
+#[derive(Clone, Debug)]
+pub struct EditBase {
+    pub msg: Message,
+    pub shown: String,
+}
+
+impl EditBase {
+    pub fn new(c: Ctx, msg: Message) -> Self {
+        let shown = named_text(c, &msg.text).0;
+        EditBase { msg, shown }
+    }
+
+    /// An edit of the message on its way as the editor was built is over: the editor goes by the message as
+    /// it is now, or going back to the text before that edit would look like no change.
+    pub fn renewed(self, c: Ctx) -> Self {
+        as_it_is(c, &self.msg).map_or(self, |now| Self::new(c, now))
+    }
+
+    /// Whether `text` typed is the message's own.
+    pub fn unchanged(&self, text: &str) -> bool {
+        self.shown.trim() == text.trim()
+    }
 }
 
 pub fn delete(c: Ctx, m: Message) {
@@ -1192,6 +1219,28 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
 mod tests {
     use super::super::session::gone_at_startup;
     use super::*;
+
+    /// An editor built again while an edit of its message is on its way goes by the text that edit saved:
+    /// going back to the text before it is a change to save.
+    #[test]
+    fn an_editor_built_while_an_edit_saves_goes_by_the_text_saved() {
+        let c = crate::ops::test_ctx();
+        let mut m = mostik_core::mock::demo(0).messages.remove(0);
+        m.text = "X".into();
+        c.snap.update(|s| s.messages = vec![m.clone()]);
+        let base = EditBase::new(c, m.clone());
+        assert!(base.unchanged(" X ") && !edit_saving(c, &m));
+        let saved = std::pin::pin!(edit(c, m.clone(), "Y".into()))
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert_eq!(saved, std::task::Poll::Ready(Ok(())));
+        assert!(!edit_saving(c, &m));
+        let base = base.renewed(c);
+        assert!(base.unchanged("Y") && !base.unchanged("X"));
+        assert_eq!(base.msg.text, "Y");
+        // Deleted meanwhile: nothing newer to go by.
+        c.snap.update(|s| s.messages.clear());
+        assert!(base.renewed(c).unchanged("Y"));
+    }
 
     /// "Mark unread" keeps the chat unread whatever read marker of the user's comes (a late one of
     /// the read before it, one that does not say how far) until the user comes back to it. A refused

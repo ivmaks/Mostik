@@ -73,6 +73,8 @@ pub struct Ctx {
     /// Whether the edit was opened in the thread pane: a thread's parent shows both in the chat
     /// and on top of the pane, and only one of them opens the editor.
     pub editing_in_thread: RwSignal<bool>,
+    /// The messages whose edit is on its way ([`crate::ops::edit_saving`]).
+    pub saving_edits: RwSignal<HashSet<(ChatId, Timestamp)>>,
     pub confirm_delete: RwSignal<Option<Message>>,
     /// Channel the user is about to leave from the sidebar menu: waits for confirmation.
     pub confirm_leave: RwSignal<Option<ChatId>>,

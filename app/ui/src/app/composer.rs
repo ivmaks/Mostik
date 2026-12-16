@@ -31,8 +31,9 @@ use super::state::{ctx, enter_sends};
 pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
     let c = ctx();
     // Mentions are edited by name and sent back as ids.
-    let shown = ops::named_text(c, &msg.text).0;
-    let original = shown.trim().to_owned();
+    let base = ops::EditBase::new(c, msg.clone());
+    let shown = base.shown.clone();
+    let base = StoredValue::new(base);
     // The line may have been built again while the user was typing, or the user may have edited
     // another message meanwhile: go on with the draft of this message's editor.
     let key = DraftKey::Edit(msg.chat_id.clone(), msg.ts);
@@ -43,7 +44,20 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
     };
     let caret = caret.unwrap_or(utf16_len(&initial));
     let text = RwSignal::new(initial);
-    let busy = RwSignal::new(false);
+    // Of the message, not of this editor: one built again while an edit of it is on its way waits for that too,
+    // and then goes by the text saved.
+    let busy = Memo::new({
+        let key = (msg.chat_id.clone(), msg.ts);
+        move |_| c.saving_edits.with(|s| s.contains(&key))
+    });
+    let built_busy = busy.get_untracked();
+    Effect::new(move |was: Option<bool>| {
+        let now = busy.get();
+        if was.unwrap_or(built_busy) && !now {
+            base.update_value(|b| *b = b.clone().renewed(c));
+        }
+        now
+    });
     let area = NodeRef::<html::Div>::new();
     Effect::new({
         let key = key.clone();
@@ -100,11 +114,11 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
                 c.editing.set(None);
                 return c.confirm_delete.set(Some(msg.clone()));
             }
-            if t == original {
+            let base = base.get_value();
+            if base.unchanged(&t) {
                 return close();
             }
-            busy.set(true);
-            let m = msg.clone();
+            let m = base.msg;
             let key = (msg.chat_id.clone(), msg.ts);
             let (close, edit_key) = (close.clone(), edit_key.clone());
             spawn_local(async move {
@@ -112,7 +126,7 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
                     // Only the editor that sent it closes: while the edit went, the user may have
                     // closed it and opened another one, of this very message too. Its signals are
                     // gone with it.
-                    Ok(()) if busy.try_get_untracked().is_some() => close(),
+                    Ok(()) if text.try_get_untracked().is_some() => close(),
                     // Its draft is saved, unless an editor of the message is open again and
                     // keeps what is typed in it.
                     Ok(())
@@ -125,8 +139,6 @@ pub(super) fn InlineEditor(msg: Message) -> impl IntoView {
                     Ok(()) => {}
                     Err(e) => ops::failed(c, tr().err_not_sent, e),
                 }
-                // Saved, the editor closes and its signals go.
-                busy.try_set(false);
             });
         }
     };
@@ -611,7 +623,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         .max_by_key(|m| m.ts)
                         .cloned()
                 });
-                if let Some(m) = last.filter(|m| !ops::edit_saving(m)) {
+                if let Some(m) = last.filter(|m| !ops::edit_saving(c, m)) {
                     ev.prevent_default();
                     c.editing_in_thread.set(thread);
                     c.editing.set(Some(m));
