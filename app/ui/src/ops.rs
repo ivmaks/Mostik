@@ -549,6 +549,72 @@ mod tests {
         assert_eq!((new(None), new(Some(500))), (Some((6, 1, true)), Some((1, 1, true))));
     }
 
+    /// Back in a chat left further up, what is below the place left stays unread, in the feed and in its
+    /// thread, till the user gets there; a chat opened at its bottom is read at once.
+    #[test]
+    fn coming_back_to_a_place_left_up_a_chat_reads_nothing_below_it() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(0);
+        let sample = s.messages.iter().find(|m| m.author != s.me).cloned().unwrap();
+        s.messages.clear();
+        let ch = s.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.mentions, ch.last_seq, ch.seen_seq, ch.seen_ts) = (2, 0, 7, Some(5), 500);
+        let parent = Message {
+            chat_id: general.clone(),
+            ts: 500,
+            seq_no: 5,
+            thread_parent: None,
+            thread: None,
+            ..sample
+        };
+        c.threads.set(vec![FollowedThread {
+            level: NotifyLevel::All,
+            personal_mentions: Default::default(),
+            parent: parent.clone(),
+            unread: 1,
+            last_ts: 510,
+            last_seq: 1,
+            seen_seq: Some(0),
+            seen_ts: 0,
+        }]);
+        s.messages.extend([
+            parent.clone(),
+            Message {
+                ts: 600,
+                seq_no: 6,
+                ..parent.clone()
+            },
+            Message {
+                ts: 700,
+                seq_no: 7,
+                ..parent.clone()
+            },
+        ]);
+        c.snap.set(s);
+        c.current.set(general.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(500)]);
+        let unread = || {
+            let chat = c.snap.with_untracked(|s| s.chat(&general).unwrap().unread);
+            (chat, c.threads.with_untracked(|t| t[0].unread))
+        };
+        let away = Front {
+            chat: ChatId("random".into()),
+            covered: false,
+            feed: true,
+            thread: None,
+        };
+        keep_feed_spot(&general, Some((500, 0.0)));
+        keep_thread_spot(&general, 500, Spot::At(500, 0.0));
+        front_changed(c, Some(&away), &front(c));
+        assert_eq!(unread(), (2, 1));
+        // At the bottom of each.
+        keep_feed_spot(&general, None);
+        keep_thread_spot(&general, 500, Spot::Bottom);
+        front_changed(c, Some(&away), &front(c));
+        assert_eq!(unread(), (0, 0));
+    }
+
     #[test]
     fn a_new_message_deleted_after_it_came_is_unread_no_more() {
         let general = ChatId("general".into());

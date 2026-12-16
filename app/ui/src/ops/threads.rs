@@ -240,11 +240,11 @@ pub(super) fn open_thread_at(c: Ctx, parent: Timestamp, ts: Timestamp, then: imp
         .thread_pages
         .with_untracked(|all| all.get(&thread).is_some_and(ThreadPages::up_to_date));
     spawn_local(async move {
-        // Once the jump is over, shown or not, the thread is read as any other.
+        // Once the jump is over, shown or not, the thread is read as any other: once at its bottom.
         let over = || {
             if jump_going(opened) {
                 AWAITED.set(None);
-                read_shown(c);
+                read_shown_end(c);
             }
         };
         // It is mostly among the latest ones; with those there, it is not.
@@ -491,13 +491,8 @@ fn go_to(c: Ctx, thread: Thread, goal: Goal, opened: Option<bool>) {
             AWAITED.set(None);
             GOING.set(None);
             c.thread_place.set(Some(thread.clone()));
-            // Opened, it is read with the replies it had then; gone to from further up, or with
-            // replies come since, as the user gets to the last of them.
-            if opened.is_some() && !came_since(known, last_reply(c, &thread)) {
-                read_shown(c);
-            } else {
-                read_shown_end(c);
-            }
+            // Read as the user gets to the last reply: at once if the pane is at the bottom already.
+            read_shown_end(c);
         }
     });
 }
@@ -558,8 +553,10 @@ async fn reach(
         if to == Goal::Unknown {
             listed().await;
             // Not by where the pane was meanwhile: it showed the thread only for the time being, and
-            // where the user had left it was nowhere, or the goal would be known.
-            to = goal_at(c, thread, None);
+            // where the user had left it was nowhere, or the goal would be known. Unless the user has
+            // scrolled it meanwhile: the pane stays where they read.
+            let scrolled = super::nav::thread_spot(&thread.0, thread.1).filter(|spot| matches!(spot, Spot::At(..)));
+            to = goal_at(c, thread, scrolled);
             if here() {
                 to_read(thread, to, opened, known);
                 await_goal(thread, to);
@@ -802,7 +799,7 @@ pub(super) fn read_shown(c: Ctx) {
 /// it: what comes while they are further up stays unread till they get to it.
 pub(super) fn read_shown_end(c: Ctx) {
     let thread = super::nav::visible_thread(c).map(|parent| (c.current.get_untracked(), parent));
-    if thread.is_some_and(|thread| super::nav::thread_at_end(&thread.0, thread.1) || to_read_now(c, &thread)) {
+    if thread.is_some_and(|thread| super::nav::thread_at_bottom(&thread.0, thread.1)) {
         read_shown(c);
     }
 }
@@ -1082,16 +1079,12 @@ fn came_since((ts, seq): (Timestamp, u64), (now_ts, now_seq): (Timestamp, u64)) 
     }
 }
 
-/// Whether the latest page of a thread in front of the user, its last reply `now`, has it read. One the
-/// user has `opened`, with the last reply then, is read as it opens, as in Slack, but what came since only
-/// with the thread `seen` at its bottom. Another one (opened again at start, loaded again after a
-/// reconnection) is read so with "Mark as read on open" on (`on_open`).
-fn reads_latest(opened: Option<(Timestamp, u64)>, now: (Timestamp, u64), on_open: bool, seen: bool) -> bool {
-    match opened {
-        Some(known) if !came_since(known, now) => true,
-        Some(_) => seen,
-        None => on_open && seen,
-    }
+/// Whether the latest page of a thread in front of the user has it read: only with the thread `seen` at
+/// its bottom, its last reply in view. One the user has `opened` is read so whatever the setting, another
+/// one (opened again at start, loaded again after a reconnection) with "Mark as read on open" on
+/// (`on_open`).
+fn reads_latest(opened: bool, on_open: bool, seen: bool) -> bool {
+    seen && (opened || on_open)
 }
 
 /// The latest page of thread `thread` is in: it is put in, and the thread read if it is to be.
@@ -1116,13 +1109,15 @@ fn take_latest(c: Ctx, thread: Thread, asked: &Asked, page: HistoryPage, opened:
     });
     let thread = (id.clone(), parent);
     let latest = at_latest(c, &thread);
-    let seen = in_sight() && super::nav::thread_at_end(&id, parent);
+    let seen = in_sight() && super::nav::thread_at_bottom(&id, parent);
     let on_open = c.settings.with_untracked(|s| s.mark_read_on_open);
-    let read = reads_latest(opened, last_reply(c, &thread), on_open, seen);
-    if !read && opened.is_some() {
-        // Replies came while it opened, below where the user is: it is not read for being shown, also
-        // once the pane, on its way to the first new reply meanwhile, is there.
-        not_to_read(&thread);
+    let read = reads_latest(opened.is_some(), on_open, seen);
+    // Opened by the user, it is read once they get to its last reply, whatever the setting ([`TO_READ`]);
+    // not for replies come while it opened, which they may not have got to.
+    match opened {
+        Some(known) if !came_since(known, last_reply(c, &thread)) => TO_READ.set(Some((thread.clone(), known))),
+        Some(_) => not_to_read(&thread),
+        None => {}
     }
     if !(unread && latest && shows(c, &id, parent)) {
         return;
@@ -1984,12 +1979,13 @@ mod tests {
         // By the times, when a number is missing.
         assert!(came_since((50, 0), (60, 6)));
         assert!(!came_since((50, 0), (50, 6)));
-        assert!(reads_latest(Some((50, 5)), (50, 5), false, false));
-        assert!(!reads_latest(Some((50, 5)), (60, 6), true, false));
-        assert!(reads_latest(Some((50, 5)), (60, 6), false, true));
+        // Opened by the user: only at its bottom, whatever the setting.
+        assert!(!reads_latest(true, false, false));
+        assert!(!reads_latest(true, true, false));
+        assert!(reads_latest(true, false, true));
         // Not opened by the user: with the setting on, at the bottom.
-        assert!(!reads_latest(None, (50, 5), false, true));
-        assert!(!reads_latest(None, (50, 5), true, false));
-        assert!(reads_latest(None, (50, 5), true, true));
+        assert!(!reads_latest(false, false, true));
+        assert!(!reads_latest(false, true, false));
+        assert!(reads_latest(false, true, true));
     }
 }

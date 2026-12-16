@@ -101,7 +101,8 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
     // Not before the latest page of the chat has come over this connection, also for a reply in the
     // thread open: Telemost would hear that what is missing in the feed is read too (see `read_feed`).
     let loaded = super::chats::history_loaded(&m.chat_id);
-    if c.live && read_on_open && seen && loaded && (m.thread_parent.is_none() || viewing_reply) {
+    let held = super::chats::held(c, &m.chat_id);
+    if c.live && read_on_open && seen && loaded && !held && (m.thread_parent.is_none() || viewing_reply) {
         mark_read(c, m.chat_id);
     }
 }

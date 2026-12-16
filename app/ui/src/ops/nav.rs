@@ -435,6 +435,11 @@ pub(super) fn thread_at_end(id: &ChatId, parent: Timestamp) -> bool {
     !matches!(thread_spot(id, parent), Some(Spot::At(..)))
 }
 
+/// Whether the thread of message `parent` of chat `id` is known to be at its bottom: its last reply in view.
+pub(super) fn thread_at_bottom(id: &ChatId, parent: Timestamp) -> bool {
+    matches!(thread_spot(id, parent), Some(Spot::Bottom))
+}
+
 /// Where the thread of message `parent` of chat `id` was left, if it was.
 pub fn thread_spot(id: &ChatId, parent: Timestamp) -> Option<Spot> {
     MEMORY.with_borrow(|m| {
