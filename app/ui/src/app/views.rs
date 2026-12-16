@@ -99,9 +99,11 @@ pub(super) fn ThreadPane() -> impl IntoView {
     view! {
         <aside class="thread-pane">
             <header class="tp-header">
-                <div>
+                <div class="tp-heading">
                     <div class="tp-title">{tr().thread}</div>
-                    <div class="tp-sub">{move || shown.get().then(|| title.get())}</div>
+                    <div class="tp-sub truncate" title=move || shown.get().then(|| title.get())>
+                        {move || shown.get().then(|| title.get())}
+                    </div>
                 </div>
                 <button class="icon-btn" title=tr().close on:click=move |_| c.thread.set(None)>
                     <Icon icon=I::X/>

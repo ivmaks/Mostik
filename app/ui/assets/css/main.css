@@ -31,6 +31,7 @@
 .icon-btn {
   width: 28px;
   height: 28px;
+  flex: none;
   display: grid;
   place-items: center;
   border-radius: 6px;
@@ -42,6 +43,7 @@
 
 .ch-title {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 4px;
   padding: 3px 8px;
@@ -50,9 +52,10 @@
   font-size: 18px;
   font-weight: 900;
 }
-.ch-kind { display: grid; place-items: center; color: var(--text); }
+.ch-kind { display: grid; flex: none; place-items: center; color: var(--text); }
+.ch-person > :not(.truncate) { flex: none; }
 
-.ch-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.ch-actions { margin-left: auto; flex: none; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 
 .ch-members {
   height: 28px;
@@ -106,7 +109,7 @@
 /* The feed keeps its place itself (MessageList): no scroll anchoring of the engine on top of it. */
 /* The list and what floats over it: the spinner of a jump to a date and "Jump to recent messages". */
 .feed-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.messages { flex: 1; overflow-y: auto; overflow-anchor: none; padding-bottom: 12px; }
+.messages { flex: 1; overflow-y: auto; overflow-anchor: none; padding: 0 10px 12px 0; }
 .messages.detached { padding-bottom: 56px; }
 .messages::-webkit-scrollbar, .tp-scroll::-webkit-scrollbar { width: 10px; }
 .messages::-webkit-scrollbar-thumb, .tp-scroll::-webkit-scrollbar-thumb {
@@ -449,13 +452,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 12px 0 16px;
   border-bottom: 1px solid var(--border-soft);
   background: var(--bg-raised);
 }
+.tp-heading { min-width: 0; }
 .tp-title { color: var(--text-strong); font-size: 18px; font-weight: 900; line-height: 1.2; }
 .tp-sub { font-size: 13px; color: var(--text-muted); line-height: 1.2; }
-.tp-scroll { flex: 1; overflow-y: auto; padding: 8px 0; }
+.tp-scroll { flex: 1; overflow-y: auto; padding: 8px 10px 8px 0; }
 .tp-divider {
   display: flex;
   align-items: center;

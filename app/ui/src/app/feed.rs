@@ -9,6 +9,7 @@ use mostik_core::*;
 
 use crate::i18n::{NotePart, tr};
 use crate::icons::{I, Icon};
+use crate::ops::call_activity::in_call;
 use crate::{ops, time};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, status_badge};
@@ -46,19 +47,23 @@ pub(super) fn ChannelHeader() -> impl IntoView {
                             view! {
                                 <button class="ch-person" on:click=move |_| ops::open_profile(c, id.clone())>
                                     <span class="ch-face"><Avatar user=u size=24 presence=true/></span>
-                                    <span>{title}</span>
+                                    <span class="truncate" title=title>{title.clone()}</span>
                                     {status}
                                 </button>
                             }
                             .into_any()
                         }
                         None if matches!(ch.kind, ChatKind::Group { .. }) => view! {
-                            <button class="ch-person" title=tr().about_channel on:click=move |_| c.details.set(Some(DetailsTab::About))>
-                                <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span><span>{title}</span><Icon icon=I::ChevronDown size=14/>
+                            <button class="ch-person" title=title on:click=move |_| c.details.set(Some(DetailsTab::About))>
+                                <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
+                                <span class="truncate">{title.clone()}</span><Icon icon=I::ChevronDown size=14/>
                             </button>
                         }
                         .into_any(),
-                        None => view! { <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span><span>{title}</span> }.into_any(),
+                        None => view! {
+                            <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
+                            <span class="truncate" title=title>{title.clone()}</span>
+                        }.into_any(),
                     })}
                 </div>
                 <div class="ch-actions">
@@ -1110,15 +1115,6 @@ fn FeedRow(days: Memo<Vec<feed::FeedDay<(u32, u32, u32)>>>, ts: Timestamp, in_th
     view! { <MessageRow msg=msg grouped=grouped in_thread=in_thread/> }.into_any()
 }
 
-/// How many people are in the call going on in the chat, as Telemost last reported.
-fn in_call(c: Ctx, chat: &ChatId) -> Option<u32> {
-    c.meetings.with(|m| {
-        m.get(chat)
-            .filter(|m| !m.ended && m.participants > 0)
-            .map(|m| m.participants)
-    })
-}
-
 /// What a call line says, and whether it is a missed call. `anchor` is the note the line stands
 /// for (the start, or a lone end), `end` the note of its end, if it ended.
 pub(super) fn call_title(anchor: &CallNote, end: Option<&Message>, me: &UserId) -> (&'static str, bool) {
@@ -1175,11 +1171,20 @@ fn CallRow(msg: Message, end: Option<Message>, live: bool) -> impl IntoView {
         .and_then(|e| call_seconds(e, start))
         .map(|s| tr().call_lasted(s / 60));
     let chat = msg.chat_id.clone();
+    let active = {
+        let chat = chat.clone();
+        let url = anchor.url().to_owned();
+        move || {
+            c.active_calls
+                .with(|a| a.get(&chat).is_some_and(|active| url.is_empty() || active == &url))
+        }
+    };
     // How many are in the call while it goes on, as Telemost last reported.
     let people = live.then(|| {
         let chat = chat.clone();
+        let active = active.clone();
         view! {
-            {move || in_call(c, &chat).map(|n| view! {
+            {move || active().then(|| in_call(c, &chat)).flatten().map(|n| view! {
                 <span class="call-note-sep">"·"</span><span class="call-note-meta">{tr().in_call(n)}</span>
             })}
         }
@@ -1187,7 +1192,7 @@ fn CallRow(msg: Message, end: Option<Message>, live: bool) -> impl IntoView {
     // The button stays while the call goes on: a later end note removes it.
     let join = live.then(|| {
         view! {
-            {move || c.active_calls.with(|a| a.contains_key(&chat)).then(|| {
+            {move || active().then(|| {
                 let chat = chat.clone();
                 view! {
                     <button class="btn small call-join" on:click=move |_| ops::start_call(c, chat.clone())>

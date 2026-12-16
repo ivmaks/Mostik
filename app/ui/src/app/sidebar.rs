@@ -1046,9 +1046,11 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
             view! {
                 <button class=cls data-chat=data_chat.clone() on:mousedown=hold.clone() on:click=select.clone() on:contextmenu=on_ctx.clone()>
                     {icon}
-                    <span class="sb-name">{title}</span>
-                    {you}
-                    {face_status}
+                    <span class="sb-label">
+                        <span class="sb-name truncate" title=title>{title.clone()}</span>
+                        {you}
+                        {face_status}
+                    </span>
                     {typing_mark}
                     {live_call}
                     {pencil}

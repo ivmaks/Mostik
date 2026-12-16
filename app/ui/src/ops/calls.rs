@@ -37,15 +37,7 @@ pub fn start_call(c: Ctx, chat: ChatId) {
     // has it, or `create_meeting` finds it.
     let url = c
         .active_calls
-        .with_untracked(|a| a.get(&chat).cloned())
-        .and_then(|url| {
-            if url.is_empty() {
-                c.meetings
-                    .with_untracked(|m| m.get(&chat).filter(|m| !m.ended).map(|m| m.url.clone()))
-            } else {
-                Some(url)
-            }
-        });
+        .with_untracked(|a| a.get(&chat).filter(|url| !url.is_empty()).cloned());
     c.notice.set(Some(tr().call_opening.into()));
     spawn_local(async move {
         if let Err(e) = bridge::start_call(&chat.0, &label, url.as_deref()).await {

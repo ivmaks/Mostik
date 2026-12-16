@@ -98,6 +98,10 @@ pub(super) fn forget_fresh() {
     CONNECTION.set(CONNECTION.get() + 1);
 }
 
+pub(super) fn connection_mark() -> u64 {
+    CONNECTION.get()
+}
+
 thread_local! {
     /// Where the loaded history of each chat starts: the time of its oldest record, deleted
     /// messages and service records included. The next older page is asked for before it: after a
@@ -484,6 +488,7 @@ fn apply_latest(
 ) {
     match page {
         Ok(page) => {
+            super::call_activity::observe_latest(c, id, &page.messages);
             let full = !page.more;
             FRESH.with_borrow_mut(|f| f.insert(id.clone()));
             RECOUNT.with_borrow_mut(|r| r.remove(id));

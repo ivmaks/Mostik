@@ -36,6 +36,7 @@
 .ws-name > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ws-name > svg { flex: none; }
 
+/* The rows' right margin leaves room for the overlay scrollbar. */
 .sb-scroll { flex: 1; overflow-y: auto; padding: 4px 0 12px; }
 .sb-scroll::-webkit-scrollbar { width: 8px; }
 .sb-scroll::-webkit-scrollbar-thumb { background: rgba(var(--chrome-ink), 0.15); border-radius: 4px; }
@@ -145,7 +146,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 10px 0 16px;
+  padding: 0 2px 0 16px;
   border-radius: 6px;
   text-align: left;
   white-space: nowrap;
@@ -180,6 +181,9 @@
   background: rgba(var(--chrome-ink), 0.1);
 }
 .sb-name { overflow: hidden; text-overflow: ellipsis; }
+.sb-label { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; }
+.sb-label > :not(.sb-name), .sb-row[data-chat] > :not(.sb-label) { flex: none; }
+.sb-row[data-chat] > .badge { margin-left: 0; }
 .sb-you { color: rgba(var(--chrome-ink), 0.55); font-weight: 400; }
 .sb-add { color: rgba(var(--chrome-ink), 0.75); }
 

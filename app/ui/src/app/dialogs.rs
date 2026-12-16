@@ -449,10 +449,17 @@ pub(super) fn CreateChannelDialog(to: NewChannel) -> impl IntoView {
         v.push(c.snap.with(|s| s.me.clone()));
         v
     });
+    let heading = move || {
+        if step.get() == 1 {
+            tr().create_channel.to_owned()
+        } else {
+            format!("{} #{}", tr().add_people_to, name.get())
+        }
+    };
     view! {
         <Modal on_close=Callback::new(move |_| close())>
             <header>
-                <h2>{move || if step.get() == 1 { tr().create_channel.to_owned() } else { format!("{} #{}", tr().add_people_to, name.get()) }}</h2>
+                <h2 class="truncate" title=heading>{heading}</h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>
             {move || if step.get() == 1 {
@@ -633,7 +640,7 @@ pub(super) fn ChannelDetailsDialog(initial: DetailsTab) -> impl IntoView {
                         let emoji = name.with(|n| split_chat_icon(n).0.map(str::to_owned));
                         kind_icon(&Mark { kind, emoji }, 20)
                     })}
-                    <span>{title}</span>
+                    <span class="truncate" title=title>{title}</span>
                 </h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>
@@ -750,10 +757,11 @@ fn AddPeopleDialog(
         v.extend(people.with(|p| p.iter().map(|x| x.id.clone()).collect::<Vec<_>>()));
         v
     });
+    let heading = move || format!("{} #{}", tr().add_people_to, title.get());
     view! {
         <Modal nested=true on_close=on_close>
             <header>
-                <h2>{move || format!("{} #{}", tr().add_people_to, title.get())}</h2>
+                <h2 class="truncate" title=heading>{heading}</h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| on_close.run(())><Icon icon=I::X/></button>
             </header>
             <PeoplePicker chat_id=chat_id exclude=all_excluded on_pick=Callback::new(move |p: UserProfile| people.update(|v| v.push(p)))/>
@@ -918,9 +926,10 @@ pub(super) fn LeaveDialog(id: ChatId) -> impl IntoView {
         close();
         ops::leave_chat(c, id.clone());
     };
+    let heading = tr().leave_title(&title);
     view! {
         <Modal on_close=Callback::new(move |_| close())>
-            <header><h2>{tr().leave_title(&title)}</h2></header>
+            <header><h2 class="truncate" title=heading>{heading.clone()}</h2></header>
             <p>{tr().leave_confirm}</p>
             <div class="modal-actions">
                 <button class="btn" on:click=move |_| close()>{tr().cancel}</button>

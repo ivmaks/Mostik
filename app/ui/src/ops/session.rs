@@ -8,6 +8,7 @@ use crate::app::{Ctx, Phase};
 use crate::bridge::{self, LiveEvent};
 use crate::i18n::tr;
 
+use super::call_activity::{check_calls, observe_notes};
 use super::chats::{forget_fresh, jump_to_message, load_latest, open_chat};
 use super::events::handle_event;
 use super::people::refresh_presence;
@@ -34,9 +35,11 @@ pub fn apply_boot(c: Ctx, boot: Result<bridge::Boot, String>) {
                     .any(|ch| ch.id == o.chat && !c.hidden.with_untracked(|h| crate::hidden::hides(h, ch)))
             });
             let first = snapshot.sections.iter().flat_map(|s| s.chats.first()).next().cloned();
+            observe_notes(c, &snapshot.messages, false);
             c.snap.set(*snapshot);
             c.phase.set(Phase::Ready);
             c.online.set(true);
+            check_calls(c);
             refresh_presence(c);
             load_threads(c);
             super::plugins::load_plugins(c);
@@ -316,6 +319,7 @@ pub fn subscribe(c: Ctx) {
 /// progress. An open thread stays and gets the replies missed while offline.
 fn reconnected(c: Ctx, mut fresh: Snapshot) {
     forget_fresh();
+    observe_notes(c, &fresh.messages, false);
     // Directory profiles may have changed meanwhile: they load again when opened, all but the
     // one on screen.
     let open = c.profile.get_untracked();
@@ -348,6 +352,7 @@ fn reconnected(c: Ctx, mut fresh: Snapshot) {
         fresh.messages = messages;
         *s = fresh;
     });
+    check_calls(c);
     refresh_presence(c);
     load_threads(c);
     let current = c.current.get_untracked();

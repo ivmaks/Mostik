@@ -1,5 +1,6 @@
 //! UI operations. In live mode they go through the Tauri backend, in demo mode they stay local.
 
+pub(crate) mod call_activity;
 mod calls;
 mod chats;
 mod dates;

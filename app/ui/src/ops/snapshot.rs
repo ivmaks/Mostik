@@ -348,8 +348,8 @@ pub(super) fn keep_known(mut m: Message, old: &[Message]) -> Message {
 
 /// The end of a group call with its length: Telemost reports the call ended, with its start,
 /// a moment before the end note comes, which does not say how long it went.
-pub(super) fn with_call_length(mut m: Message, meetings: &std::collections::HashMap<ChatId, Meeting>) -> Message {
-    let Some(meeting) = meetings.get(&m.chat_id).filter(|meeting| meeting.ended) else {
+pub(super) fn with_call_length(mut m: Message, meeting: Option<&Meeting>) -> Message {
+    let Some(meeting) = meeting.filter(|meeting| meeting.ended) else {
         return m;
     };
     let lasted = call_seconds(&m, Some(meeting.started));

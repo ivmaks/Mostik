@@ -133,11 +133,9 @@ pub struct Ctx {
     pub call: RwSignal<Option<bridge::CallInfo>>,
     /// A call ringing for the user: the incoming call dialog shows while it is set.
     pub ring: RwSignal<Option<bridge::Ring>>,
-    /// Calls going on in chats (from their call notes), with the meeting links.
+    /// Calls going on in chats, with the meeting links.
     pub active_calls: Memo<std::collections::BTreeMap<ChatId, String>>,
-    /// The latest call of every chat Telemost reported since the connection, with its start and
-    /// the number of people in it.
-    pub meetings: RwSignal<std::collections::HashMap<ChatId, Meeting>>,
+    pub call_activity: RwSignal<std::collections::HashMap<ChatId, crate::ops::call_activity::CallActivity>>,
     /// Followed threads with their unread replies, newest first.
     pub threads: RwSignal<Vec<FollowedThread>>,
     /// People picked from `@` suggestions or named in an edited message, by the name the

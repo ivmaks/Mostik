@@ -6,6 +6,7 @@ use mostik_core::*;
 use crate::app::Ctx;
 use crate::bridge::LiveEvent;
 
+use super::call_activity::{observe_meeting, observe_notes};
 use super::chats::{drop_chat, forget_fresh, peer_seen};
 use super::messages::set_pinned;
 use super::people::{LAST_HEARTBEAT, apply_presence};
@@ -60,7 +61,11 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
             if !mentioned.is_empty() {
                 c.snap.update(|s| s.learn_users(mentioned));
             }
-            let message = c.meetings.with_untracked(|m| with_call_length(*message, m));
+            observe_notes(c, std::slice::from_ref(&message), true);
+            let message = c.call_activity.with_untracked(|calls| {
+                let meeting = calls.get(&message.chat_id).and_then(|call| call.meeting());
+                with_call_length(*message, meeting)
+            });
             upsert(c, message, author)
         }
         LiveEvent::Deleted {
@@ -144,8 +149,6 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
         LiveEvent::Connection { online } => {
             if !online {
                 forget_fresh();
-                // Telemost reports a call when it changes: one going on may change unseen now.
-                c.meetings.update(|m| m.retain(|_, m| m.ended));
             }
             c.online.set(online)
         }
@@ -165,7 +168,12 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 None => hold_role(chat_id, role),
             })
         }
-        LiveEvent::ChatRemoved { chat_id } => drop_chat(c, &chat_id),
+        LiveEvent::ChatRemoved { chat_id } => {
+            c.call_activity.update(|calls| {
+                calls.remove(&chat_id);
+            });
+            drop_chat(c, &chat_id);
+        }
         LiveEvent::ChatChanged {
             chat_id,
             name,
@@ -208,9 +216,7 @@ pub fn handle_event(c: Ctx, ev: LiveEvent) {
                 c.snap.update(|s| apply_starred(s, chats));
             }
         }
-        LiveEvent::Meeting(m) => c.meetings.update(|list| {
-            list.insert(m.chat_id.clone(), m);
-        }),
+        LiveEvent::Meeting(m) => observe_meeting(c, m),
         LiveEvent::Paused { pause } => {
             if c.snap.with_untracked(|s| s.paused != pause) {
                 c.snap.update(|s| s.paused = pause);

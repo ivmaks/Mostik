@@ -77,3 +77,4 @@ button:disabled { opacity: 0.4; cursor: default; }
   flex-direction: column;
   background: linear-gradient(160deg, var(--frame-a) 0%, var(--frame-b) 55%, var(--frame-c) 100%);
 }
+.truncate { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

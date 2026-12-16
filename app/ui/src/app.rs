@@ -98,6 +98,7 @@ pub fn App() -> impl IntoView {
         })
     });
     let settings = RwSignal::new(Settings::load());
+    let call_activity = RwSignal::new(Default::default());
     let c = Ctx {
         snap,
         current: RwSignal::new(ChatId(String::new())),
@@ -165,8 +166,14 @@ pub fn App() -> impl IntoView {
         now: RwSignal::new(js_sys::Date::now()),
         call: RwSignal::new(None),
         ring: RwSignal::new(None),
-        active_calls: Memo::new(move |_| snap.with(Snapshot::active_calls)),
-        meetings: RwSignal::new(Default::default()),
+        active_calls: Memo::new(move |_| {
+            if !live {
+                snap.with(Snapshot::active_calls)
+            } else {
+                call_activity.with(ops::call_activity::active_calls)
+            }
+        }),
+        call_activity,
         threads: RwSignal::new(vec![]),
         picked: RwSignal::new(Default::default()),
         deleted: RwSignal::new(Default::default()),
@@ -241,6 +248,10 @@ pub fn App() -> impl IntoView {
         Duration::from_secs(9 * 60),
     );
     set_interval(move || ops::expire_presence(c), Duration::from_secs(60));
+    set_interval(
+        move || ops::call_activity::check_calls(c),
+        ops::call_activity::CHECK_INTERVAL,
+    );
     Effect::new(move |_| c.drafts.with(drafts::save));
     Effect::new(move |_| c.chat_order.with(order::save));
     Effect::new(move |_| c.hidden.with(hidden::save));
@@ -740,36 +751,40 @@ fn Workspace() -> impl IntoView {
                     <Sidebar/>
                     <div class="resizer" title=tr().drag_to_resize
                         on:mousedown=move |e| { e.prevent_default(); c.dragging.set(Some(Drag::Sidebar)); }></div>
-                    <main class="main">
+                    <div class="workspace-content">
                         <Show when=move || !c.online.get()>
-                            <div class="offline-banner">{tr().offline}</div>
+                            <div class="offline-banner" role="status">{tr().offline}</div>
                         </Show>
-                        {move || if c.view.get() == ViewMode::Drafts {
-                            view! { <DraftsView/> }.into_any()
-                        } else if c.view.get() == ViewMode::Threads {
-                            view! { <ThreadsView/> }.into_any()
-                        } else if c.view.get() == ViewMode::PluginChat {
-                            view! { <PluginChatView/> }.into_any()
-                        } else {
-                            view! {
-                                <ChannelHeader/>
-                                {move || match c.chat_tab.get() {
-                                    ChatTab::Pins => view! { <PinsView/> }.into_any(),
-                                    ChatTab::Files => view! { <FilesView/> }.into_any(),
-                                    ChatTab::Messages => view! { <MessageList/><Composer/> }.into_any(),
+                        <div class="workspace-panes">
+                            <main class="main">
+                                {move || if c.view.get() == ViewMode::Drafts {
+                                    view! { <DraftsView/> }.into_any()
+                                } else if c.view.get() == ViewMode::Threads {
+                                    view! { <ThreadsView/> }.into_any()
+                                } else if c.view.get() == ViewMode::PluginChat {
+                                    view! { <PluginChatView/> }.into_any()
+                                } else {
+                                    view! {
+                                        <ChannelHeader/>
+                                        {move || match c.chat_tab.get() {
+                                            ChatTab::Pins => view! { <PinsView/> }.into_any(),
+                                            ChatTab::Files => view! { <FilesView/> }.into_any(),
+                                            ChatTab::Messages => view! { <MessageList/><Composer/> }.into_any(),
+                                        }}
+                                    }.into_any()
                                 }}
-                            }.into_any()
-                        }}
-                    </main>
-                    <Show when=pane_open>
-                        <div class="resizer pane-resizer" title=tr().drag_to_resize
-                            on:mousedown=move |e| { e.prevent_default(); c.dragging.set(Some(Drag::Thread)); }></div>
-                        {move || if c.profile.get().is_some() {
-                            view! { <ProfilePane/> }.into_any()
-                        } else {
-                            view! { <ThreadPane/> }.into_any()
-                        }}
-                    </Show>
+                            </main>
+                            <Show when=pane_open>
+                                <div class="resizer pane-resizer" title=tr().drag_to_resize
+                                    on:mousedown=move |e| { e.prevent_default(); c.dragging.set(Some(Drag::Thread)); }></div>
+                                {move || if c.profile.get().is_some() {
+                                    view! { <ProfilePane/> }.into_any()
+                                } else {
+                                    view! { <ThreadPane/> }.into_any()
+                                }}
+                            </Show>
+                        </div>
+                    </div>
                 </div>
             </div>
             {move || c.ctx_menu.get().map(|menu| view! { <ContextMenu menu=menu/> })}
