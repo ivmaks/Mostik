@@ -17,7 +17,6 @@ edition = "2024"
 rust-version = "1.94"
 authors = ["Ivan Tsarev"]
 license = "MIT"
-description = "Unofficial Slack-like desktop client for Yandex Telemost"
 
 [workspace.dependencies]
 mostik-core = { path = "crates/mostik-core" }

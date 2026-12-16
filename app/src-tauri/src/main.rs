@@ -265,6 +265,37 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// A debug build holds the interface from the last `scripts/ui.sh build`: `cargo run` does not
+/// build it (`cargo tauri dev` does). Older than its sources, it may not fit the backend.
+#[cfg(debug_assertions)]
+fn warn_stale_ui() {
+    use std::path::Path;
+    use std::time::SystemTime;
+    fn newest(path: &Path) -> Option<SystemTime> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return meta.modified().ok();
+        }
+        std::fs::read_dir(path).ok()?.flatten().filter_map(|e| newest(&e.path())).max()
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let Some(built) = newest(&root.join("app/ui/dist/mostik_ui_bg.wasm")) else {
+        return;
+    };
+    let sources = [
+        "app/ui/src",
+        "app/ui/assets",
+        "app/ui/index.html",
+        "app/ui/Cargo.toml",
+        "crates/mostik-core/src",
+        "crates/mostik-ipc/src",
+        "crates/mostik-plugin-api/src",
+    ];
+    if sources.iter().filter_map(|s| newest(&root.join(s))).any(|t| t > built) {
+        eprintln!("warning: app/ui/dist is older than the UI sources; run `cargo tauri dev` or `scripts/ui.sh build`");
+    }
+}
+
 fn main() {
     // Started again as the voice message decoder (see `voice::decode_apart`): no app, no window.
     if let Some(code) = voice::child_main() {
@@ -274,6 +305,8 @@ fn main() {
     if let Some(code) = mcp::child_main() {
         std::process::exit(code);
     }
+    #[cfg(debug_assertions)]
+    warn_stale_ui();
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();

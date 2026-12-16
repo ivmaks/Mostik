@@ -50,6 +50,7 @@ fn spelling_dir() -> Option<PathBuf> {
 /// Writes the dictionaries and shows them to enchant. To be called first in `main`, while the
 /// process has one thread: it sets an environment variable, before GLib reads it once for good.
 pub fn install() {
+    quiet_missing_providers();
     let Some(dir) = spelling_dir() else {
         return;
     };
@@ -60,6 +61,24 @@ pub fn install() {
     let dirs = data_dirs(&dir, std::env::var_os(ENV).as_deref());
     // SAFETY: `main` calls this before it starts Tauri, so no other thread reads the environment.
     unsafe { std::env::set_var(ENV, dirs) };
+}
+
+/// Enchant loads every provider in its folder, and a distribution may ship one whose library is
+/// not installed (Arch: aspell, hspell, nuspell, voikko). Each then warns on every start, though
+/// hunspell checks spelling as before: those warnings are dropped, any other goes out as it was.
+fn quiet_missing_providers() {
+    use gtk::glib;
+    glib::log_set_handler(
+        Some("libenchant"),
+        glib::LogLevels::LEVEL_WARNING,
+        false,
+        false,
+        |domain, level, message| {
+            if !message.contains("Error loading plugin") {
+                glib::log_default_handler(domain, level, Some(message));
+            }
+        },
+    );
 }
 
 /// `XDG_DATA_DIRS` with `ours` in front; unset or empty, it means `/usr/local/share:/usr/share`.

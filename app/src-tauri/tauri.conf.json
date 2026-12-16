@@ -5,6 +5,7 @@
   "identifier": "dev.mostik.client",
   "build": {
     "frontendDist": "../ui/dist",
+    "beforeDevCommand": { "script": "bash ../scripts/ui.sh build", "wait": true },
     "beforeBuildCommand": "bash ../scripts/ui.sh build --release"
   },
   "app": {

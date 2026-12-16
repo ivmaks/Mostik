@@ -72,7 +72,7 @@ cargo install tauri-cli --version 2.12.4 --locked
 
 ```bash
 scripts/ui.sh serve                              # интерфейс в браузере на демо-данных: http://127.0.0.1:1420
-scripts/ui.sh build && cargo run -p mostik-app   # приложение
+cargo tauri dev                                  # приложение: сначала собирает интерфейс
 cargo tauri build                                # AppImage на Linux, установщик на Windows
 cargo tauri build --bundles app,dmg              # .app и DMG на macOS
 cargo test --workspace                           # тесты
