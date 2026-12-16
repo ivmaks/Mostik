@@ -246,6 +246,11 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
                     "main window: refused to leave the app for {}",
                     url.origin().ascii_serialization()
                 );
+                // `cargo tauri dev` without the flag serves the UI over its own HTTP server.
+                #[cfg(debug_assertions)]
+                if url.host_str() == Some("127.0.0.1") {
+                    eprintln!("hint: start Mostik with `cargo tauri dev --no-dev-server`");
+                }
             }
             own
         })
@@ -266,7 +271,7 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
 }
 
 /// A debug build holds the interface from the last `scripts/ui.sh build`: `cargo run` does not
-/// build it (`cargo tauri dev` does). Older than its sources, it may not fit the backend.
+/// build it (`cargo tauri dev --no-dev-server` does). Older than its sources, it may not fit the backend.
 #[cfg(debug_assertions)]
 fn warn_stale_ui() {
     use std::path::Path;
@@ -296,7 +301,9 @@ fn warn_stale_ui() {
         "crates/mostik-plugin-api/src",
     ];
     if sources.iter().filter_map(|s| newest(&root.join(s))).any(|t| t > built) {
-        eprintln!("warning: app/ui/dist is older than the UI sources; run `cargo tauri dev` or `scripts/ui.sh build`");
+        eprintln!(
+            "warning: app/ui/dist is older than the UI sources; run `cargo tauri dev --no-dev-server` or `scripts/ui.sh build`"
+        );
     }
 }
 
