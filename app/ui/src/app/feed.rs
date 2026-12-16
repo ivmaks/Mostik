@@ -14,6 +14,7 @@ use crate::{ops, time};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, status_badge};
 use super::dates::JumpBar;
+use super::fit_name::FitName;
 use super::menus::{open_menu_below_center, open_menu_below_end};
 use super::message::{MessageRow, Outbox};
 use super::state::{ChatTab, Ctx, CtxMenu, CtxTarget, DetailsTab, ListPlace, close_menus, ctx};
@@ -47,22 +48,24 @@ pub(super) fn ChannelHeader() -> impl IntoView {
                             view! {
                                 <button class="ch-person" on:click=move |_| ops::open_profile(c, id.clone())>
                                     <span class="ch-face"><Avatar user=u size=24 presence=true/></span>
-                                    <span class="truncate" title=title>{title.clone()}</span>
+                                    <FitName name=title/>
                                     {status}
                                 </button>
                             }
                             .into_any()
                         }
-                        None if matches!(ch.kind, ChatKind::Group { .. }) => view! {
-                            <button class="ch-person" title=title on:click=move |_| ops::open_details(c, DetailsTab::About)>
-                                <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
-                                <span class="truncate">{title.clone()}</span><Icon icon=I::ChevronDown size=14/>
-                            </button>
+                        None if matches!(ch.kind, ChatKind::Group { .. }) => {
+                            let tooltip = title.clone();
+                            view! {
+                                <button class="ch-person" title=tooltip on:click=move |_| ops::open_details(c, DetailsTab::About)>
+                                    <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
+                                    <FitName name=title/><Icon icon=I::ChevronDown size=14/>
+                                </button>
+                            }.into_any()
                         }
-                        .into_any(),
                         None => view! {
                             <span class="ch-kind">{kind_icon(&Mark::of(&ch), 18)}</span>
-                            <span class="truncate" title=title>{title.clone()}</span>
+                            <FitName name=title/>
                         }.into_any(),
                     })}
                 </div>

@@ -17,6 +17,7 @@ use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon, place_tit
 use super::composer::Composer;
 use super::drafts::{self, DraftKey};
 use super::feed::{Feed, call_title, chat_note_text, first_row_from, row_offset, top_row};
+use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
 use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
 use super::text::render_text;
@@ -163,9 +164,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
             <header class="tp-header">
                 <div class="tp-heading">
                     <div class="tp-title">{tr().thread}</div>
-                    <div class="tp-sub truncate" title=move || shown.get().then(|| title.get())>
-                        {move || shown.get().then(|| title.get())}
-                    </div>
+                    {move || shown.get().then(|| view! { <FitName class="tp-sub" name=title.get()/> })}
                 </div>
                 <button class="icon-btn" title=tr().close on:click=move |_| ops::close_thread(c)>
                     <Icon icon=I::X/>
@@ -352,7 +351,11 @@ pub(super) fn DmList() -> impl IntoView {
                         {face.map(|u| view! { <Avatar user=u size=36 presence=true/> })}
                         <span class="dm-body">
                             <span class="dm-top">
-                                <span class="dm-name">{title}{(ch.kind == ChatKind::Notes).then(|| view! { <span class="sb-you">{tr().you_short}</span> })}{status}</span>
+                                <span class="dm-name dm-label">
+                                    <FitName name=title/>
+                                    {(ch.kind == ChatKind::Notes).then(|| view! { <span class="sb-you">{tr().you_short}</span> })}
+                                    {status}
+                                </span>
                                 <span class="dm-time">{when}</span>
                             </span>
                             <span class="dm-preview">{preview}</span>

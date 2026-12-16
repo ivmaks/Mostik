@@ -15,6 +15,7 @@ use crate::modal::Modal;
 use crate::{bridge, folders, ops};
 
 use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon};
+use super::fit_name::FitName;
 use super::message::{ForwardedBlock, delete_preview};
 use super::org::in_current_org;
 use super::scoped_window_listener;
@@ -708,7 +709,7 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
                         let emoji = name.with(|n| split_chat_icon(n).0.map(str::to_owned));
                         kind_icon(&Mark { kind, emoji }, 20)
                     })}
-                    <span class="truncate" title=title>{title}</span>
+                    {move || view! { <FitName name=title()/> }}
                 </h2>
                 <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>

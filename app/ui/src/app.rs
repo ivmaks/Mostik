@@ -12,6 +12,7 @@ mod feed;
 mod field;
 mod file_kind;
 mod files;
+mod fit_name;
 mod hint_card;
 mod info_sign;
 mod menus;

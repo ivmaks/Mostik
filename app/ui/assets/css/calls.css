@@ -125,6 +125,8 @@
 .dm-body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .dm-top { display: flex; align-items: baseline; gap: 8px; }
 .dm-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dm-label { display: flex; align-items: baseline; min-width: 0; }
+.dm-label > :not(.fit-name) { flex: none; }
 .dm-time { margin-left: auto; font-size: 12px; opacity: 0.7; flex: none; }
 .dm-preview { font-size: 13px; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drafts-list { padding: 8px 10px 8px 0; }

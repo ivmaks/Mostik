@@ -95,7 +95,6 @@
 .sb-section-head:hover .sb-section-title,
 .sb-section-head.menu-open .sb-section-title,
 .sb-section-head:focus-within .sb-section-title { padding-right: 64px; }
-.sb-section-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* An icon-less title starts where a section icon would; its caret sits in the gap on the left. */
 .sb-section-slot { position: absolute; left: 2px; top: 6px; width: 16px; height: 16px; display: grid; place-items: center; }
 .sb-section-slot > * { grid-area: 1 / 1; }
@@ -180,7 +179,7 @@
   border-radius: 4px;
   background: rgba(var(--chrome-ink), 0.1);
 }
-.sb-name { overflow: hidden; text-overflow: ellipsis; }
+.sb-name:not(.fit-name) { overflow: hidden; text-overflow: ellipsis; }
 .sb-label { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; }
 .sb-label > :not(.sb-name), .sb-row[data-chat] > :not(.sb-label) { flex: none; }
 .sb-row[data-chat] > .badge { margin-left: 0; }

@@ -15,6 +15,7 @@ use crate::{bridge, folders, hidden, ops, order};
 
 use super::avatar::{Avatar, Mark, chat_face, chat_person, display_title, kind_icon, status_view};
 use super::feed::typers;
+use super::fit_name::FitName;
 use super::menus::open_menu_below;
 use super::org::{in_current_org, org_name};
 use super::state::{ChatDrag, Ctx, CtxMenu, CtxTarget, DropAt, NewChannel, ViewMode, ctx};
@@ -295,7 +296,7 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
             <div class="sb-section-head">
                 <div class="sb-section-title with-icon">
                     <span class="sb-section-slot"><span class="sb-section-icon"><Icon icon=icon size=15/></span></span>
-                    <span class="sb-section-name">{title}</span>
+                    <FitName name=title.to_owned()/>
                 </div>
             </div>
         }
@@ -310,11 +311,12 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
                         let id = id.clone();
                         move || joining.with(|j| j.as_ref() == Some(&id))
                     };
+                    let hint = tr().members_count(ch.member_count);
                     view! {
-                        <button class="sb-row" disabled=busy.clone() title=tr().members_count(ch.member_count)
+                        <button class="sb-row" disabled=busy.clone() title=hint.clone()
                             on:click=move |_| join(id.clone())>
                             <span class="sb-icon">{kind_icon(&Mark::of(&ch), 15)}</span>
-                            <span class="sb-name">{split_chat_icon(&ch.name).1.to_owned()}</span>
+                            <FitName class="sb-name" name=split_chat_icon(&ch.name).1.to_owned() tooltip_hint=hint.clone()/>
                             <span class="sb-join">{tr().join_btn}</span>
                         </button>
                     }
@@ -329,12 +331,12 @@ fn FoundElsewhere(found: Memo<(Vec<Chat>, Vec<User>)>) -> impl IntoView {
                     let title = u.title.clone().unwrap_or_default();
                     let name = u.display_name.clone();
                     view! {
-                        <button class="sb-row" data-person="" title=title on:click=move |_| {
+                        <button class="sb-row" data-person="" title=title.clone() on:click=move |_| {
                             c.sb_query.set(String::new());
                             ops::message_user(c, id.clone());
                         }>
                             <span class="sb-icon face"><Avatar user=u size=20/></span>
-                            <span class="sb-name">{name}</span>
+                            <FitName class="sb-name" name=name tooltip_hint=title.clone()/>
                         </button>
                     }
                 }).collect_view()}
@@ -553,7 +555,7 @@ fn SidebarSection(section: Section) -> impl IntoView {
                             <Icon icon=I::ChevronDown size=12/>
                         </span>
                     </span>
-                    <span class="sb-section-name">{tr().section(&section.id, &section.title)}</span>
+                    <FitName name=tr().section(&section.id, &section.title)/>
                 </button>
                 // "+" and "⋮" on hover, as in Slack: they work even when the section is collapsed.
                 <div class="sb-section-tools">
@@ -1062,7 +1064,7 @@ fn ChatRow(id: ChatId, section: String) -> impl IntoView {
                 <button class=cls data-chat=data_chat.clone() on:mousedown=hold.clone() on:click=select.clone() on:contextmenu=on_ctx.clone()>
                     {icon}
                     <span class="sb-label">
-                        <span class="sb-name truncate" title=title>{title.clone()}</span>
+                        <FitName class="sb-name" name=title/>
                         {you}
                         {face_status}
                     </span>
@@ -1121,7 +1123,7 @@ fn PluginChats() -> impl IntoView {
                     <button class="sb-row" class:selected=selected class:unread=has_unread title=tr().plugin_chats
                         on:click=move |_| super::open_plugin_chat(c, open.clone())>
                         <span class="sb-icon">{super::plugins::plugin_icon(icon.as_ref(), 15)}</span>
-                        <span class="sb-name">{name}</span>
+                        <FitName class="sb-name" name=name tooltip_hint=tr().plugin_chats.to_owned()/>
                         {has_unread.then(|| view! { <span class="badge">{unread}</span> })}
                     </button>
                 }
