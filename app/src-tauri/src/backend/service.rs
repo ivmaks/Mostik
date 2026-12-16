@@ -1004,7 +1004,7 @@ async fn fetch(app: &AppHandle, live: &Live, file_id: &str) -> Result<Vec<u8>, S
         cached.fetch_sub(len, Ordering::SeqCst);
         return Ok(bytes);
     }
-    if !file_path(app, file_id).is_some_and(|path| cache_image(&path, &bytes).is_ok()) {
+    if file_path(app, file_id).is_none_or(|path| cache_image(&path, &bytes).is_err()) {
         cached.fetch_sub(len, Ordering::SeqCst);
     }
     Ok(bytes)
