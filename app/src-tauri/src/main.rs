@@ -276,7 +276,11 @@ fn warn_stale_ui() {
         if !meta.is_dir() {
             return meta.modified().ok();
         }
-        std::fs::read_dir(path).ok()?.flatten().filter_map(|e| newest(&e.path())).max()
+        std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .filter_map(|e| newest(&e.path()))
+            .max()
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let Some(built) = newest(&root.join("app/ui/dist/mostik_ui_bg.wasm")) else {
