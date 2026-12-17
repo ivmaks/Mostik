@@ -228,8 +228,28 @@ pub fn dismiss_new(c: Ctx, feed: &Feed) {
     forget_new(c, feed);
 }
 
+/// Something has come unread in `feed`, with nothing unread there before: it alone is new once the user has
+/// seen what was new as they opened the feed, or has answered it.
+fn renew(c: Ctx, feed: &Feed) {
+    let Some(mark) = c.fresh.with_untracked(|f| f.get(feed).copied()) else {
+        return;
+    };
+    if mark.seen || answered(c, feed, mark.upto) {
+        forget_new(c, feed);
+    }
+}
+
+/// Whether the user has written in `feed` after message number `upto`, as far as it is loaded.
+fn answered(c: Ctx, (chat, parent): &Feed, upto: u64) -> bool {
+    c.snap.with_untracked(|s| {
+        s.messages
+            .iter()
+            .any(|m| m.chat_id == *chat && m.thread_parent == *parent && m.author == s.me && m.seq_no > upto)
+    })
+}
+
 /// What was new in a chat or thread is so no more once the user leaves it, or once something comes unread
-/// after they have seen it: that is what is new then.
+/// after they have seen or answered it: that is what is new then.
 pub fn watch_new(c: Ctx) {
     Effect::new(move |_| {
         let (current, thread) = (c.current.get(), c.thread.get());
@@ -251,12 +271,7 @@ pub fn watch_new(c: Ctx) {
             .collect();
         for (feed, _) in now.iter().filter(|(_, any)| *any) {
             if before.iter().flatten().any(|(of, any)| of == feed && !any) {
-                c.fresh.try_maybe_update(|f| {
-                    (
-                        f.get(feed).is_some_and(|mark| mark.seen) && f.remove(feed).is_some(),
-                        (),
-                    )
-                });
+                renew(c, feed);
             }
         }
         now
@@ -582,6 +597,43 @@ mod tests {
         // What comes after them joins them.
         let both = joined(Some(mark(20, 200)), Some(fresh)).unwrap();
         assert_eq!((both.seq, both.count), (10, 11));
+    }
+
+    /// What comes after the user's answer to the new messages is new alone, though they have not seen the line
+    /// of those; with no answer it joins them.
+    #[test]
+    fn what_comes_after_the_answer_is_new_alone() {
+        let c = crate::ops::test_ctx();
+        let id = ChatId("general".into());
+        let feed = (id.clone(), None);
+        let set = |list: &[(Timestamp, u64, &str)], unread, seen| {
+            let mut s = mostik_core::mock::demo(0);
+            s.me = UserId("me".into());
+            s.messages = messages(list);
+            for m in &mut s.messages {
+                (m.chat_id, m.thread_parent) = (id.clone(), None);
+            }
+            let last = s.messages.last().expect("a message").seq_no;
+            let ch = s.chats.iter_mut().find(|ch| ch.id == id).expect("a chat");
+            (ch.unread, ch.last_seq, ch.seen_seq, ch.seen_ts) = (unread, last, Some(seen), seen * 10);
+            ch.uncounted.clear();
+            c.snap.set(s);
+        };
+        let new = || untrack(|| new_mark(c, &feed)).map(|mark| (mark.seq, mark.count));
+        c.current.set(id.clone());
+        let opened = [(70, 7, "anna"), (80, 8, "boris")];
+        set(&opened, 2, 6);
+        keep(c, feed.clone());
+
+        let more = [opened[0], opened[1], (100, 10, "anna")];
+        set(&more, 1, 8);
+        renew(c, &feed);
+        assert_eq!(new(), Some((6, 3)));
+
+        let answered = [opened[0], opened[1], (90, 9, "me"), (100, 10, "anna")];
+        set(&answered, 1, 9);
+        renew(c, &feed);
+        assert_eq!(new(), Some((9, 1)));
     }
 
     #[test]
