@@ -449,18 +449,23 @@ pub(super) fn MessageList() -> impl IntoView {
     // the bottom too, and the list keeps its place while it changes.
     let outgoing = Memo::new(move |_| {
         let id = c.current.get();
-        c.outbox.with(|o| {
+        let sending = c.outbox.with(|o| {
             o.iter()
                 .filter(|m| m.chat == id && m.thread.is_none())
                 .map(|m| (m.id.clone(), m.failed.is_some()))
                 .collect::<Vec<_>>()
-        })
+        });
+        (id, sending)
     });
-    Effect::new(move |seen: Option<Vec<(String, bool)>>| {
+    Effect::new(move |seen: Option<Sending>| {
         let now = outgoing.get();
-        if let Some(seen) = seen
-            && now.iter().any(|(id, _)| !seen.iter().any(|(s, _)| s == id))
-        {
+        if seen.is_some_and(|seen| just_sent(&seen, &now)) {
+            // The place left is not gone back to any more, nor asked for.
+            if resuming.get_value().is_some() {
+                ops::drop_resume(c);
+            }
+            resuming.set_value(None);
+            waiting.set_value(false);
             stick.set(true);
         }
         now
@@ -969,6 +974,15 @@ pub(super) fn MessageList() -> impl IntoView {
             <NewBar new=new list=list_ref off=Signal::derive(move || stretch.get() || c.jumping.with(Option::is_some))/>
         </div>
     }
+}
+
+/// A chat and the messages on their way to it: their numbers and whether they have failed.
+type Sending = (ChatId, Vec<(String, bool)>);
+
+/// Whether the user has sent one more message to the chat open, going from `was` to `now`: not as they go to
+/// another chat with messages of its own on their way.
+fn just_sent(was: &Sending, now: &Sending) -> bool {
+    was.0 == now.0 && now.1.iter().any(|(id, _)| !was.1.iter().any(|(old, _)| old == id))
 }
 
 /// Whether the line "New" of `list` is in its view.
@@ -1673,6 +1687,22 @@ mod tests {
             day.set(2);
             assert_eq!(shown.get(), tr().yesterday);
         });
+    }
+
+    /// A message on its way to the chat open is the user's to see at the bottom; those of another chat they
+    /// go to were sent before, and one that fails or goes leaves the list where it is.
+    #[test]
+    fn a_message_sent_to_the_open_chat_takes_the_list_to_the_bottom() {
+        let sending = |chat: &str, ids: &[(&str, bool)]| {
+            let ids = ids.iter().map(|(id, failed)| ((*id).to_owned(), *failed)).collect();
+            (ChatId(chat.into()), ids)
+        };
+        let one = sending("a", &[("1", false)]);
+        assert!(just_sent(&sending("a", &[]), &one));
+        assert!(just_sent(&one, &sending("a", &[("1", false), ("2", false)])));
+        assert!(!just_sent(&one, &sending("a", &[("1", true)])));
+        assert!(!just_sent(&one, &sending("a", &[])));
+        assert!(!just_sent(&one, &sending("b", &[("3", false)])));
     }
 
     /// A date closed leaves the user where it was; one left with its chat does not.
