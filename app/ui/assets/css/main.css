@@ -126,6 +126,8 @@
   color: var(--text-strong);
   font-size: 28px;
   font-weight: 900;
+  /* Also as a button, whose lines are centered. */
+  text-align: left;
 }
 .intro p { margin: 6px 0 0; color: var(--text-muted); }
 
