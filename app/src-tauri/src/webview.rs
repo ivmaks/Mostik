@@ -60,7 +60,9 @@ pub fn raise<R: Runtime>(window: &WebviewWindow<R>) {
         #[cfg(target_os = "linux")]
         {
             let title = window.title().unwrap_or_default();
-            match tauri::async_runtime::spawn_blocking(move || imp::kwin_activate(&title)).await {
+            match tauri::async_runtime::spawn_blocking(move || imp::kwin_activate(std::process::id(), Some(&title)))
+                .await
+            {
                 Ok(Ok(())) => {
                     if got_focus(&window).await {
                         return;
@@ -73,6 +75,18 @@ pub fn raise<R: Runtime>(window: &WebviewWindow<R>) {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = window.set_focus();
+    });
+}
+
+/// Brings the window of another process forward under KDE Plasma, as [`raise`] does with Mostik's
+/// own: the browser of a call, whose window KWin does not let forward at its own request after a
+/// click in Mostik. Goes on in the background.
+#[cfg(target_os = "linux")]
+pub fn raise_process(pid: u32) {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = imp::kwin_activate(pid, None) {
+            eprintln!("window of process {pid} not raised by KWin: {e}");
+        }
     });
 }
 
@@ -178,17 +192,20 @@ fn spelling_languages(locale: &str) -> Vec<String> {
 }
 
 /// The KWin script that unminimizes and activates the window of process `pid` titled `title`
-/// (KWin may add ` <2>` to a title another window has too). KWin 5 names things otherwise.
+/// (KWin may add ` <2>` to a title another window has too), or without a title the first ordinary
+/// window of the process. KWin 5 names things otherwise.
 #[cfg(any(target_os = "linux", test))]
-fn kwin_script(pid: u32, title: &str) -> String {
-    let title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_owned());
+fn kwin_script(pid: u32, title: Option<&str>) -> String {
+    let title = serde_json::to_string(&title).unwrap_or_else(|_| "\"\"".to_owned());
     format!(
         r#"const title = {title};
 const windows = workspace.windowList ? workspace.windowList() : workspace.clientList();
 for (const w of windows) {{
-    if (w.pid !== {pid} || !(w.caption === title || w.caption.startsWith(title + " <"))) continue;
+    if (w.pid !== {pid} || !w.normalWindow) continue;
+    if (title !== null && w.caption !== title && !w.caption.startsWith(title + " <")) continue;
     w.minimized = false;
     if ("activeWindow" in workspace) workspace.activeWindow = w; else workspace.activeClient = w;
+    break;
 }}
 "#
     )
@@ -284,12 +301,12 @@ mod imp {
         context.set_spell_checking_enabled(enabled);
     }
 
-    /// Asks KWin to unminimize and activate this process's window titled `title`, by loading a
-    /// script into it over D-Bus (`org.kde.kwin.Scripting`), as `kdotool` does: a script runs
-    /// inside KWin, so focus stealing prevention, which refuses a window that asks by itself
-    /// without the user's activation token, does not apply. Only under KDE Plasma; an error
-    /// elsewhere or when KWin does not answer.
-    pub fn kwin_activate(title: &str) -> Result<(), String> {
+    /// Asks KWin to unminimize and activate a window (see `kwin_script`), by loading a script into
+    /// it over D-Bus (`org.kde.kwin.Scripting`), as `kdotool` does: a script runs inside KWin, so
+    /// focus stealing prevention, which refuses a window that asks by itself without the user's
+    /// activation token, does not apply. Only under KDE Plasma; an error elsewhere or when KWin
+    /// does not answer.
+    pub fn kwin_activate(pid: u32, title: Option<&str>) -> Result<(), String> {
         use webkit2gtk::gio::{self, BusType, DBusCallFlags};
         use webkit2gtk::glib::{ToVariant, Variant, VariantTy};
 
@@ -301,14 +318,14 @@ mod imp {
         // unload or delete the other's.
         static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let pid = std::process::id();
+        let own = std::process::id();
         // The user's own folder only: in a shared one, such as `/tmp`, another user could put a
         // script of theirs at the name. Plasma always has one.
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
             .filter(|d| d.is_absolute())
             .ok_or("no XDG_RUNTIME_DIR")?;
-        let path = dir.join(format!("mostik-raise-{pid}.js"));
+        let path = dir.join(format!("mostik-raise-{own}.js"));
         // A file of an earlier raise that went wrong; then a new one, open to the user only.
         let _ = std::fs::remove_file(&path);
         {
@@ -324,7 +341,7 @@ mod imp {
                 .map_err(|e| e.to_string())?;
         }
         let path_text = path.to_string_lossy().into_owned();
-        let name = format!("mostik-raise-{pid}");
+        let name = format!("mostik-raise-{own}");
         let bus = gio::bus_get_sync(BusType::Session, None::<&gio::Cancellable>).map_err(|e| e.to_string())?;
         let call = |object: &str, method: &str, args: Option<&Variant>, reply: Option<&VariantTy>| {
             let interface = if object == "/Scripting" {
@@ -556,13 +573,14 @@ mod tests {
 
     #[test]
     fn the_kwin_script_finds_the_window_by_process_and_title() {
-        let script = kwin_script(42, "(3) Мостик | \"x\"");
+        let script = kwin_script(42, Some("(3) Мостик | \"x\""));
         assert!(
             script.starts_with("const title = \"(3) Мостик | \\\"x\\\"\";\n"),
             "{script}"
         );
         assert!(script.contains("w.pid !== 42"));
         assert!(script.contains("workspace.activeWindow = w"));
+        assert!(kwin_script(42, None).starts_with("const title = null;\n"));
     }
 
     #[test]

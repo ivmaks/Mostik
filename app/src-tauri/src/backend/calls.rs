@@ -230,6 +230,12 @@ fn person_to_ring(chat_id: &str, me: &UserId) -> Result<Option<UserId>, String> 
     }
 }
 
+/// Whether a meeting may be started in chat `chat_id`: not in a channel, where Telemost refuses
+/// `create_meeting` to everyone, admins too, and its own client shows no call button.
+fn starts_meetings(chat_id: &str) -> bool {
+    convert::chat_kind(chat_id, None, false) != ChatKind::Broadcast
+}
+
 /// Whether the user is in chat `chat_id`: one of their list, which a chat they leave goes from, or
 /// their `own` direct chat, which may not be there yet. Not a service chat, which the UI never shows.
 fn has_chat(live: &Live, chat_id: &str, own: bool) -> bool {
@@ -304,6 +310,9 @@ pub(crate) async fn open_call(
         if !has_chat(&live, &chat_id, peer.is_some()) {
             return Err(cmd::CALL_NOT_MEMBER.into());
         }
+        if url.is_none() && !starts_meetings(&chat_id) {
+            return Err(cmd::CALL_IN_CHANNEL.into());
+        }
         let jar = live.web.jar().clone();
         let personal = |meeting_id: &str| {
             with_calls(&state, session, |known| {
@@ -372,7 +381,7 @@ pub(crate) async fn open_call(
 }
 
 /// The call window comes to the front (where the desktop lets an app raise its windows:
-/// Windows and X11 do, Wayland compositors usually do not).
+/// Windows, macOS, X11 and KDE Plasma do, other Wayland compositors usually do not).
 #[tauri::command]
 pub async fn focus_call(app: AppHandle) -> Out<cmd::FocusCall> {
     call::focus(&app).await;
@@ -427,6 +436,13 @@ pub(crate) async fn end_for_both(app: &AppHandle, call: Personal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_meetings_in_channels() {
+        assert!(!starts_meetings("1/0/21f1425e-b7c1-4793-b5dc-558fdeb0a114"));
+        assert!(starts_meetings("0/0/21f1425e-b7c1-4793-b5dc-558fdeb0a114"));
+        assert!(starts_meetings("a_b"));
+    }
 
     #[test]
     fn only_meeting_links_can_be_joined_from_a_chat() {

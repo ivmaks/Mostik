@@ -375,6 +375,11 @@ pub const CALL_UNKNOWN: &str = "there is no such call in this chat now";
 /// A call refused in a chat the user is not in.
 pub const CALL_NOT_MEMBER: &str = "you are not in this chat";
 
+/// A call refused in a channel: Telemost starts no meetings there, even for its admins
+/// (`create_meeting` answers `no_permissions_for_this_chat_operation`), and its own client has no
+/// call button in a channel.
+pub const CALL_IN_CHANNEL: &str = "calls cannot be started in a channel";
+
 /// A call that did not open: its meeting page did not come up in the call window.
 pub const CALL_NOT_LOADED: &str = "the meeting page did not load";
 
