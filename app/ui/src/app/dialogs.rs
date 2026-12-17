@@ -691,7 +691,7 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
                     members_loaded.set(Some(m.len()));
                     members.set(m);
                 }
-                Err(e) => c.error.set(Some(e)),
+                Err(e) => c.error.set(Some(ops::in_own_words(&e))),
             }
         });
     };

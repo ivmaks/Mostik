@@ -369,6 +369,10 @@ pub struct Tr {
     pub disk_bad_destination: &'static str,
     pub disk_file_too_large: &'static str,
     pub answer_too_large: &'static str,
+    pub no_answer: &'static str,
+    pub not_returned: &'static str,
+    pub request_rejected: &'static str,
+    pub file_too_large: &'static str,
     pub invalid_original: &'static str,
     pub file_changed: &'static str,
     pub file_reattach: &'static str,
@@ -1098,6 +1102,10 @@ pub static RU: Tr = Tr {
     disk_full: "на Яндекс Диске не хватает места, файлы больше 50 МБ отправляются через него",
     disk_file_too_large: "Яндекс Диск не принимает такие большие файлы, а файлы больше 50 МБ отправляются через него",
     answer_too_large: "Телемост вернул слишком большой ответ",
+    no_answer: "Телемост не ответил вовремя",
+    not_returned: "Телемост не вернул нужные данные",
+    request_rejected: "Телемост отклонил запрос",
+    file_too_large: "файл слишком большой для Телемоста",
     invalid_original: "не удалось прочитать исходное сообщение",
     file_reattach: "файл изменился. Прикрепите его заново",
     upload_busy: "Отправка уже идёт.",
@@ -1820,6 +1828,10 @@ pub static EN: Tr = Tr {
     disk_full: "there is no room left on Yandex Disk, files over 50 MB are sent through it",
     disk_file_too_large: "Yandex Disk does not take files this large, and files over 50 MB are sent through it",
     answer_too_large: "Telemost returned too much data",
+    no_answer: "Telemost did not answer in time",
+    not_returned: "Telemost did not return the data",
+    request_rejected: "Telemost rejected the request",
+    file_too_large: "the file is too large for Telemost",
     invalid_original: "could not read the original message",
     file_reattach: "the file changed. Attach it again",
     upload_busy: "This upload is already running.",
@@ -2767,6 +2779,22 @@ impl Tr {
         match self.lang {
             Lang::Ru => format!("Файл «{name}» пустой, Телемост его не примет"),
             Lang::En => format!("“{name}” is empty, Telemost would refuse it"),
+        }
+    }
+
+    /// Telemost's server failed with HTTP `status`.
+    pub fn not_responding(&self, status: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Телемост не отвечает (HTTP {status})"),
+            Lang::En => format!("Telemost is not responding (HTTP {status})"),
+        }
+    }
+
+    /// Telemost answered the upload of a file with HTTP `status`.
+    pub fn upload_rejected(&self, status: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Телемост не принял файл (HTTP {status})"),
+            Lang::En => format!("Telemost did not take the file (HTTP {status})"),
         }
     }
 

@@ -1836,13 +1836,23 @@ fn load_entry(runtime: &Runtime, dir: &Path, mut record: Record, lang: Lang) -> 
             ),
         );
     }
+    let unread = |path: &Path, e: String| match missing(path) {
+        true => say(
+            "файл модуля не найден: установите плагин заново",
+            "the module file is missing: install the plugin again",
+        ),
+        false => format!("{}: {e}", say("файл модуля", "the module file")),
+    };
     let path = match real_plugin_dir(dir, &record.id) {
         Ok(d) => d.join(MODULE),
-        Err(e) => return problem(record, format!("{}: {e}", say("файл модуля", "the module file"))),
+        Err(e) => {
+            let why = unread(&plugin_dir(dir, &record.id), e);
+            return problem(record, why);
+        }
     };
     let wasm = match read_bounded(&path, limits::MAX_MODULE_BYTES) {
         Ok(wasm) => wasm,
-        Err(e) => return problem(record, format!("{}: {e}", say("файл модуля", "the module file"))),
+        Err(e) => return problem(record, unread(&path, e)),
     };
     if sha256_hex(&wasm) != record.sha256 {
         return problem(
@@ -7750,6 +7760,32 @@ mod tests {
         assert_eq!(groups[4], format!("ID: org.example.x\nSHA-256: {}…", "ab".repeat(16)));
         assert!(text(Lang::Ru).starts_with("«X»: v1.1 вместо v1.0."));
         assert!(!en.contains(['→', '←', '—']));
+    }
+
+    /// A module file that is gone, alone or with its directory, is said so in the language of the
+    /// interface, without the system's own words.
+    #[test]
+    fn a_missing_module_is_said_in_words() {
+        let dir = std::env::temp_dir().join(format!("mostik-no-module-test-{}", std::process::id()));
+        let record: Record = serde_json::from_str(
+            r#"{"id":"org.example.x","sha256":"00","permissions":[],"enabled":true,"installedMs":1,"name":"X",
+                "version":"1.0"}"#,
+        )
+        .unwrap();
+        let problem = |lang| {
+            let entry = load_entry(&Runtime::default(), &dir, record.clone(), lang);
+            assert!(!entry.record.enabled && entry.plugin.is_none());
+            entry.problem.unwrap()
+        };
+        let ru = "файл модуля не найден: установите плагин заново";
+        assert_eq!(problem(Lang::Ru), ru);
+        std::fs::create_dir_all(plugin_dir(&dir, &record.id)).unwrap();
+        assert_eq!(problem(Lang::Ru), ru);
+        assert_eq!(
+            problem(Lang::En),
+            "the module file is missing: install the plugin again"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Installing the same version over a plugin whose module is broken is a repair: no change of

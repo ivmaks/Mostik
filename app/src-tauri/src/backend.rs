@@ -378,12 +378,20 @@ fn rejection(resp: &Value) -> Option<String> {
     if details.starts_with("message too big") {
         return Some(mostik_ipc::cmd::MESSAGE_TOO_LONG.to_owned());
     }
-    let why = if details.is_empty() {
-        shape(resp).to_string()
-    } else {
-        details.to_owned()
-    };
-    Some(format!("Telemost rejected the request: {why}"))
+    let rejected = mostik_ipc::cmd::REQUEST_REJECTED;
+    if details.is_empty() {
+        eprintln!("{rejected}: {}", shape(resp));
+        return Some(rejected.to_owned());
+    }
+    Some(format!("{rejected}: {details}"))
+}
+
+/// The error of an answer `body` of Telemost without `what` was asked for. How the answer looks goes
+/// to the log: it says nothing to the user.
+fn not_returned(what: &str, body: &Value) -> String {
+    let why = format!("{}{what}", mostik_ipc::cmd::NOT_RETURNED);
+    eprintln!("{why}: {}", shape(body));
+    why
 }
 
 /// Sends a client message over the current connection.
@@ -611,7 +619,32 @@ mod tests {
         );
         let sent = json!({"Status": 1, "MessageInfo": {"TimestampMcs": 1, "SeqNo": 2}});
         assert_eq!(rejection(&sent), None);
-        assert!(rejection(&json!({"Status": 13})).is_some());
+        // Without Telemost's own words: not how its answer looks.
+        assert_eq!(
+            rejection(&json!({"Status": 13})).as_deref(),
+            Some(mostik_ipc::cmd::REQUEST_REJECTED)
+        );
+    }
+
+    /// The UI knows these errors by their words (see `mostik_ipc::cmd`).
+    #[test]
+    fn errors_of_the_connection_read_as_the_ui_expects() {
+        use mostik_ipc::cmd;
+        use mostik_yandex::web::WebError;
+        use mostik_yandex::xiva_client::XivaError;
+        assert_eq!(XivaError::Closed.to_string(), cmd::CONNECTION_CLOSED);
+        let timeout = XivaError::Timeout("push".into(), 20).to_string();
+        assert!(timeout.starts_with(cmd::NO_ANSWER), "{timeout}");
+        let down = WebError::Unavailable {
+            method: "get_chats_info".into(),
+            status: 500,
+        };
+        assert_eq!(down.to_string(), format!("get_chats_info: {}500)", cmd::NOT_RESPONDING));
+        let body = json!({"Details": "secret"});
+        assert_eq!(
+            not_returned("the history", &body),
+            "Telemost did not return the history"
+        );
     }
 
     /// Two fetches of a new direct chat may end in any order: a later one that did not learn the

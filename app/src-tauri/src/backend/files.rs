@@ -1806,6 +1806,14 @@ fn upload_error(name: &str, error: WebError) -> String {
             eprintln!("upload failed: {error:?}");
             cmd::UPLOAD_OFFLINE
         }
+        WebError::BadResponse(s) if s.starts_with("upload: HTTP ") => {
+            eprintln!("upload failed: {error:?}");
+            // The status has its words after it: "upload: HTTP 413 Payload Too Large".
+            match s.split(' ').nth(2).unwrap_or_default() {
+                "413" => cmd::FILE_TOO_LARGE,
+                code => return format!("{name}: {}{code})", cmd::UPLOAD_REJECTED),
+            }
+        }
         _ => return format!("{name}: {error}"),
     };
     format!("{name}: {reason}")
@@ -2168,6 +2176,10 @@ mod tests {
                 WebError::BadResponse("upload: HTTP 400 bad_file".into()),
                 cmd::FILE_REFUSED,
             ),
+            (
+                WebError::BadResponse("upload: HTTP 413 Payload Too Large".into()),
+                cmd::FILE_TOO_LARGE,
+            ),
             (WebError::FileChanged, cmd::FILE_CHANGED),
             (WebError::DiskFull, cmd::DISK_FULL),
             (WebError::BadDiskAddress, cmd::DISK_BAD_DESTINATION),
@@ -2175,6 +2187,13 @@ mod tests {
             (WebError::Stalled, cmd::UPLOAD_STALLED),
         ] {
             assert_eq!(upload_error("a", error), format!("a: {why}"));
+        }
+        // Another refusal names its status alone, with a code of Telemost's after it or not.
+        for answer in ["upload: HTTP 409 Conflict", "upload: HTTP 409 Conflict some_code"] {
+            assert_eq!(
+                upload_error("a", WebError::BadResponse(answer.into())),
+                format!("a: {}409)", cmd::UPLOAD_REJECTED)
+            );
         }
     }
 

@@ -621,13 +621,15 @@ pub(super) fn pick(app: &AppHandle, id: &str) -> Result<Pick, String> {
 
 /// The module of `pick`, as the catalog pins it: its size and its hash.
 pub(super) async fn download(app: &AppHandle, pick: &Pick) -> Result<Vec<u8>, String> {
-    let wasm = get(&pick.url, pick.size as usize).await.map_err(|e| {
-        t(
-            app,
-            format!("Плагин не скачался: {e}"),
-            format!("The plugin failed to download: {e}"),
-        )
-    })?;
+    let wasm = get(&pick.url, pick.size as usize, super::lang(app))
+        .await
+        .map_err(|e| {
+            t(
+                app,
+                format!("Плагин не скачался: {e}"),
+                format!("The plugin failed to download: {e}"),
+            )
+        })?;
     if !pinned(pick, &wasm) {
         return Err(t(
             app,
@@ -670,8 +672,8 @@ fn client() -> Result<reqwest::Client, String> {
         .clone()
 }
 
-/// The body at `url`, of `max` bytes at most.
-async fn get(url: &str, max: usize) -> Result<Vec<u8>, String> {
+/// The body at `url`, of `max` bytes at most; why not in `lang`.
+async fn get(url: &str, max: usize, lang: Lang) -> Result<Vec<u8>, String> {
     let mut response = client()?
         .get(url)
         .send()
@@ -681,7 +683,11 @@ async fn get(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
         if body.len() + chunk.len() > max {
-            return Err(format!("more than {max} bytes"));
+            return Err(super::tl(
+                lang,
+                format!("файл больше {max} байт"),
+                format!("the file is over {max} bytes"),
+            ));
         }
         body.extend_from_slice(&chunk);
     }
@@ -778,10 +784,14 @@ async fn fetch(app: &AppHandle) -> Result<(), String> {
             format!("The plugin catalog failed to load: {e}"),
         )
     };
-    let bytes = get(&url, MAX_CATALOG_BYTES).await.map_err(failed)?;
-    let signature = get(&format!("{url}.minisig"), MAX_SIGNATURE_BYTES as usize)
-        .await
-        .map_err(failed)?;
+    let bytes = get(&url, MAX_CATALOG_BYTES, super::lang(app)).await.map_err(failed)?;
+    let signature = get(
+        &format!("{url}.minisig"),
+        MAX_SIGNATURE_BYTES as usize,
+        super::lang(app),
+    )
+    .await
+    .map_err(failed)?;
     let signature = String::from_utf8(signature).map_err(|_| Refused::Signature.text(app))?;
     let catalog = verify(&bytes, &signature, &keys).map_err(|e| e.text(app))?;
     take(app, catalog).map_err(|e| e.text(app))?;
@@ -824,7 +834,7 @@ async fn fetch_icons(app: &AppHandle) -> bool {
     };
     let mut any = false;
     for (address, sha256) in wanted {
-        let Ok(png) = get(&address, limits::MAX_ICON_BYTES).await else {
+        let Ok(png) = get(&address, limits::MAX_ICON_BYTES, super::lang(app)).await else {
             continue;
         };
         if super::sha256_hex(&png) != sha256 {
@@ -1405,12 +1415,9 @@ mod tests {
     #[tokio::test]
     async fn downloads_no_more_than_it_may() {
         let body: &[u8] = b"0123456789";
-        assert_eq!(get(&serve_once(body), 10).await.unwrap(), body);
-        assert!(
-            get(&serve_once(body), 9)
-                .await
-                .unwrap_err()
-                .contains("more than 9 bytes")
-        );
+        assert_eq!(get(&serve_once(body), 10, Lang::En).await.unwrap(), body);
+        for (lang, why) in [(Lang::Ru, "файл больше 9 байт"), (Lang::En, "the file is over 9 bytes")] {
+            assert_eq!(get(&serve_once(body), 9, lang).await.unwrap_err(), why);
+        }
     }
 }

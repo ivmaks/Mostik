@@ -235,7 +235,7 @@ pub fn EmojiPicker(
                     // The user may have closed the picker while the delete went.
                     on_close.try_run(());
                 }
-                Err(err) => ctx.error.set(Some(err)),
+                Err(err) => ctx.error.set(Some(crate::ops::in_own_words(&err))),
             }
             busy.try_set(false);
         });

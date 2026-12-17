@@ -11,7 +11,7 @@ use mostik_ipc::cmd::{
 };
 use mostik_ipc::{Audience, HistoryPage, Reacted, Seen, Sent, SentText, Unsent};
 use mostik_yandex::convert::{self, LiveEvent};
-use mostik_yandex::diag::{id_pattern, shape};
+use mostik_yandex::diag::id_pattern;
 use mostik_yandex::wire::{self, HistoryRequest, request_id};
 use mostik_yandex::xiva_client::XivaError;
 use serde_json::{Value, json};
@@ -20,7 +20,9 @@ use tauri::AppHandle;
 use super::calls::note_calls;
 use super::events::unnamed_mentions;
 use super::files::prefetch_previews;
-use super::{AppState, Live, emit_live, fill_profiles, live, note_files, push, sending_options, target_chat};
+use super::{
+    AppState, Live, emit_live, fill_profiles, live, not_returned, note_files, push, sending_options, target_chat,
+};
 
 /// History page sizes. A page of 50 takes the server 0.5–1.5 s in a busy channel and 20 about
 /// 0.1–0.3 s, so a chat opens with a short page; older pages and threads take more at once.
@@ -65,7 +67,7 @@ pub async fn history(
     // One message looked for (see `HistoryArgs::limit`): an answer with an error does not say it is
     // gone.
     if limit == 1 && has_errors(&body) {
-        return Err(format!("Telemost did not return the message: {}", shape(&body)));
+        return Err(not_returned("the message", &body));
     }
     if thread.is_none() {
         check_chat_page(&body)?;
@@ -149,7 +151,7 @@ fn check_thread_page(body: &Value, target: &str) -> Result<(), String> {
     if valid && !super::service::failed(body) {
         return Ok(());
     }
-    Err(format!("Telemost did not return the thread: {}", shape(body)))
+    Err(not_returned("the thread", body))
 }
 
 /// Whether `body` is a page of a chat's history. An error with no records says nothing of the
@@ -161,7 +163,7 @@ fn check_chat_page(body: &Value) -> Result<(), String> {
         .and_then(Value::as_array)
         .is_some_and(|m| !m.is_empty());
     if has_errors(body) && !records {
-        return Err(format!("Telemost did not return the history: {}", shape(body)));
+        return Err(not_returned("the history", body));
     }
     Ok(())
 }
@@ -222,7 +224,7 @@ pub(super) async fn history_page(
         let err = match result {
             Ok(body) if body.get("Chats").is_some() => return Ok((live, body)),
             // Not a page: an error answer must not read as the end of the history.
-            Ok(body) => return Err(format!("Telemost did not return the history: {}", shape(&body))),
+            Ok(body) => return Err(not_returned("the history", &body)),
             Err(e) => e,
         };
         if retried || !matches!(err, XivaError::Timeout(..) | XivaError::Closed) {
@@ -560,7 +562,7 @@ pub async fn message_audience(
                 .await
                 .map_err(|e| e.to_string())?;
             if v.get("Status").and_then(Value::as_u64).is_some_and(|s| s != 0) {
-                return Err(format!("Telemost did not say who read it: {}", shape(&v)));
+                return Err(not_returned("who read the message", &v));
             }
             let convert::AudiencePage {
                 reads,

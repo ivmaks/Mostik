@@ -96,7 +96,7 @@ const DELIVERY_UNKNOWN: &str = "delivery unconfirmed";
 /// A failure the backend names with a known phrase (see `mostik_ipc::cmd`), in the words of the
 /// interface; any other as it came.
 pub fn in_own_words(why: &str) -> String {
-    if why == mostik_ipc::cmd::RECONNECTING {
+    if matches!(why, mostik_ipc::cmd::RECONNECTING | mostik_ipc::cmd::CONNECTION_CLOSED) {
         return crate::i18n::tr().offline.to_owned();
     }
     if why == DELIVERY_UNKNOWN {
@@ -106,6 +106,22 @@ pub fn in_own_words(why: &str) -> String {
         && let Some(method) = reply.strip_suffix(": answer too large")
     {
         return format!("{prefix}{} ({method})", crate::i18n::tr().answer_too_large);
+    }
+    if why.starts_with(mostik_ipc::cmd::NO_ANSWER) {
+        return crate::i18n::tr().no_answer.to_owned();
+    }
+    if why.starts_with(mostik_ipc::cmd::NOT_RETURNED) {
+        return crate::i18n::tr().not_returned.to_owned();
+    }
+    // Telemost's own words after it stay.
+    if let Some(details) = why.strip_prefix(mostik_ipc::cmd::REQUEST_REJECTED) {
+        return format!("{}{details}", crate::i18n::tr().request_rejected);
+    }
+    // "<method>: Telemost is not responding (HTTP 500)": the method says nothing to the user.
+    if let Some((_, status)) = why.split_once(mostik_ipc::cmd::NOT_RESPONDING)
+        && let Some(status) = status.strip_suffix(')')
+    {
+        return crate::i18n::tr().not_responding(status);
     }
     if why == mostik_ipc::cmd::INVALID_ORIGINAL {
         return crate::i18n::tr().invalid_original.to_owned();
@@ -183,6 +199,25 @@ mod tests {
                 format!("{prefix}{reason} (get_buckets)")
             );
         }
+    }
+
+    #[test]
+    fn failures_of_telemost_are_in_the_words_of_the_interface() {
+        use mostik_ipc::cmd;
+        let tr = crate::i18n::tr();
+        assert_eq!(in_own_words(cmd::CONNECTION_CLOSED), tr.offline);
+        assert_eq!(in_own_words("no response to push within 20 s"), tr.no_answer);
+        assert_eq!(in_own_words("Telemost did not return the history"), tr.not_returned);
+        assert_eq!(in_own_words(cmd::REQUEST_REJECTED), tr.request_rejected);
+        assert_eq!(
+            in_own_words("Telemost rejected the request: no rights"),
+            format!("{}: no rights", tr.request_rejected)
+        );
+        assert_eq!(
+            in_own_words("get_chats_info: Telemost is not responding (HTTP 500)"),
+            tr.not_responding("500")
+        );
+        assert_eq!(in_own_words("something else"), "something else");
     }
 
     fn page(messages: Vec<Message>, oldest: Option<Timestamp>) -> bridge::HistoryPage {
