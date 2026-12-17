@@ -189,9 +189,9 @@
 .access-bar .access-warn, .modal .access-warn { flex: 0 0 100%; margin: 0; color: var(--accent-orange); font-size: 12px; }
 .access-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 6px 0 6px 20px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
 .access-pending span { flex: 1 1 120px; }
-/* Small enough that all fit in one row of Preferences: one left alone on a second row looked like a mistake. */
+/* Small enough that all fit in one row of Preferences, a count of chats with access included: one left alone on a second row looked like a mistake. */
 .access-kinds { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-.access-kinds .btn.small { height: 26px; padding: 0 9px; font-size: 12px; }
+.access-kinds .btn.small { height: 26px; padding: 0 7px; font-size: 12px; }
 .access-kinds .btn[aria-pressed="true"] { border-color: var(--accent-blue); color: var(--accent-blue); }
 .access-choice { display: flex; flex: 0 0 100%; flex-wrap: wrap; align-items: center; gap: 6px; }
 .access-count { flex: 1 1 100px; font-weight: 700; }
