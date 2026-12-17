@@ -232,7 +232,9 @@ pub(super) fn ThreadPane() -> impl IntoView {
                 aim(&el, ts);
                 return restore();
             }
-            if spot.is_none() {
+            // Its first page may have come already, and the place to show it at with it.
+            let placed = hold.try_get_value().flatten().is_some() || stick.try_get_value() == Some(true);
+            if !placed {
                 // Opened anew: at its top, though the pane showed another thread scrolled down. One
                 // with replies missing under its parent opens at its bottom, as it does when its
                 // first page comes.
