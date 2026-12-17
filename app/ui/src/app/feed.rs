@@ -79,8 +79,9 @@ pub(super) fn ChannelHeader() -> impl IntoView {
                         </button>
                     })}
                     {move || {
-                        // There is no one to call in the chat with oneself.
-                        if info.with(|i| i.as_ref().is_some_and(|(ch, _, _)| matches!(ch.kind, ChatKind::Notes))) {
+                        // There is no one to call in the chat with oneself, and Telemost starts no
+                        // calls in a channel: its own client has no call button there either.
+                        if info.with(|i| i.as_ref().is_some_and(|(ch, _, _)| matches!(ch.kind, ChatKind::Notes | ChatKind::Broadcast))) {
                             return None;
                         }
                         // A call going on in the chat turns the button into "Join", as in Slack,
