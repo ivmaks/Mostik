@@ -863,7 +863,7 @@ mod tests {
         );
         assert_eq!(
             bucket_write_conflicted(StatusCode::FORBIDDEN, &refused).map_err(folder_save_error),
-            Err("Telemost: access_denied".into())
+            Err(format!("{}: access_denied", cmd::REQUEST_REJECTED))
         );
         let conflict = json!({"status":"error","data":{"code":"object_version_is_mismatch"}});
         assert_eq!(

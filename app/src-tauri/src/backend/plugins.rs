@@ -3589,6 +3589,7 @@ pub async fn install_plugin(app: AppHandle) -> Result<Out<cmd::InstallPlugin>, S
         ));
     }
     READING.fetch_add(1, Ordering::Relaxed);
+    let chosen = picked.clone();
     let read = tokio::time::timeout(
         Duration::from_secs(20),
         tauri::async_runtime::spawn_blocking(move || {
@@ -3609,12 +3610,13 @@ pub async fn install_plugin(app: AppHandle) -> Result<Out<cmd::InstallPlugin>, S
             format!("The signature next to the file cannot be read: {e}"),
         )
     })?;
-    let wasm = wasm.map_err(|e| {
-        t(
+    let wasm = wasm.map_err(|e| match missing(&chosen) {
+        true => t(&app, "Файл не найден".into(), "The file is not found".into()),
+        false => t(
             &app,
             format!("Файл не подходит как плагин: {e}"),
             format!("The file is not a valid plugin: {e}"),
-        )
+        ),
     })?;
     install_module(&app, wasm, signature, Source::File(path)).await
 }

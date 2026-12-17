@@ -547,7 +547,10 @@ fn rpc_ok(v: &Value) -> Result<(), String> {
     } else {
         let code = v.pointer("/data/code").and_then(Value::as_str).unwrap_or("?");
         let text = v.pointer("/data/text").and_then(Value::as_str).unwrap_or("");
-        Err(format!("Telemost: {code} {text}").trim().to_owned())
+        // Said in the interface's words as a refusal, Telemost's own after it.
+        Err(format!("{}: {code} {text}", mostik_ipc::cmd::REQUEST_REJECTED)
+            .trim()
+            .to_owned())
     }
 }
 
