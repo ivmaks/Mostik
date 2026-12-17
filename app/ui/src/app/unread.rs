@@ -231,8 +231,9 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
                     at if at < f64::from(el.client_height()) => Side::In,
                     _ => Side::Below,
                 }),
-                // Not loaded: after the messages shown, or before them.
-                First::Away if super::feed::top_row(&el)?.0 <= to.ts => Some(Side::Below),
+                // Not loaded: after the messages shown, or before them. The message a thread is under shows
+                // though those after it are not loaded: it does not tell.
+                First::Away if super::feed::top_loaded(&el, part.start)?.0 <= to.ts => Some(Side::Below),
                 First::Away => Some(Side::Above),
             };
             // In a window without the focus nothing is seen: it may be behind another one. Nor under the

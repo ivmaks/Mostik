@@ -450,8 +450,8 @@ fn top_reply(pane: &web_sys::Element, parent: Timestamp) -> Option<(Timestamp, f
 
 /// Of a thread with `top` at the top of the view, `height` high: the message that stays in place.
 /// With the message the thread is under at the top, it is the first reply, `first`, if in view: older
-/// replies come between the two.
-fn anchor(top: (Timestamp, f64), first: Option<(Timestamp, f64)>, height: f64) -> (Timestamp, f64) {
+/// replies come between the two. So it is in a chat whose feed keeps that message.
+pub(super) fn anchor(top: (Timestamp, f64), first: Option<(Timestamp, f64)>, height: f64) -> (Timestamp, f64) {
     first.filter(|(_, offset)| *offset < height).unwrap_or(top)
 }
 

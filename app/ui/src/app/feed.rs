@@ -19,7 +19,7 @@ use super::menus::{open_menu_below_center, open_menu_below_end};
 use super::message::{MessageRow, Outbox};
 use super::state::{ChatTab, Ctx, CtxMenu, CtxTarget, DetailsTab, ListPlace, close_menus, ctx};
 use super::unread::{NewBar, NewLine, NewMessages};
-use super::views::below;
+use super::views::{anchor, below};
 
 #[component]
 pub(super) fn ChannelHeader() -> impl IntoView {
@@ -303,6 +303,14 @@ pub(super) fn MessageList() -> impl IntoView {
             _ => false,
         })
     });
+    // The message that stays in place as the list changes. Not the one the open thread is under, kept though
+    // those after it are not loaded: they come between the two.
+    let top_here = move |el: &web_sys::Element| {
+        let top = top_row(el)?;
+        let start = ops::history_start(&c.current.get_untracked()).unwrap_or(0);
+        let first = (top.0 < start).then(|| top_loaded(el, start)).flatten();
+        Some(anchor(top, first, f64::from(el.client_height())))
+    };
     // Whether the list has lost the message it keeps in place, with all before its first one: a date, or the
     // history around a place left, has closed for a jump. Cut short, the list is where the browser has put
     // it, maybe at its end.
@@ -367,7 +375,7 @@ pub(super) fn MessageList() -> impl IntoView {
         // One of a list cut short is the jump's: the list is where that has put it.
         if unseen != 0 && adrift.try_get_value() == Some(true) {
             adrift.try_set_value(false);
-            keep.try_set_value(top_row(&el));
+            keep.try_set_value(top_here(&el));
             unseen = 0;
         }
         let target = if stick.try_get_untracked() == Some(true) && unseen >= 0 {
@@ -389,11 +397,11 @@ pub(super) fn MessageList() -> impl IntoView {
         // did not scroll it), keeps the one at the top now: an older page coming above would leave
         // it at the top, to ask for the next one, down to the start of the chat.
         if stick.try_get_untracked() == Some(false) && keep.try_get_value() == Some(None) {
-            keep.try_set_value(top_row(&el));
+            keep.try_set_value(top_here(&el));
         }
         if lost_place(&el) {
             // It stays where it is now as older pages come, the message kept before among them.
-            let spot = top_row(&el);
+            let spot = top_here(&el);
             keep.try_set_value(spot);
             adrift.try_set_value(true);
             // Nor is it at the bottom, where the user may have been before the date: what comes till the
@@ -423,7 +431,7 @@ pub(super) fn MessageList() -> impl IntoView {
         }
         let spot = match stick.try_get_untracked() {
             Some(false) if restoring.try_get_value() == Some(true) => keep.try_get_value().flatten(),
-            Some(false) => top_row(&el),
+            Some(false) => top_here(&el),
             _ => None,
         };
         ops::keep_feed_spot(&c.current.get_untracked(), spot);
@@ -603,7 +611,7 @@ pub(super) fn MessageList() -> impl IntoView {
                     };
                     el.set_scroll_top(0);
                     last_top.try_set_value(Some(el.scroll_top()));
-                    keep.try_set_value(top_row(&el));
+                    keep.try_set_value(top_here(&el));
                     adrift.try_set_value(false);
                     note_line(&el);
                     remember(&el);
@@ -845,7 +853,7 @@ pub(super) fn MessageList() -> impl IntoView {
                     keep.try_set_value(Some((ts, offset - f64::from(moved))));
                 }
             } else {
-                keep.try_set_value(top_row(&list));
+                keep.try_set_value(top_here(&list));
                 remember(&list);
             }
             // Taken up to the top, or no longer filled, the list loads older messages, as when the
@@ -920,13 +928,13 @@ pub(super) fn MessageList() -> impl IntoView {
             // not in view.
             if was && !stick.get_untracked() {
                 if keep.get_value().is_none() {
-                    keep.set_value(top_row(&el));
+                    keep.set_value(top_here(&el));
                 }
                 remember(&el);
             }
             return;
         }
-        keep.set_value(top_row(&el));
+        keep.set_value(top_here(&el));
         // In a date open too, whose place is not kept: the user may read on from there to the latest ones.
         if up || down {
             note_line(&el);
@@ -1044,6 +1052,17 @@ pub(super) const NEAR_TOP: i32 = 200;
 /// of a call goes into the line of its start once an older page brings that.
 pub(super) fn top_row(list: &web_sys::Element) -> Option<(Timestamp, f64)> {
     row_at_top(list, ".msg[data-ts]:not(.call-note)").or_else(|| row_at_top(list, ".msg[data-ts]"))
+}
+
+/// The same among the messages from time `start` on, if the list has any: the first of them is below the top
+/// edge while one kept from before them is at it.
+pub(super) fn top_loaded(list: &web_sys::Element, start: Timestamp) -> Option<(Timestamp, f64)> {
+    let top = top_row(list)?;
+    let first = (top.0 < start)
+        .then(|| first_row_from(list, start))
+        .flatten()
+        .and_then(|ts| Some((ts, row_offset(list, ts)?)));
+    Some(first.unwrap_or(top))
 }
 
 fn row_at_top(list: &web_sys::Element, rows: &str) -> Option<(Timestamp, f64)> {
