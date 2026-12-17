@@ -79,16 +79,16 @@ pub(super) fn ChannelHeader() -> impl IntoView {
                         </button>
                     })}
                     {move || {
-                        // There is no one to call in the chat with oneself, and Telemost starts no
-                        // calls in a channel: its own client has no call button there either.
-                        if info.with(|i| i.as_ref().is_some_and(|(ch, _, _)| matches!(ch.kind, ChatKind::Notes | ChatKind::Broadcast))) {
-                            return None;
-                        }
                         // A call going on in the chat turns the button into "Join", as in Slack,
                         // unless the user is already in it.
                         let current = c.current.get();
                         let joined = c.call.with(|k| k.as_ref().is_some_and(|k| k.chat_id.as_ref() == Some(&current)));
                         let live = !joined && c.active_calls.with(|a| a.contains_key(&current));
+                        // No button where Telemost would refuse a new call, nor in a chat not known
+                        // yet. One going on can be joined without the right to start it.
+                        if !joined && !live && info.with(|i| i.as_ref().is_none_or(|(ch, _, _)| !ch.can_start_call())) {
+                            return None;
+                        }
                         let title = match (live, in_call(c, &current)) {
                             (true, Some(n)) => format!("{} · {}", tr().call_live_hint, tr().in_call(n)),
                             (true, None) => tr().call_live_hint.to_owned(),

@@ -381,7 +381,7 @@ pub(crate) async fn open_call(
 }
 
 /// The call window comes to the front (where the desktop lets an app raise its windows:
-/// Windows and X11 do, Wayland compositors usually do not).
+/// Windows, macOS, X11 and KDE Plasma do, other Wayland compositors usually do not).
 #[tauri::command]
 pub async fn focus_call(app: AppHandle) -> Out<cmd::FocusCall> {
     call::focus(&app).await;
