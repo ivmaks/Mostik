@@ -1278,6 +1278,12 @@ mod imp {
     }
 
     impl Browser {
+        /// The process while it runs: KWin knows the call window by it.
+        fn pid(&self) -> Option<u32> {
+            let slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            slot.as_ref().map(Child::id)
+        }
+
         /// The browser has closed the pipe, or Mostik is done with it. Its helper processes
         /// (network, storage, GPU) may still write to the profile for a moment, so the whole
         /// process group goes first, then the profile.
@@ -1371,11 +1377,16 @@ mod imp {
         }
     }
 
+    /// Under Wayland KWin does not let the browser bring its own window forward: the click was in
+    /// Mostik. KWin is then asked to do it.
     pub async fn focus(_app: &AppHandle, h: &Handle) {
         let _ = h
             .cdp
             .send("Target.activateTarget", json!({ "targetId": h.target }), None)
             .await;
+        if let Some(pid) = h.browser.pid() {
+            crate::webview::raise_process(pid);
+        }
     }
 
     pub fn close(_app: &AppHandle, h: &Handle) {

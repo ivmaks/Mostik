@@ -78,7 +78,8 @@ pub fn start_call(c: Ctx, chat: ChatId) {
     });
 }
 
-/// The call button of a chat whose call is already open: bring its window back.
+/// The call button of a chat whose call is already open, and the call bar in the sidebar: bring the
+/// call window back.
 pub fn focus_call(c: Ctx) {
     spawn_local(async move {
         if let Err(e) = bridge::focus_call().await {
@@ -224,5 +225,6 @@ mod tests {
         let words = super::super::in_own_words;
         assert_eq!(words(mostik_ipc::cmd::CALL_NOT_LOADED), tr().err_call_not_loaded);
         assert_eq!(words(mostik_ipc::cmd::CALL_CLOSED), tr().err_call_closed);
+        assert_eq!(words(mostik_ipc::cmd::CALL_IN_CHANNEL), tr().err_call_in_channel);
     }
 }

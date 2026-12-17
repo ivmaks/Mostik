@@ -407,20 +407,15 @@ pub(super) fn section_icon(id: &str) -> Option<I> {
 }
 
 /// The current call at the bottom of the sidebar, like the Slack huddle bar: where it is and "Leave".
+/// A click on where it is brings the call window back, as in Slack; its chat opens from there.
 #[component]
 fn CallBar() -> impl IntoView {
     let c = ctx();
     move || {
         c.call.get().map(|call| {
-            let chat = call.chat_id.clone();
-            let open_chat = move |_| {
-                if let Some(id) = chat.clone() {
-                    ops::open_chat(c, id);
-                }
-            };
             view! {
                 <div class="call-bar">
-                    <button class="call-where" title=tr().call_go_to_chat on:click=open_chat>
+                    <button class="call-where" title=tr().call_show_window on:click=move |_| ops::focus_call(c)>
                         <span class="call-live"><Icon icon=I::Headphones size=14/></span>
                         <span class="call-text">
                             <span class="call-kind">{tr().call_in_progress}</span>

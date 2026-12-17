@@ -800,6 +800,7 @@ fn rpc_chat(v: &Value, me: &UserId) -> Option<Chat> {
             .flatten()
             .filter_map(convert::uint)
             .collect(),
+        role: convert::info_role(v),
         ..Chat::new(ChatId(id.to_owned()), convert::chat_kind(id, Some(me), public))
     })
 }

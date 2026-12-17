@@ -25,7 +25,7 @@ use mostik_core::*;
 use crate::app::Ctx;
 use crate::bridge;
 
-pub use calls::{call_request, call_user, leave_call, start_call};
+pub use calls::{call_request, call_user, focus_call, leave_call, start_call};
 pub use chats::{
     Front, drop_resume, front, front_changed, history_loaded, history_start, in_view, jump_pending, jump_thread,
     jump_to_message, last_jump, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end,
@@ -153,6 +153,9 @@ pub fn in_own_words(why: &str) -> String {
     }
     if why == mostik_ipc::cmd::CALL_NOT_MEMBER {
         return crate::i18n::tr().err_call_not_member.to_owned();
+    }
+    if why == mostik_ipc::cmd::CALL_IN_CHANNEL {
+        return crate::i18n::tr().err_call_in_channel.to_owned();
     }
     if why == mostik_ipc::cmd::CALL_NOT_LOADED {
         return crate::i18n::tr().err_call_not_loaded.to_owned();

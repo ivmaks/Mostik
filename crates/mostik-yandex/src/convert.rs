@@ -854,11 +854,25 @@ fn my_role(v: &Value) -> Option<MyRole> {
 /// The user's role from the `chat_member` of a `roles_changed` push:
 /// `{role: "member" | "admin", rights: ["leave", "read", …], version}`.
 fn chat_member_role(v: &Value) -> Option<MyRole> {
+    named_role(v, "version")
+}
+
+/// The user's role in a chat that came over HTTP (`get_chats_info`, `activate_chat`), read as the
+/// web client does: its `chat_member`, else its own `rights`, `role` and `role_version`. Without
+/// them nothing is known.
+pub fn info_role(info: &Value) -> Option<MyRole> {
+    info.get("chat_member")
+        .and_then(chat_member_role)
+        .or_else(|| named_role(info, "role_version"))
+}
+
+/// A role with its rights by name, its version under `version`.
+fn named_role(v: &Value, version: &str) -> Option<MyRole> {
     let names = v.get("rights")?.as_array()?;
     Some(MyRole {
         admin: s(v, &["role"]) == Some("admin"),
         rights: MyRole::rights_of(names.iter().filter_map(Value::as_str)),
-        version: n(v, &["version"]).unwrap_or(0),
+        version: n(v, &[version]).unwrap_or(0),
     })
 }
 
@@ -1234,6 +1248,7 @@ pub fn chat_from_info(info: &Value, me: Option<&UserId>) -> Option<Chat> {
         description: s(info, &["description"]).filter(|d| !d.is_empty()).map(str::to_owned),
         member_count: count32(n(info, &["members_count"]).unwrap_or(0)),
         organizations,
+        role: info_role(info),
         ..Chat::new(ChatId(id.to_owned()), kind)
     })
 }
@@ -1846,6 +1861,24 @@ mod tests {
                 seq_no: 1
             })
         );
+    }
+
+    /// A group just joined or found knows at once whether calls may be started there.
+    #[test]
+    fn role_from_chats_info() {
+        let role = |info: Value| {
+            let mut chat = json!({"chat_id": "0/0/x", "name": "dev"});
+            chat.as_object_mut().unwrap().extend(info.as_object().unwrap().clone());
+            chat_from_info(&chat, None).unwrap().role
+        };
+        let own = role(json!({"rights": ["read", "write"], "role": "member", "role_version": 4})).unwrap();
+        assert!(own.can(Right::Write) && !own.can(Right::ManageMeetings));
+        assert_eq!((own.admin, own.version), (false, 4));
+        let member = json!({"rights": ["write", "manage_meetings"], "role": "admin", "version": 5});
+        let named = role(json!({"rights": ["read"], "role_version": 4, "chat_member": member})).unwrap();
+        assert!(named.can(Right::ManageMeetings));
+        assert_eq!((named.admin, named.version), (true, 5));
+        assert_eq!(role(json!({"chat_member": null})), None);
     }
 
     #[test]

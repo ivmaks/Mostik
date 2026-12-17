@@ -268,7 +268,7 @@ pub struct Chat {
     #[serde(default, skip)]
     pub uncounted: Vec<u64>,
     /// The user's role and rights in the chat (`MyRole`), when Telemost said: a chat that came
-    /// otherwise (created, joined, found) allows everything until the next chat list.
+    /// without them allows everything until the next chat list.
     #[serde(default)]
     pub role: Option<MyRole>,
 }
@@ -1418,6 +1418,17 @@ impl Chat {
         self.kind != ChatKind::Broadcast && self.can(Right::MarkAsImportant)
     }
 
+    /// Whether the user may start a call here, as Telemost's own client decides it: in a group with
+    /// the right to, which its admins may take from members, never in a channel, and there is no one
+    /// to call in the chat with oneself.
+    pub fn can_start_call(&self) -> bool {
+        match self.kind {
+            ChatKind::Group { .. } => self.can(Right::ManageMeetings),
+            ChatKind::Direct { .. } => true,
+            ChatKind::Broadcast | ChatKind::Notes => false,
+        }
+    }
+
     /// The Telemost sidebar section the chat belongs to by its kind: `dms`, `meetings` or
     /// `channels`.
     pub fn home_section(&self) -> &'static str {
@@ -1651,6 +1662,39 @@ mod tests {
         assert_eq!(titled(ChatKind::Notes, "Notes", None), "Notes");
         // "Notes" keeps its emoji like a group (the window title drops it).
         assert_eq!(titled(ChatKind::Notes, "📝|Notes", None), "📝 Notes");
+    }
+
+    #[test]
+    fn calls_are_started_where_telemost_allows() {
+        let chat = crate::testing::chat;
+        let no_meetings = Some(MyRole {
+            admin: false,
+            rights: !(1 << (Right::ManageMeetings as u32)),
+            version: 1,
+        });
+        let peer = ChatKind::Direct {
+            peer: UserId("u".into()),
+        };
+        assert!(chat("group", group()).can_start_call());
+        assert!(chat("direct", peer.clone()).can_start_call());
+        assert!(!chat("channel", ChatKind::Broadcast).can_start_call());
+        assert!(!chat("notes", ChatKind::Notes).can_start_call());
+        let without_right = |kind| Chat {
+            role: no_meetings,
+            ..chat("no-right", kind)
+        };
+        assert!(!without_right(group()).can_start_call());
+        let all_rights = |kind| Chat {
+            role: Some(MyRole {
+                admin: true,
+                rights: !0,
+                version: 1,
+            }),
+            ..chat("admin", kind)
+        };
+        assert!(all_rights(group()).can_start_call());
+        assert!(!all_rights(ChatKind::Broadcast).can_start_call());
+        assert!(without_right(peer).can_start_call());
     }
 
     #[test]
