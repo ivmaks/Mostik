@@ -175,6 +175,9 @@ pub struct Ctx {
     /// an old message, its reactions): the feed has no copy to change, and a copy asked for alone
     /// (a pinned one) is asked for again.
     pub older_changed: RwSignal<Option<(ChatId, Timestamp)>>,
+    /// The chat or the thread open has come to be held unread till the line "New" is in view, maybe with
+    /// nothing in it changed: the lists look whether it is.
+    pub line_awaited: Trigger,
     /// Chats hidden from the sidebar with "×", kept between runs.
     pub hidden: RwSignal<hidden::Hidden>,
     /// Chats opened from "Find a conversation", shown whatever the sidebar filter, kept between runs.

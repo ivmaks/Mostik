@@ -206,6 +206,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         threads: RwSignal::new(vec![]),
         deleted: RwSignal::new(Default::default()),
         older_changed: RwSignal::new(None),
+        line_awaited: Trigger::new(),
         hidden: RwSignal::new(hidden::load()),
         kept: RwSignal::new(hidden::load_kept()),
         folders: folder_list,

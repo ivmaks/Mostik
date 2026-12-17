@@ -282,7 +282,10 @@ pub(super) fn MessageList() -> impl IntoView {
     // tell it later.
     let look_at_line = move || {
         request_animation_frame(move || {
-            if let Some(el) = list_ref.try_get_untracked().flatten() {
+            // Mid-way through a change, `restore` looks once the list is in place.
+            if restoring.try_get_value() == Some(false)
+                && let Some(el) = list_ref.try_get_untracked().flatten()
+            {
                 note_line(&el);
                 ops::read_end(c);
                 new.moved.notify();
@@ -291,6 +294,14 @@ pub(super) fn MessageList() -> impl IntoView {
     };
     super::scoped_window_listener(leptos::ev::focus, move |_| look_at_line());
     super::on_uncovered(c, false, look_at_line);
+    // Or it shows with nothing to scroll the list: a message that came before the latest page had the chat held
+    // unread for it.
+    Effect::new(move |_| {
+        c.line_awaited.track();
+        if new.line.get().is_some() {
+            look_at_line();
+        }
+    });
     // Whether a message highlighted in this chat holds the list where it is (see below).
     // Only a message the list shows holds it: not one the jump shows in the thread pane (a reply,
     // or the parent of the thread opened for it).

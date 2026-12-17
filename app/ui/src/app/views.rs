@@ -177,6 +177,7 @@ pub(super) fn ThreadPane() -> impl IntoView {
         });
     };
     Effect::new(move |_| {
+        c.line_awaited.track();
         if new.line.get().is_some() {
             look_at_line();
         }
