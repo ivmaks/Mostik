@@ -99,9 +99,9 @@ pub(super) fn ThreadPane() -> impl IntoView {
     let note_line = move |el: &web_sys::Element| {
         let settled = restoring.try_get_value() == Some(false) && settling.try_get_value() == Some(false);
         if settled
-            && ops::in_sight()
             && super::feed::line_in_view(el)
             && let Some((chat, parent)) = open.try_get_untracked().flatten()
+            && ops::in_view(c, &chat, Some(parent))
         {
             ops::saw_first_new_reply(&chat, parent);
         }
@@ -166,21 +166,24 @@ pub(super) fn ThreadPane() -> impl IntoView {
         new.moved.notify();
     };
     // The line may show with no scroll to tell it: as the list of threads counts what a reconnection
-    // skipped, or with the window back in front.
+    // skipped, with the window back in front, or as what covered the pane (the details) closes.
     let look_at_line = move || {
         request_animation_frame(move || {
             if let Some(el) = pane.try_get_untracked().flatten() {
                 note_line(&el);
                 read_end();
+                new.moved.notify();
             }
         });
     };
     Effect::new(move |_| {
+        c.line_awaited.track();
         if new.line.get().is_some() {
             look_at_line();
         }
     });
     super::scoped_window_listener(leptos::ev::focus, move |_| look_at_line());
+    super::on_uncovered(c, true, look_at_line);
     // The message of this thread a jump has just led to, still highlighted.
     let jumped_to = move || {
         let here = ops::jump_thread().is_some_and(|to| open.try_get_untracked().flatten() == Some(to));
@@ -230,7 +233,9 @@ pub(super) fn ThreadPane() -> impl IntoView {
                 aim(&el, ts);
                 return restore();
             }
-            if spot.is_none() {
+            // Its first page may have come already, and the place to show it at with it.
+            let placed = hold.try_get_value().flatten().is_some() || stick.try_get_value() == Some(true);
+            if !placed {
                 // Opened anew: at its top, though the pane showed another thread scrolled down. One
                 // with replies missing under its parent opens at its bottom, as it does when its
                 // first page comes.
@@ -418,7 +423,12 @@ pub(super) fn ThreadPane() -> impl IntoView {
                 }}
                 </div>
             </div>
-            <NewBar new=new list=pane off=false/>
+            <NewBar
+                new=new
+                list=pane
+                off=false
+                placing=Signal::derive(move || restoring.try_get_value() == Some(true) || settling.try_get_value() == Some(true))
+            />
             </div>
             // No field for a thread whose parent is not there: it would send to a thread out of sight.
             <Show when=move || shown.get()>
@@ -446,8 +456,8 @@ fn top_reply(pane: &web_sys::Element, parent: Timestamp) -> Option<(Timestamp, f
 
 /// Of a thread with `top` at the top of the view, `height` high: the message that stays in place.
 /// With the message the thread is under at the top, it is the first reply, `first`, if in view: older
-/// replies come between the two.
-fn anchor(top: (Timestamp, f64), first: Option<(Timestamp, f64)>, height: f64) -> (Timestamp, f64) {
+/// replies come between the two. So it is in a chat whose feed keeps that message.
+pub(super) fn anchor(top: (Timestamp, f64), first: Option<(Timestamp, f64)>, height: f64) -> (Timestamp, f64) {
     first.filter(|(_, offset)| *offset < height).unwrap_or(top)
 }
 

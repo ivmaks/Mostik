@@ -112,6 +112,12 @@ fn items(source: Source, custom: Option<&EmojiSet>) -> Vec<Item> {
     items
 }
 
+/// Where to scroll the list, now at `scrolled`, for a section to start at its top: its emoji are
+/// `cells_top` below the top of the list, right under its title of `title_height`.
+fn section_top(scrolled: i32, cells_top: f64, title_height: f64) -> i32 {
+    (f64::from(scrolled) + cells_top - title_height).round() as i32
+}
+
 /// Picker position: above the button, or below it if it does not fit; never leaves the window.
 fn place(anchor: (f64, f64)) -> String {
     let w = web_sys::window();
@@ -229,7 +235,7 @@ pub fn EmojiPicker(
                     // The user may have closed the picker while the delete went.
                     on_close.try_run(());
                 }
-                Err(err) => ctx.error.set(Some(err)),
+                Err(err) => ctx.error.set(Some(crate::ops::in_own_words(&err))),
             }
             busy.try_set(false);
         });
@@ -255,7 +261,16 @@ pub fn EmojiPicker(
                 return;
             };
             match b.query_selector(&format!("[data-sec='{id}']")).ok().flatten() {
-                Some(el) => el.scroll_into_view(),
+                Some(title) => {
+                    // The titles stick to the top of the list: one of a section above is in view
+                    // already, so its emoji tell where the section is.
+                    let Some(cells) = title.next_element_sibling() else {
+                        return;
+                    };
+                    let title_height = title.get_bounding_client_rect().height();
+                    let top = cells.get_bounding_client_rect().top() - b.get_bounding_client_rect().top();
+                    b.set_scroll_top(section_top(b.scroll_top(), top, title_height));
+                }
                 None if frames > 0 => scroll_to_section(body, id, frames - 1),
                 None => {}
             }
@@ -359,6 +374,16 @@ mod tests {
             crate::i18n::for_lang(crate::i18n::Lang::En).emoji_groups.len(),
             TEXT_TABS.len()
         );
+    }
+
+    #[test]
+    fn a_tab_scrolls_to_a_section_above_or_below() {
+        // At the last section, the first one is far above.
+        assert_eq!(section_top(7084, -6755.0, 29.0), 300);
+        assert_eq!(section_top(0, 329.0, 29.0), 300);
+        // There already: it stays.
+        assert_eq!(section_top(300, 29.0, 29.0), 300);
+        assert_eq!(section_top(7084, -7055.0, 29.0), 0);
     }
 
     #[test]

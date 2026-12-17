@@ -982,10 +982,22 @@ mod tests {
     }
 
     #[test]
+    fn a_file_telemost_did_not_take_is_named_with_why() {
+        let why = format!("nine.bin: {}", mostik_ipc::cmd::FILE_TOO_LARGE);
+        assert_eq!(failure_reason(&why), format!("nine.bin: {}", tr().file_too_large));
+        let why = format!("a: b.png: {}409)", mostik_ipc::cmd::UPLOAD_REJECTED);
+        assert_eq!(
+            failure_reason(&why),
+            format!("a: b.png: {}", tr().upload_rejected("409"))
+        );
+    }
+
+    #[test]
     fn connection_failure_names_the_file_in_the_ui_language() {
         assert_eq!(failure_reason(mostik_ipc::cmd::UPLOAD_OFFLINE), tr().upload_offline);
         assert_eq!(failure_reason(mostik_ipc::cmd::RECONNECTING), tr().upload_offline);
         assert_eq!(ops::in_own_words(mostik_ipc::cmd::RECONNECTING), tr().offline);
+        assert_eq!(failure_reason(mostik_ipc::cmd::CONNECTION_CLOSED), tr().upload_offline);
         assert_eq!(failure_reason("session expired"), "session expired");
         let why = format!("a: b.png: {}", mostik_ipc::cmd::UPLOAD_OFFLINE);
         assert_eq!(failure_reason(&why), format!("a: b.png: {}", tr().upload_offline));
@@ -1096,7 +1108,10 @@ pub(super) fn Outbox(#[prop(optional)] in_thread: bool) -> impl IntoView {
 
 /// Why a sending failed, in the interface's language where the backend's words are known.
 fn failure_reason(why: &str) -> String {
-    if matches!(why, mostik_ipc::cmd::UPLOAD_OFFLINE | mostik_ipc::cmd::RECONNECTING) {
+    if matches!(
+        why,
+        mostik_ipc::cmd::UPLOAD_OFFLINE | mostik_ipc::cmd::RECONNECTING | mostik_ipc::cmd::CONNECTION_CLOSED
+    ) {
         return tr().upload_offline.to_owned();
     }
     // Telemost refused the file itself (empty, or of a kind it does not take): a retry cannot help.
@@ -1106,7 +1121,13 @@ fn failure_reason(why: &str) -> String {
     {
         return tr().file_refused(name);
     }
+    if let Some((name, status)) = why.rsplit_once(mostik_ipc::cmd::UPLOAD_REJECTED)
+        && let (Some(name), Some(status)) = (name.strip_suffix(": "), status.strip_suffix(')'))
+    {
+        return format!("{name}: {}", tr().upload_rejected(status));
+    }
     let known = [
+        (mostik_ipc::cmd::FILE_TOO_LARGE, tr().file_too_large),
         (mostik_ipc::cmd::UPLOAD_OFFLINE, tr().upload_offline),
         (mostik_ipc::cmd::UPLOAD_STALLED, tr().upload_stalled),
         (mostik_ipc::cmd::FILE_CHANGED, tr().file_changed),

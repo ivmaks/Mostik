@@ -139,6 +139,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         thread_pages: RwSignal::new(Default::default()),
         thread_place: RwSignal::new(None),
         fresh: RwSignal::new(Default::default()),
+        new_fading: RwSignal::new(Default::default()),
         detached: RwSignal::new(None),
         loading_newer: RwSignal::new(false),
         jumping: RwSignal::new(None),
@@ -206,6 +207,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         threads: RwSignal::new(vec![]),
         deleted: RwSignal::new(Default::default()),
         older_changed: RwSignal::new(None),
+        line_awaited: Trigger::new(),
         hidden: RwSignal::new(hidden::load()),
         kept: RwSignal::new(hidden::load_kept()),
         folders: folder_list,
@@ -863,6 +865,18 @@ fn Workspace() -> impl IntoView {
             {move || c.ctx_menu.get().map(|menu| view! { <ContextMenu menu=menu/> })}
         </div>
     }
+}
+
+/// Has `look` run once nothing is over the messages of the open chat, or over its thread (`thread`), any
+/// more (see `ops::uncovered`).
+fn on_uncovered(c: Ctx, thread: bool, look: impl Fn() + 'static) {
+    Effect::new(move |was: Option<bool>| {
+        let now = ops::uncovered(c, thread);
+        if now && was == Some(false) {
+            look();
+        }
+        now
+    });
 }
 
 /// The width of the window, in pixels.

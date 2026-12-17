@@ -1836,13 +1836,23 @@ fn load_entry(runtime: &Runtime, dir: &Path, mut record: Record, lang: Lang) -> 
             ),
         );
     }
+    let unread = |path: &Path, e: String| match missing(path) {
+        true => say(
+            "файл модуля не найден: установите плагин заново",
+            "the module file is missing: install the plugin again",
+        ),
+        false => format!("{}: {e}", say("файл модуля", "the module file")),
+    };
     let path = match real_plugin_dir(dir, &record.id) {
         Ok(d) => d.join(MODULE),
-        Err(e) => return problem(record, format!("{}: {e}", say("файл модуля", "the module file"))),
+        Err(e) => {
+            let why = unread(&plugin_dir(dir, &record.id), e);
+            return problem(record, why);
+        }
     };
     let wasm = match read_bounded(&path, limits::MAX_MODULE_BYTES) {
         Ok(wasm) => wasm,
-        Err(e) => return problem(record, format!("{}: {e}", say("файл модуля", "the module file"))),
+        Err(e) => return problem(record, unread(&path, e)),
     };
     if sha256_hex(&wasm) != record.sha256 {
         return problem(
@@ -3068,10 +3078,15 @@ fn permission_name(lang: Lang, p: Permission) -> String {
 /// warnings about it, which never fold, the sandbox and the publisher; then the plugin's own words, folded:
 /// its commands and menu items, a few of each, and its description, cut short, ID and hash. Its name and
 /// version are at the top of the window ([`consent_about`]).
-fn consent_parts(app: &AppHandle, plugin: &Plugin, signed: Option<&str>, old: Option<&Record>) -> Vec<Part> {
-    if let Some(old) = old {
+fn consent_parts(
+    app: &AppHandle,
+    plugin: &Plugin,
+    signed: Option<&str>,
+    old: Option<(&Record, Replaces)>,
+) -> Vec<Part> {
+    if let Some((old, how)) = old {
         let tools = plugin_tools_sha(plugin);
-        return update_parts(lang(app), (&plugin.manifest, &plugin.sha256, tools), signed, old);
+        return update_parts(lang(app), (&plugin.manifest, &plugin.sha256, tools), signed, old, how);
     }
     let (m, sha256) = (&plugin.manifest, &plugin.sha256);
     let all = may_read_all(&m.permissions);
@@ -3574,6 +3589,7 @@ pub async fn install_plugin(app: AppHandle) -> Result<Out<cmd::InstallPlugin>, S
         ));
     }
     READING.fetch_add(1, Ordering::Relaxed);
+    let chosen = picked.clone();
     let read = tokio::time::timeout(
         Duration::from_secs(20),
         tauri::async_runtime::spawn_blocking(move || {
@@ -3594,12 +3610,13 @@ pub async fn install_plugin(app: AppHandle) -> Result<Out<cmd::InstallPlugin>, S
             format!("The signature next to the file cannot be read: {e}"),
         )
     })?;
-    let wasm = wasm.map_err(|e| {
-        t(
+    let wasm = wasm.map_err(|e| match missing(&chosen) {
+        true => t(&app, "Файл не найден".into(), "The file is not found".into()),
+        false => t(
             &app,
             format!("Файл не подходит как плагин: {e}"),
             format!("The file is not a valid plugin: {e}"),
-        )
+        ),
     })?;
     install_module(&app, wasm, signature, Source::File(path)).await
 }
@@ -3869,19 +3886,24 @@ async fn install_module(
     }
     parts.push(Part::Line(origin_text(app, &source, &plugin.sha256)));
     parts.push(Part::Gap);
-    parts.extend(consent_parts(app, &plugin, signed.as_deref(), trusted));
-    let (title, ok, keep) = if trusted.is_some() {
-        (
+    let replaces = trusted.map(|old| (old, Replaces::of(old, sound, &m.version)));
+    parts.extend(consent_parts(app, &plugin, signed.as_deref(), replaces));
+    let (title, ok, keep) = match replaces {
+        Some((_, Replaces::Update)) => (
             ("Обновить плагин?", "Update the plugin?"),
             ("Обновить", "Update"),
             ("Не обновлять", "Do not update"),
-        )
-    } else {
-        (
+        ),
+        Some((_, Replaces::Repair)) => (
+            ("Починить плагин?", "Repair the plugin?"),
+            ("Починить", "Repair"),
+            ("Не чинить", "Do not repair"),
+        ),
+        None => (
             ("Установить плагин?", "Install the plugin?"),
             ("Установить", "Install"),
             ("Не устанавливать", "Do not install"),
-        )
+        ),
     };
     let tr = |(ru, en): (&str, &str)| t(app, ru.into(), en.into());
     let asked = Ask {
@@ -4174,6 +4196,25 @@ fn data_go(old: &Record, new: &Manifest) -> bool {
     may_read_all(&old.permissions) && !may_read_all(&new.permissions)
 }
 
+/// What installing a module over an installed plugin is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replaces {
+    /// Another version, or the same of a plugin that works.
+    Update,
+    /// The same version of a plugin with a problem (its module is gone or changed, or does not load).
+    Repair,
+}
+
+impl Replaces {
+    /// Of version `new` over `old`, which is `sound` when it has no problem.
+    fn of(old: &Record, sound: bool, new: &str) -> Self {
+        match !sound && shown_version(&old.version) == shown_version(new) {
+            true => Self::Repair,
+            false => Self::Update,
+        }
+    }
+}
+
 /// [`update_parts`] as text.
 #[cfg(test)]
 fn update_text(
@@ -4181,8 +4222,9 @@ fn update_text(
     (m, sha256, tools): (&Manifest, &str, Option<String>),
     signed: Option<&str>,
     old: &Record,
+    how: Replaces,
 ) -> String {
-    window::plain(&update_parts(lang, (m, sha256, tools), signed, old))
+    window::plain(&update_parts(lang, (m, sha256, tools), signed, old, how))
 }
 
 /// A line of a consent window: a warning stands out, an ID or a hash is small print.
@@ -4205,23 +4247,32 @@ fn update_parts(
     (m, sha256, tools): (&Manifest, &str, Option<String>),
     signed: Option<&str>,
     old: &Record,
+    how: Replaces,
 ) -> Vec<Part> {
     let mut groups: Vec<Vec<Part>> = vec![];
-    let mut head = vec![tl(
-        lang,
-        format!(
-            "«{}»: {} вместо {}.",
-            old.name_in(lang),
-            shown_version(&m.version),
-            shown_version(&old.version)
-        ),
-        format!(
-            "“{}”: {} replaces {}.",
-            old.name_in(lang),
-            shown_version(&m.version),
-            shown_version(&old.version)
-        ),
-    )];
+    let mut head = vec![];
+    // A repair changes no version: the one installed is at the top of the window.
+    if how == Replaces::Update {
+        head.push(tl(
+            lang,
+            format!(
+                "«{}»: {} вместо {}.",
+                old.name_in(lang),
+                shown_version(&m.version),
+                shown_version(&old.version)
+            ),
+            format!(
+                "“{}”: {} replaces {}.",
+                old.name_in(lang),
+                shown_version(&m.version),
+                shown_version(&old.version)
+            ),
+        ));
+    }
+    let (ru, ru_first, en) = match how {
+        Replaces::Update => ("обновление", "Обновление", "update"),
+        Replaces::Repair => ("починка", "Починка", "repair"),
+    };
     match compare_versions(&m.version, &old.version) {
         Some(std::cmp::Ordering::Less) => head.push(tl(
             lang,
@@ -4238,8 +4289,8 @@ fn update_parts(
     if !old.enabled {
         head.push(tl(
             lang,
-            "⚠ Плагин сейчас выключен, обновление его включит.".into(),
-            "⚠ The plugin is off now, and the update turns it on.".into(),
+            format!("⚠ Плагин сейчас выключен, {ru} его включит."),
+            format!("⚠ The plugin is off now, and the {en} turns it on."),
         ));
     }
     groups.push(head.into_iter().map(consent_line).collect());
@@ -4272,8 +4323,8 @@ fn update_parts(
         // Off now (after a sign-out, say): the update turns it on, and it reads all chats again.
         (true, true) if !old.enabled => Some(tl(
             lang,
-            "⚠ Обновление включит плагин, и он будет читать все ваши чаты, и те, куда вас добавят позже.".into(),
-            "⚠ The update turns it on, and it reads all your chats, those you are added to later too.".into(),
+            format!("⚠ {ru_first} включит плагин, и он будет читать все ваши чаты, и те, куда вас добавят позже."),
+            format!("⚠ The {en} turns it on, and it reads all your chats, those you are added to later too."),
         )),
         (false, true) if read => Some(tl(
             lang,
@@ -7639,8 +7690,15 @@ mod tests {
             ))
             .unwrap()
         };
-        let text =
-            |m: &Manifest, old: &Record| update_text(Lang::En, (m, "ab".repeat(32).as_str(), None), Some("key"), old);
+        let text = |m: &Manifest, old: &Record| {
+            update_text(
+                Lang::En,
+                (m, "ab".repeat(32).as_str(), None),
+                Some("key"),
+                old,
+                Replaces::Update,
+            )
+        };
         let (closed, open) = (r#""read_chats","drafts""#, r#""read_chats","drafts","open_links""#);
         assert!(text(&manifest(closed), &record(open)).contains("⚠ The new version reads all your chats"));
         assert!(text(&manifest(open), &record(closed)).contains("⚠ Reading all chats ends"));
@@ -7677,6 +7735,7 @@ mod tests {
                 (&m, "ab".repeat(32).as_str(), Some("t".into())),
                 Some("key"),
                 &old,
+                Replaces::Update,
             )
         };
         let en = text(Lang::En);
@@ -7703,6 +7762,62 @@ mod tests {
         assert_eq!(groups[4], format!("ID: org.example.x\nSHA-256: {}…", "ab".repeat(16)));
         assert!(text(Lang::Ru).starts_with("«X»: v1.1 вместо v1.0."));
         assert!(!en.contains(['→', '←', '—']));
+    }
+
+    /// A module file that is gone, alone or with its directory, is said so in the language of the
+    /// interface, without the system's own words.
+    #[test]
+    fn a_missing_module_is_said_in_words() {
+        let dir = std::env::temp_dir().join(format!("mostik-no-module-test-{}", std::process::id()));
+        let record: Record = serde_json::from_str(
+            r#"{"id":"org.example.x","sha256":"00","permissions":[],"enabled":true,"installedMs":1,"name":"X",
+                "version":"1.0"}"#,
+        )
+        .unwrap();
+        let problem = |lang| {
+            let entry = load_entry(&Runtime::default(), &dir, record.clone(), lang);
+            assert!(!entry.record.enabled && entry.plugin.is_none());
+            entry.problem.unwrap()
+        };
+        let ru = "файл модуля не найден: установите плагин заново";
+        assert_eq!(problem(Lang::Ru), ru);
+        std::fs::create_dir_all(plugin_dir(&dir, &record.id)).unwrap();
+        assert_eq!(problem(Lang::Ru), ru);
+        assert_eq!(
+            problem(Lang::En),
+            "the module file is missing: install the plugin again"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Installing the same version over a plugin whose module is broken is a repair: no change of
+    /// version is told, the rest is as for an update.
+    #[test]
+    fn the_same_version_over_a_broken_plugin_is_a_repair() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"id":"org.example.x","name":"X","version":"0.1.0","description":"","permissions":["commands"]}"#,
+        )
+        .unwrap();
+        let old: Record = serde_json::from_str(
+            r#"{"id":"org.example.x","sha256":"00","permissions":["commands"],"enabled":false,"installedMs":1,
+                "name":"X","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(Replaces::of(&old, false, "0.1.0"), Replaces::Repair);
+        assert_eq!(Replaces::of(&old, false, "0.1.1"), Replaces::Update);
+        assert_eq!(Replaces::of(&old, true, "0.1.0"), Replaces::Update);
+        let sha = "ab".repeat(32);
+        let text = |lang, how| update_text(lang, (&m, sha.as_str(), None), None, &old, how);
+        let ru = text(Lang::Ru, Replaces::Repair);
+        assert!(ru.starts_with("⚠ Плагин сейчас выключен, починка его включит."), "{ru}");
+        assert!(!ru.contains("вместо") && !ru.contains("обновление"), "{ru}");
+        let en = text(Lang::En, Replaces::Repair);
+        assert!(
+            en.starts_with("⚠ The plugin is off now, and the repair turns it on."),
+            "{en}"
+        );
+        assert!(!en.contains("replaces"), "{en}");
+        assert!(text(Lang::Ru, Replaces::Update).starts_with("«X»: v0.1.0 вместо v0.1.0."));
     }
 
     #[test]

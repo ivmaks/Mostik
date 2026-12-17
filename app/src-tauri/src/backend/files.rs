@@ -399,6 +399,27 @@ fn thumbnail(mut source: impl std::io::BufRead + std::io::Seek, size: u64) -> Op
     Some(png.into_inner())
 }
 
+/// Width and height of picture `bytes` as it is shown: a photo the camera turned a quarter (its EXIF
+/// orientation) is as wide as it is high in the file. Reads the headers alone.
+fn shown_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+    let size = imagesize::blob_size(bytes).ok()?;
+    let (width, height) = (size.width as u64, size.height as u64);
+    // One of a kind that does not decode here goes with the size in the file.
+    let orientation = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_decoder().ok())
+        .and_then(|mut d| d.orientation().ok());
+    Some(match orientation {
+        Some(
+            Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH,
+        ) => (height, width),
+        _ => (width, height),
+    })
+}
+
 async fn serve_thumbnail(file: SelectedFile) -> Result<(bytes::Bytes, String), String> {
     let permit = THUMBNAILS.acquire().await.map_err(|e| e.to_string())?;
     let data = file.read(mostik_ipc::THUMB_MAX).await.map_err(|e| e.to_string())?;
@@ -1744,9 +1765,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         .map_err(|e| upload_start_error(name, e))?;
     let size = bytes.len();
     progress(0, size as u64);
-    let dims = (mime.type_() == "image")
-        .then(|| imagesize::blob_size(&bytes).ok())
-        .flatten();
+    let dims = (mime.type_() == "image").then(|| shown_size(&bytes)).flatten();
     let payload = if dims.is_some() { gallery_id } else { file_payload };
     let total = size as u64;
     let id = web
@@ -1762,7 +1781,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
         .map_err(|e| upload_error(name, e))?;
     let info = wire::file_info(&id, name, size);
     Ok(match dims {
-        Some(d) => Uploaded::Image(wire::gallery_image(d.width as u64, d.height as u64, info)),
+        Some((width, height)) => Uploaded::Image(wire::gallery_image(width, height, info)),
         None => Uploaded::File(payload, info),
     })
 }
@@ -1786,6 +1805,14 @@ fn upload_error(name: &str, error: WebError) -> String {
         WebError::Http(_) | WebError::Net(_) | WebError::Unavailable { .. } => {
             eprintln!("upload failed: {error:?}");
             cmd::UPLOAD_OFFLINE
+        }
+        WebError::BadResponse(s) if s.starts_with("upload: HTTP ") => {
+            eprintln!("upload failed: {error:?}");
+            // The status has its words after it: "upload: HTTP 413 Payload Too Large".
+            match s.split(' ').nth(2).unwrap_or_default() {
+                "413" => cmd::FILE_TOO_LARGE,
+                code => return format!("{name}: {}{code})", cmd::UPLOAD_REJECTED),
+            }
         }
         _ => return format!("{name}: {error}"),
     };
@@ -2149,6 +2176,10 @@ mod tests {
                 WebError::BadResponse("upload: HTTP 400 bad_file".into()),
                 cmd::FILE_REFUSED,
             ),
+            (
+                WebError::BadResponse("upload: HTTP 413 Payload Too Large".into()),
+                cmd::FILE_TOO_LARGE,
+            ),
             (WebError::FileChanged, cmd::FILE_CHANGED),
             (WebError::DiskFull, cmd::DISK_FULL),
             (WebError::BadDiskAddress, cmd::DISK_BAD_DESTINATION),
@@ -2156,6 +2187,13 @@ mod tests {
             (WebError::Stalled, cmd::UPLOAD_STALLED),
         ] {
             assert_eq!(upload_error("a", error), format!("a: {why}"));
+        }
+        // Another refusal names its status alone, with a code of Telemost's after it or not.
+        for answer in ["upload: HTTP 409 Conflict", "upload: HTTP 409 Conflict some_code"] {
+            assert_eq!(
+                upload_error("a", WebError::BadResponse(answer.into())),
+                format!("a: {}409)", cmd::UPLOAD_REJECTED)
+            );
         }
     }
 
@@ -2206,6 +2244,30 @@ mod tests {
             let thumb = image::load_from_memory(&png).unwrap();
             assert_eq!((thumb.width(), thumb.height()), expected, "{format:?}");
         }
+    }
+
+    /// A photo turned by its EXIF orientation is sent with the size it is shown in (5-8 swap the
+    /// sides), others with the size in the file.
+    #[test]
+    fn pictures_are_sent_with_the_size_they_are_shown_in() {
+        use image::{DynamicImage, ImageFormat};
+        let encoded = |format| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(60, 40).write_to(&mut out, format).unwrap();
+            out.into_inner()
+        };
+        let plain = encoded(ImageFormat::Jpeg);
+        assert_eq!(shown_size(&plain), Some((60, 40)));
+        for turn in 1..=8u8 {
+            let mut exif = *b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+            exif[28] = turn;
+            let mut data = plain.clone();
+            data.splice(2..2, exif);
+            let expected = if turn >= 5 { (40, 60) } else { (60, 40) };
+            assert_eq!(shown_size(&data), Some(expected), "orientation {turn}");
+        }
+        assert_eq!(shown_size(&encoded(ImageFormat::Png)), Some((60, 40)));
+        assert_eq!(shown_size(b"not a picture"), None);
     }
 
     #[test]

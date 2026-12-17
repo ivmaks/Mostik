@@ -59,6 +59,8 @@ pub struct Ctx {
     pub thread_place: RwSignal<Option<crate::ops::Thread>>,
     /// Where the new messages of the open chat and thread started, read since ([`crate::ops::new_mark`]).
     pub fresh: RwSignal<HashMap<(ChatId, Option<Timestamp>), crate::ops::Mark>>,
+    /// The feeds whose line "New" is fading out: read and seen a moment ago (`ops::unread::fade_seen_new`).
+    pub new_fading: RwSignal<HashMap<(ChatId, Option<Timestamp>), crate::ops::Fade>>,
     /// The stretch of history a jump to a date has opened in place of the latest messages.
     pub detached: RwSignal<Option<Detached>>,
     /// A newer page of the stretch is being loaded.
@@ -175,6 +177,9 @@ pub struct Ctx {
     /// an old message, its reactions): the feed has no copy to change, and a copy asked for alone
     /// (a pinned one) is asked for again.
     pub older_changed: RwSignal<Option<(ChatId, Timestamp)>>,
+    /// The chat or the thread open has come to be held unread till the line "New" is in view, maybe with
+    /// nothing in it changed: the lists look whether it is.
+    pub line_awaited: Trigger,
     /// Chats hidden from the sidebar with "×", kept between runs.
     pub hidden: RwSignal<hidden::Hidden>,
     /// Chats opened from "Find a conversation", shown whatever the sidebar filter, kept between runs.

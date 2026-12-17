@@ -290,6 +290,24 @@ pub struct SendFilesArgs {
 /// No active Telemost connection at the start of a command.
 pub const RECONNECTING: &str = "No connection to Telemost, reconnecting…";
 
+/// The connection closed before Telemost answered a request. The UI says so as of
+/// [`RECONNECTING`].
+pub const CONNECTION_CLOSED: &str = "connection to Telemost closed";
+
+/// How an error starts when Telemost did not answer in time; the request and the wait follow.
+pub const NO_ANSWER: &str = "no response to ";
+
+/// What an error says after `<method>: ` when Telemost answers with a server error; the status and
+/// a closing bracket follow.
+pub const NOT_RESPONDING: &str = "Telemost is not responding (HTTP ";
+
+/// How an error starts when Telemost's answer has not what was asked for; what it was follows.
+pub const NOT_RETURNED: &str = "Telemost did not return ";
+
+/// How an error starts when Telemost refused a request; `: ` and Telemost's own words follow, when
+/// it gave any.
+pub const REQUEST_REJECTED: &str = "Telemost rejected the request";
+
 /// A network failure or server outage during upload, optionally after the file name.
 pub const UPLOAD_BUSY: &str = "the upload is already running";
 pub const FILE_REATTACH: &str = "the selected file changed; attach it again";
@@ -319,6 +337,14 @@ pub const DISK_FILE_TOO_LARGE: &str = "the file is larger than Yandex Disk takes
 /// How [`SendFiles`] fails, after `<file name>: `, when the Messenger storage refuses the file
 /// itself (`bad_file`: empty, or of a kind it does not take): a retry cannot help.
 pub const FILE_REFUSED: &str = "Telemost refused the file";
+
+/// How [`SendFiles`] fails, after `<file name>: `, when the Messenger storage takes no file this
+/// large.
+pub const FILE_TOO_LARGE: &str = "the file is too large for Telemost";
+
+/// How [`SendFiles`] fails, after `<file name>: `, when the Messenger storage answers anything else
+/// than that it has the file; the HTTP status and a closing bracket follow.
+pub const UPLOAD_REJECTED: &str = "Telemost did not take the file (HTTP ";
 
 /// The original message cannot be edited without losing content.
 pub const INVALID_ORIGINAL: &str = "invalid original message";

@@ -329,6 +329,12 @@ fn CatalogItem(id: String, busy: RwSignal<bool>, error: RwSignal<Option<String>>
         {
             return Some(note(tr().catalog_other.to_owned()));
         }
+        // One that is installed says so on its card.
+        if installed.is_none()
+            && let Some(why) = &p.withdrawn
+        {
+            return Some(note(why.clone()));
+        }
         Some(match (installed.map(|(update, ..)| update), p.version, p.needs_mostik) {
             (Some(Some(version)), _, _) => view! {
                 <button class="btn primary small" disabled=blocked on:click=install>{tr().catalog_update(&version)}</button>
