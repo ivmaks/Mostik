@@ -979,7 +979,12 @@ pub(super) fn MessageList() -> impl IntoView {
             </div>
             <JumpBar stretch=stretch/>
             // A date jumped to has its own way back to the latest messages.
-            <NewBar new=new list=list_ref off=Signal::derive(move || stretch.get() || c.jumping.with(Option::is_some))/>
+            <NewBar
+                new=new
+                list=list_ref
+                off=Signal::derive(move || stretch.get() || c.jumping.with(Option::is_some))
+                placing=Signal::derive(move || restoring.try_get_value() == Some(true))
+            />
         </div>
     }
 }

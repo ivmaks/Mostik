@@ -147,9 +147,15 @@ fn aim(
 
 /// Over the list `list` while the first new message is out of its view and the user has not seen it: "5 new
 /// messages" at the top when it is above, a round arrow in the corner when it is below. A click leads
-/// there. A line seen goes once it is scrolled past. Not while `off`.
+/// there. A line seen goes once it is scrolled past. Not while `off`. While the list is yet to put itself in
+/// place after a change (`placing`), nothing in its view is seen: it tells of its move then.
 #[component]
-pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] off: Signal<bool>) -> impl IntoView {
+pub(super) fn NewBar(
+    new: NewMessages,
+    list: NodeRef<html::Div>,
+    #[prop(into)] off: Signal<bool>,
+    #[prop(into)] placing: Signal<bool>,
+) -> impl IntoView {
     let c = ctx();
     let lead = RwSignal::new(None::<(Side, Mark)>);
     let seen = StoredValue::new(None::<Seen>);
@@ -160,6 +166,10 @@ pub(super) fn NewBar(new: NewMessages, list: NodeRef<html::Div>, #[prop(into)] o
             .flatten()
     };
     let look = move || {
+        // A look asked for before the change may come in the same frame, ahead of the list's own move.
+        if placing.try_get_untracked() != Some(false) {
+            return;
+        }
         let now = || {
             let el = list.try_get_untracked().flatten()?;
             let feed = new.feed.try_get_untracked().flatten()?;

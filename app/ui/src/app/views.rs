@@ -422,7 +422,12 @@ pub(super) fn ThreadPane() -> impl IntoView {
                 }}
                 </div>
             </div>
-            <NewBar new=new list=pane off=false/>
+            <NewBar
+                new=new
+                list=pane
+                off=false
+                placing=Signal::derive(move || restoring.try_get_value() == Some(true) || settling.try_get_value() == Some(true))
+            />
             </div>
             // No field for a thread whose parent is not there: it would send to a thread out of sight.
             <Show when=move || shown.get()>
