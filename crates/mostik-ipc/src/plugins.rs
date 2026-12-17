@@ -97,6 +97,10 @@ pub struct CatalogPlugin {
     /// The version of Mostik its newest version needs, when this one is older.
     #[serde(default)]
     pub needs_mostik: Option<String>,
+    /// That the catalog withdraws every version of it and why, in words to show; none while it has
+    /// one left.
+    #[serde(default)]
+    pub withdrawn: Option<String>,
     /// Where its code is.
     #[serde(default)]
     pub repo: String,

@@ -79,6 +79,9 @@ pub(super) struct Entry {
     icon: Option<Icon>,
     #[serde(default)]
     releases: Vec<Release>,
+    /// Why the catalog withdraws its newest version, when it withdraws all of them (see [`parse`]).
+    #[serde(skip)]
+    withdrawn: Option<String>,
 }
 
 /// A picture of the catalog: a PNG file at `path`, relative to `catalog.json`, of hash `sha256`.
@@ -134,6 +137,13 @@ struct Revocation {
     publisher: Option<String>,
     #[serde(default)]
     reason: String,
+}
+
+impl Revocation {
+    /// Why, as it may be shown.
+    fn why(&self) -> String {
+        mostik_plugin_api::cleaned(&self.reason, false, 300)
+    }
 }
 
 /// A SHA-256 as Mostik writes them, however the catalog has it. One that is none is an error, of the whole
@@ -319,9 +329,18 @@ fn parse(bytes: &[u8]) -> Result<Verified, Refused> {
         p.releases.truncate(MAX_RELEASES);
         // Only versions that compare, from the newest to the oldest.
         p.releases
-            .retain(|r| compare_versions(&r.version, &r.version).is_some() && !gone(Some(&r.sha256), None));
+            .retain(|r| compare_versions(&r.version, &r.version).is_some());
         p.releases
             .sort_by(|a, b| compare_versions(&b.version, &a.version).unwrap_or(std::cmp::Ordering::Equal));
+        let newest = p.releases.first().map(|r| r.sha256.clone());
+        p.releases.retain(|r| !gone(Some(&r.sha256), None));
+        // With none left that is why there is nothing to install, not this Mostik.
+        if p.releases.is_empty() {
+            p.withdrawn = revoked
+                .iter()
+                .find(|r| newest.is_some() && r.sha256 == newest)
+                .map(Revocation::why);
+        }
     }
     Ok(Verified {
         sequence: file.sequence,
@@ -406,7 +425,7 @@ impl Verified {
         self.revoked
             .iter()
             .find(|r| r.sha256.as_deref() == Some(sha256) || (publisher.is_some() && r.publisher == publisher))
-            .map(|r| mostik_plugin_api::cleaned(&r.reason, false, 300))
+            .map(Revocation::why)
     }
 
     /// Whether a version of the catalog is the module of hash `sha256`.
@@ -522,6 +541,7 @@ pub(super) fn info(app: &AppHandle, lang: Lang) -> (CatalogInfo, Option<Arc<Veri
                             publisher: mostik_plugin_host::publisher_id(&e.publisher).unwrap_or_default(),
                             version,
                             permissions,
+                            withdrawn: e.withdrawn.as_deref().map(|why| withdrawn_in(lang, why)),
                             needs_mostik: newest
                                 .err()
                                 .flatten()
@@ -562,6 +582,9 @@ pub(super) fn pick(app: &AppHandle, id: &str) -> Result<Pick, String> {
             "This plugin is not in the catalog".into(),
         )
     })?;
+    if let Some(why) = &entry.withdrawn {
+        return Err(withdrawn_text(app, why));
+    }
     let (release, permissions) = newest(entry, MOSTIK).map_err(|needs| match needs {
         Some(version) => t(
             app,
@@ -837,8 +860,13 @@ pub(super) fn on_page(app: &AppHandle, refresh: bool) {
 
 /// The problem shown on the card of a plugin the catalog withdraws.
 pub(super) fn withdrawn_text(app: &AppHandle, why: &str) -> String {
-    t(
-        app,
+    withdrawn_in(super::lang(app), why)
+}
+
+/// [`withdrawn_text`] in `lang`.
+fn withdrawn_in(lang: Lang, why: &str) -> String {
+    super::tl(
+        lang,
         format!("Отозван каталогом Мостика: {why}"),
         format!("Withdrawn by Mostik's catalog: {why}"),
     )
@@ -1000,6 +1028,7 @@ mod tests {
             repo: String::new(),
             icon: None,
             releases,
+            withdrawn: None,
         }
     }
 
@@ -1138,6 +1167,26 @@ mod tests {
         let mut no_time = sample();
         no_time["expires"] = serde_json::json!("soon");
         assert!(matches!(catalog(no_time), Err(Refused::Unreadable(_))));
+    }
+
+    /// A plugin with every version withdrawn stays listed, with why the newest was: it is not this
+    /// Mostik that is too old. With one left, or with none listed at all, nothing is said.
+    #[test]
+    fn a_plugin_with_every_version_withdrawn_says_why() {
+        assert_eq!(catalog(sample()).unwrap().plugins[0].withdrawn, None);
+        let mut all = sample();
+        all["revoked"] = serde_json::json!([
+            { "sha256": sha("bb"), "reason": "Reads too much" },
+            { "sha256": sha("aa"), "reason": "Leaks\nkeys" },
+        ]);
+        let all = catalog(all).unwrap();
+        assert!(all.plugins[0].releases.is_empty());
+        let why = all.plugins[0].withdrawn.as_deref().unwrap();
+        assert!(why.starts_with("Leaks") && !why.contains('\n'), "{why}");
+        assert_eq!(withdrawn_in(Lang::Ru, "Leaks"), "Отозван каталогом Мостика: Leaks");
+        let mut none = sample();
+        none["plugins"][0]["releases"] = serde_json::json!([]);
+        assert_eq!(catalog(none).unwrap().plugins[0].withdrawn, None);
     }
 
     /// A key made here, and a signer of bytes by it with a trusted comment, as mostik-catalog signs.
