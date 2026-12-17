@@ -370,7 +370,7 @@ impl EndWatch {
     /// [`ARM_AFTER`], since loads right after it are redirects. Sign-in pages never end the
     /// call, nor do pages outside Yandex (a corporate sign-in): the user may sign in right there.
     fn ends(&mut self, url: &str, now: Instant, same_document: bool) -> bool {
-        if url == ENDED_URL {
+        if is_ended_url(url) {
             return true;
         }
         if is_meeting_url(url) {
@@ -960,6 +960,13 @@ const ACTION_URL: &str = "https://mostik.invalid/call/";
 
 /// Where the page script sends the window once the call is over; the window then closes.
 const ENDED_URL: &str = "about:blank#mostik-call-ended";
+
+/// Whether the window has gone to [`ENDED_URL`]. WebKit on macOS reports it as
+/// `about:blank%23mostik-call-ended`: its `NSURL` of `about:blank` takes the `#` for a part of the
+/// path and escapes it, and the window stayed open, blank, after every call.
+fn is_ended_url(url: &str) -> bool {
+    url == ENDED_URL || url.replacen("%23", "#", 1) == ENDED_URL
+}
 
 /// The meeting page for the call window. On `telemost.360.yandex.ru` the `/j/<id>` link opens the
 /// whole messenger (Yandex 360 bar, chats, notifications) with the meeting in an iframe; the call
@@ -4150,8 +4157,10 @@ mod tests {
             assert!(!w.ends(meeting, t0, false));
             w
         };
-        // The page script's signal, at any time.
+        // The page script's signal, at any time, also as WebKit on macOS reports it.
         assert!(EndWatch::default().ends(ENDED_URL, t0, false));
+        assert!(EndWatch::default().ends("about:blank%23mostik-call-ended", t0, false));
+        assert!(!EndWatch::default().ends("about:blank", t0, false));
         // A page load right after the meeting page is a redirect, not "Leave".
         assert!(!in_meeting().ends("https://telemost.360.yandex.ru/?retpath=x", soon, false));
         // The page's own routing away from the meeting is "Leave", however soon.
