@@ -1416,9 +1416,17 @@ pub(super) fn Feed(
             lines.find(|ts| *ts >= from)
         })
     });
+    // The line goes away fading once what it marks is read and it has been in view.
+    let fading = Memo::new(move |_| {
+        let key = messages.with(|list| {
+            let m = list.first()?;
+            Some((m.chat_id.clone(), m.thread_parent.filter(|_| in_thread)))
+        });
+        key.is_some_and(|key| ops::new_fading(c, &key))
+    });
     let line = move |(_, ts): (ChatId, Timestamp)| {
         view! {
-            {move || (new_from.get() == Some(ts)).then(|| view! { <NewLine/> })}
+            {move || (new_from.get() == Some(ts)).then(|| view! { <NewLine fading=fading/> })}
             <FeedRow days=days ts=ts in_thread=in_thread/>
         }
     };

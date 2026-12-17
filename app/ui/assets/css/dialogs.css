@@ -265,7 +265,9 @@
 .jump-recent:hover { filter: brightness(1.1); }
 
 /* The line before the first new message. It takes no room and lets the mouse through. */
-.new-line { position: relative; z-index: 1; height: 0; pointer-events: none; }
+.new-line { position: relative; z-index: 1; height: 0; pointer-events: none; transition: opacity 0.4s ease; }
+/* What it marks is read and the line has been in view: it goes (see `fade_seen_new`). */
+.new-line.fading { opacity: 0; }
 .new-line::before {
   content: "";
   position: absolute;

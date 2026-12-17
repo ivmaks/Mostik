@@ -66,7 +66,7 @@ pub use thread_pages::{End, ThreadPages, reply_total};
 pub use threads::load_threads;
 pub use threads::{Thread, follows_thread, load_replies, open_followed_thread, open_thread, saw_first_new_reply};
 pub use unread::{
-    First, Mark, Part, chat_part, dismiss_new, first_new, forget_new, jump_to_new, new_mark, see_new, watch_new,
+    Fade, First, Mark, Part, chat_part, dismiss_new, first_new, jump_to_new, new_fading, new_mark, see_new, watch_new,
 };
 
 /// The state of a page without the backend, for the tests of what changes it.
@@ -566,6 +566,9 @@ mod tests {
         come(600, 6, None);
         come(610, 1, Some(500));
         assert_eq!(unread(), (0, 0));
+        // Read as they came, in a chat and a thread in view at their bottom: no line "New" for them.
+        let marked = |thread| untrack(|| new_mark(c, &(general.clone(), thread))).is_some();
+        assert!(!marked(None) && !marked(Some(500)));
         keep_feed_spot(&general, Some((500, 0.0)));
         keep_thread_spot(&general, 500, Spot::At(500, 0.0));
         come(700, 7, None);

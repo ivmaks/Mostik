@@ -139,6 +139,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         thread_pages: RwSignal::new(Default::default()),
         thread_place: RwSignal::new(None),
         fresh: RwSignal::new(Default::default()),
+        new_fading: RwSignal::new(Default::default()),
         detached: RwSignal::new(None),
         loading_newer: RwSignal::new(false),
         jumping: RwSignal::new(None),

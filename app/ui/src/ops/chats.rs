@@ -850,6 +850,7 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
     let shown = chat.clone();
     let show = move || {
         JUMP_TO.with_borrow_mut(|j| *j = None);
+        c.line_awaited.notify();
         let Some(parent) = thread_parent else {
             if c.pane_full.get_untracked() {
                 // A pane over the whole chat (a narrow window) would hide the message.
@@ -864,7 +865,11 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
             point_at(c, shown, ts, Some(thread));
         });
     };
-    let given_up = move || JUMP_TO.with_borrow_mut(|j| *j = None);
+    // The bar over the list looks again: nothing was seen while the jump was on its way.
+    let given_up = move || {
+        JUMP_TO.with_borrow_mut(|j| *j = None);
+        c.line_awaited.notify();
+    };
     // A message already there needs no request: offline it would only fail.
     if !load && (!c.live || in_feed(c, &chat, target)) {
         super::dates::drop_jump(c);

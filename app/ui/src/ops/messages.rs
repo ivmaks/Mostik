@@ -1005,7 +1005,14 @@ pub fn mark_unread(c: Ctx, m: &Message) {
         let answer = bridge::mark_unread(&m.chat_id.0, m.ts, m.seq_no).await;
         let mut kept = c.kept_unread.get_untracked();
         match answer {
-            Ok(()) => unread_taken(&mut kept, &m.chat_id, op),
+            Ok(()) => {
+                unread_taken(&mut kept, &m.chat_id, op);
+                // The line goes where the user put it, not where what was new as they opened the chat
+                // started; a message with no number puts it nowhere, and the old line stays.
+                if m.seq_no > 0 {
+                    super::unread::forget_new(c, &(m.chat_id.clone(), m.thread_parent));
+                }
+            }
             Err(e) => {
                 let deleted = super::snapshot::deleted_of(&m.chat_id);
                 c.snap

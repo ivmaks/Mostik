@@ -59,6 +59,8 @@ pub struct Ctx {
     pub thread_place: RwSignal<Option<crate::ops::Thread>>,
     /// Where the new messages of the open chat and thread started, read since ([`crate::ops::new_mark`]).
     pub fresh: RwSignal<HashMap<(ChatId, Option<Timestamp>), crate::ops::Mark>>,
+    /// The feeds whose line "New" is fading out: read and seen a moment ago (`ops::unread::fade_seen_new`).
+    pub new_fading: RwSignal<HashMap<(ChatId, Option<Timestamp>), crate::ops::Fade>>,
     /// The stretch of history a jump to a date has opened in place of the latest messages.
     pub detached: RwSignal<Option<Detached>>,
     /// A newer page of the stretch is being loaded.

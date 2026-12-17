@@ -54,9 +54,10 @@ impl NewMessages {
 }
 
 /// The line before the first new message. It takes no room: the messages stay in place as it goes.
+/// `fading`: what it marks is read and the line has been in view, so it goes.
 #[component]
-pub(super) fn NewLine() -> impl IntoView {
-    view! { <div class="new-line"><span>{tr().new_label}</span></div> }
+pub(super) fn NewLine(fading: Memo<bool>) -> impl IntoView {
+    view! { <div class="new-line" class:fading=move || fading.get()><span>{tr().new_label}</span></div> }
 }
 
 /// Where the first message to go to is from what the list shows.
@@ -181,7 +182,9 @@ pub(super) fn NewBar(
             // Till the latest page has come over this connection, the feed may miss what came between
             // its messages and a newer one pushed meanwhile: none of that is seen.
             let gap = feed.1.is_none() && c.live && !ops::history_loaded(&feed.0);
-            if el.client_height() == 0 || away || gap {
+            // On the way to a message (from a notification, a search), the list shows what it passes by.
+            let jumping = feed.1.is_none() && ops::jump_pending(&feed.0);
+            if el.client_height() == 0 || away || gap || jumping {
                 return None;
             }
             // Back in a thread not followed: what came since the user left it is new.
@@ -259,8 +262,9 @@ pub(super) fn NewBar(
                 let line = new.line.get_untracked().and_then(offset);
                 line.is_some_and(|at| at < 0.0)
             };
+            // Scrolled past: it has been in view, and goes as one in view does.
             if caught_up && mark.is_some_and(|mark| mark.read) && passed() {
-                ops::forget_new(c, &feed);
+                ops::see_new(c, &feed);
             }
             side.filter(|side| *side != Side::In).map(|side| (side, to))
         };
@@ -283,6 +287,8 @@ pub(super) fn NewBar(
         new.moved.track();
         new.mark.track();
         new.messages.track();
+        // A jump to a message has ended, maybe without moving the list (see `jump_pending` above).
+        c.line_awaited.track();
         // A frame later than the list puts itself in place: till then the line may be in a view the
         // user never gets.
         request_animation_frame(move || request_animation_frame(look));

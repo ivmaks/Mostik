@@ -217,6 +217,100 @@ pub fn forget_new(c: Ctx, feed: &Feed) {
     c.fresh.try_maybe_update(|f| (f.remove(feed).is_some(), ()));
 }
 
+/// How long the user has the feed in front of them after the line "New" of what is read came into view before
+/// it goes, and how long it then takes to fade (as `.new-line.fading` in the styles).
+const FADE_AFTER_MS: u64 = 3000;
+const FADE_MS: u64 = 400;
+
+/// What a read mark of `feed` marks, whether its line has been seen or not: a fade is for this mark alone.
+pub type Marked = (u64, Timestamp, u64);
+
+/// A fade of a line "New" under way: its number and the mark it is for.
+pub type Fade = (u64, Marked);
+
+fn marks(c: Ctx, feed: &Feed) -> Option<(Marked, bool)> {
+    c.fresh
+        .try_with_untracked(|f| f.get(feed).filter(|m| m.read).map(|m| ((m.seq, m.ts, m.upto), m.seen)))
+        .flatten()
+}
+
+/// Whether the line "New" of `feed` is fading: its mark is the one the fade is for.
+pub fn new_fading(c: Ctx, feed: &Feed) -> bool {
+    let fading = c.new_fading.with(|f| f.get(feed).copied());
+    let mark = c.fresh.with(|f| f.get(feed).map(|m| (m.seq, m.ts, m.upto)));
+    fading.is_some_and(|(_, marked)| mark == Some(marked))
+}
+
+/// How often a fade under way looks whether the user sees the feed.
+const FADE_STEP_MS: u64 = 250;
+
+thread_local! {
+    /// The marks whose fade is under way, not to start it twice.
+    static SCHEDULED: std::cell::RefCell<Vec<(Feed, Marked)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The line "New" of what has been read goes once the user has had it in view and then had the feed before
+/// them for a few seconds: read, the feed has been at its bottom (opened there, or got there), so with the
+/// line seen all that is new has been. As they opened the feed, scrolled up to the line, or as the window came
+/// to the front and read it. The seconds count only while the feed is in front of them: not in another window,
+/// under the details, on "Files". A line not seen yet stays to lead there; so does one of what is not read
+/// (the setting off), or one marked anew meanwhile.
+fn fade_seen_new(c: Ctx, feed: Feed, marked: Marked) {
+    let key = (feed.clone(), marked);
+    if SCHEDULED.with_borrow(|s| s.contains(&key)) {
+        return;
+    }
+    SCHEDULED.with_borrow_mut(|s| s.push(key));
+    fade_step(c, feed, marked, 0);
+}
+
+fn fade_done(feed: &Feed, marked: Marked) {
+    SCHEDULED.with_borrow_mut(|s| s.retain(|(f, m)| !(f == feed && *m == marked)));
+}
+
+/// One look of a fade under way, `shown` milliseconds of the feed in front of the user so far.
+fn fade_step(c: Ctx, feed: Feed, marked: Marked, shown: u64) {
+    set_timeout(
+        move || {
+            let same = marks(c, &feed).is_some_and(|(m, seen)| m == marked && seen);
+            if !is_open(c, &feed) || !same || untrack(|| unread(c, &feed)).is_some() {
+                return fade_done(&feed, marked);
+            }
+            let shown = match super::chats::in_view(c, &feed.0, feed.1) {
+                true => shown + FADE_STEP_MS,
+                false => shown,
+            };
+            if shown < FADE_AFTER_MS {
+                return fade_step(c, feed, marked, shown);
+            }
+            fade_out(c, feed, marked);
+        },
+        std::time::Duration::from_millis(FADE_STEP_MS),
+    );
+}
+
+/// The line fades (`.new-line.fading`), then its mark goes.
+fn fade_out(c: Ctx, feed: Feed, marked: Marked) {
+    static FADES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fade = FADES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    c.new_fading.try_update(|f| f.insert(feed.clone(), (fade, marked)));
+    set_timeout(
+        move || {
+            let ours = c
+                .new_fading
+                .try_with_untracked(|f| f.get(&feed).map(|f| f.0) == Some(fade));
+            if ours == Some(true) {
+                if marks(c, &feed).is_some_and(|(m, seen)| m == marked && seen) {
+                    forget_new(c, &feed);
+                }
+                c.new_fading.try_update(|f| f.remove(&feed));
+            }
+            fade_done(&feed, marked);
+        },
+        std::time::Duration::from_millis(FADE_MS),
+    );
+}
+
 /// "×" of the bar over `feed`: its new messages are read, wherever they are.
 pub fn dismiss_new(c: Ctx, feed: &Feed) {
     if untrack(|| unread(c, feed)).is_some() {
@@ -251,6 +345,16 @@ fn answered(c: Ctx, (chat, parent): &Feed, upto: u64) -> bool {
 /// What was new in a chat or thread is so no more once the user leaves it, or once something comes unread
 /// after they have seen or answered it: that is what is new then.
 pub fn watch_new(c: Ctx) {
+    // The line of what is read goes once the user has had it in view ([`fade_seen_new`]).
+    Effect::new(move |_| {
+        let seen: Vec<(Feed, Marked)> = c.fresh.with(|f| {
+            let seen = f.iter().filter(|(_, m)| m.read && m.seen);
+            seen.map(|(feed, m)| (feed.clone(), (m.seq, m.ts, m.upto))).collect()
+        });
+        for (feed, marked) in seen {
+            fade_seen_new(c, feed, marked);
+        }
+    });
     Effect::new(move |_| {
         let (current, thread) = (c.current.get(), c.thread.get());
         c.fresh.try_maybe_update(|f| {
