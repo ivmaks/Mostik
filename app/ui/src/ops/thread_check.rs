@@ -113,6 +113,18 @@ async fn run(c: Ctx) {
     RUNNING.set(false);
 }
 
+/// Notes what thread `thread` turned out to have, as [`run`] does.
+#[cfg(test)]
+pub(super) fn set_found(thread: Thread, last: Timestamp, live: u32) {
+    FOUND.with_borrow_mut(|f| f.insert(thread, (last, live)));
+}
+
+/// Whether what thread `thread` turned out to have is known.
+#[cfg(test)]
+pub(super) fn is_found(thread: &Thread) -> bool {
+    FOUND.with_borrow(|f| f.contains_key(thread))
+}
+
 /// A reply of the thread of message `parent` was deleted: what was found there no longer holds.
 pub(super) fn forget(chat: &ChatId, parent: Timestamp) {
     FOUND.with_borrow_mut(|f| f.remove(&(chat.clone(), parent)));

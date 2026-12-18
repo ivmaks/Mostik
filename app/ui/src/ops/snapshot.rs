@@ -193,14 +193,7 @@ pub(super) fn deleted_unseen(s: &mut Snapshot, m: &Message) {
     }
     let mention = m.personal_mention || s.mentions_me(&m.text);
     if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-        remove_unread(ch, m.ts, mention);
-    }
-}
-
-fn remove_unread(ch: &mut Chat, ts: Timestamp, mention: bool) {
-    ch.unread = ch.unread.saturating_sub(1);
-    if ch.personal_mentions.remove(&ts) || mention {
-        ch.mentions = ch.mentions.saturating_sub(1);
+        apply::remove_unread(ch, m.ts, mention);
     }
 }
 
@@ -262,102 +255,49 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
     if !first {
         return;
     }
-    let mut parent = thread_parent;
-    let mut was_loaded = false;
     // Its thread's reply field, its editor and replies to it have nothing to go to now.
     crate::app::drafts::forget_message(c, chat, ts);
-    // A reply that was unread in its followed thread, for the thread's count below.
-    let mut unread_reply = false;
+    let mut removal = apply::Removal {
+        message: None,
+        parent: thread_parent,
+        unread_reply: false,
+    };
     c.snap.update(|s| {
-        // An unread message deleted after it came leaves the counts: the chat would stay unread,
-        // or keep a mention, with nothing to read in it.
-        if let Some(m) = s.messages.iter().find(|m| &m.chat_id == chat && m.ts == ts) {
+        let r = apply::remove_message(s, chat, ts, thread_parent, |p| {
+            let (unread, seen) = c.threads.with_untracked(|list| {
+                list.iter()
+                    .find(|t| &t.parent.chat_id == chat && t.parent.ts == p)
+                    .map_or((0, None), |t| (t.unread, t.seen_seq))
+            });
+            (unread, seen, super::threads::uncounted(&(chat.clone(), p)))
+        });
+        // What the session keeps apart: the numbers of deleted feed messages, the replies seen and
+        // not counted, the threads checked.
+        if let Some(m) = &r.message {
             match m.thread_parent {
-                None => {
-                    let mention = m.personal_mention || s.mentions_me(&m.text);
-                    let (unread, seen, uncounted) = s
-                        .chat(chat)
-                        .map_or((0, None, vec![]), |ch| (ch.unread, ch.seen_seq, ch.uncounted.clone()));
-                    let counted = s.among_unread(chat, None, ts, unread, seen, &uncounted);
-                    let seq = m.seq_no;
-                    if seq > 0 {
-                        note_deleted(chat, seq);
-                    }
-                    if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) {
-                        if counted || ch.personal_mentions.contains(&ts) {
-                            remove_unread(ch, ts, mention);
-                        }
-                        ch.uncounted.retain(|n| *n != seq);
-                    }
+                None if m.seq_no > 0 => {
+                    note_deleted(chat, m.seq_no);
                 }
-                Some(p) => {
-                    let (unread, seen) = c.threads.with_untracked(|list| {
-                        list.iter()
-                            .find(|t| &t.parent.chat_id == chat && t.parent.ts == p)
-                            .map_or((0, None), |t| (t.unread, t.seen_seq))
-                    });
-                    let thread = (chat.clone(), p);
-                    let uncounted = super::threads::uncounted(&thread);
-                    unread_reply = s.among_unread(chat, Some(p), ts, unread, seen, &uncounted);
-                    super::threads::forget_uncounted(&thread, m.seq_no);
-                }
+                None => {}
+                Some(p) => super::threads::forget_uncounted(&(chat.clone(), p), m.seq_no),
             }
         }
-        // The server can list a personal mention older than the loaded page.
-        else if parent.is_none()
-            && let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat)
-            && ch.personal_mentions.contains(&ts)
-        {
-            remove_unread(ch, ts, true);
+        if let Some(parent) = r.parent {
+            super::thread_check::forget(chat, parent);
         }
-        let removed = s
-            .messages
-            .iter()
-            .position(|m| &m.chat_id == chat && m.ts == ts)
-            .map(|pos| s.messages.remove(pos));
-        was_loaded = removed.is_some();
-        parent = parent.or_else(|| removed.as_ref().and_then(|m| m.thread_parent));
-        match parent {
-            Some(parent) => {
-                super::thread_check::forget(chat, parent);
-                let participants = s.thread_participants(chat, parent);
-                if let Some(p) = s.messages.iter_mut().find(|x| &x.chat_id == chat && x.ts == parent)
-                    && let Some(t) = p.thread.as_mut()
-                {
-                    t.reply_count = t.reply_count.saturating_sub(1);
-                    if let Some(r) = &removed
-                        && !participants.contains(&r.author)
-                    {
-                        t.participants.retain(|a| a != &r.author);
-                    }
-                }
-            }
-            None => s
-                .messages
-                .retain(|m| !(&m.chat_id == chat && m.thread_parent == Some(ts))),
-        }
+        removal = r;
     });
+    let parent = removal.parent;
     // Outside the feed, as in [`upsert`]: the message, or the parent whose thread lost a reply.
     let outside = match parent {
-        None => (!was_loaded).then_some(ts),
+        None => removal.message.is_none().then_some(ts),
         Some(parent) => (!is_loaded(c, chat, parent)).then_some(parent),
     };
     if let Some(ts) = outside {
         c.older_changed.set(Some((chat.clone(), ts)));
     }
-    c.threads.update(|list| match parent {
-        // With its last reply gone the thread stays, out of sight: Telemost still has the user
-        // follow it, and a new reply brings it back ([`FollowedThread::has_replies`]).
-        Some(parent) => {
-            if let Some(t) = list
-                .iter_mut()
-                .find(|t| &t.parent.chat_id == chat && t.parent.ts == parent)
-            {
-                t.remove_reply(ts, unread_reply);
-            }
-        }
-        None => list.retain(|t| !(&t.parent.chat_id == chat && t.parent.ts == ts)),
-    });
+    c.threads
+        .update(|list| apply::remove_from_threads(list, chat, ts, &removal));
     match parent {
         Some(parent) => super::threads::reply_deleted(c, chat, parent),
         None => {

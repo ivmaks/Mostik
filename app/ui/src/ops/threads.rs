@@ -1907,8 +1907,10 @@ mod tests {
         c.panes.set(vec![]);
         super::super::snapshot::upsert(c, reply(800, 8), None);
         assert_eq!(unread(), 1);
+        assert_eq!(uncounted(&key), [7]);
         super::super::snapshot::remove(c, &key.0, 700, Some(10));
         assert_eq!(unread(), 1);
+        assert!(uncounted(&key).is_empty());
     }
 
     /// The latest page of a thread the user has left for another one leaves the read of that one waiting.
