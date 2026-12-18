@@ -51,7 +51,7 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
             apply::merge_pushed(&mut s.messages[i], &m);
             return;
         }
-        added = add_new(s, &m, viewing, start);
+        added = apply::add_new(s, &m, viewing, start);
         shown = added;
     });
     // A change to a message outside the feed: the message itself, or the thread of a parent that
@@ -116,78 +116,6 @@ pub(super) fn edit_mention(s: &mut Snapshot, known: Option<usize>, m: &Message) 
 fn is_loaded(c: Ctx, chat: &ChatId, ts: Timestamp) -> bool {
     c.snap
         .with_untracked(|s| s.messages.iter().any(|m| &m.chat_id == chat && m.ts == ts))
-}
-
-/// Adds message `m`, not loaded so far, and keeps the counters: an unread message from someone
-/// else in a chat the user is not `viewing`, past the read position ([`past_seen`]), adds to the
-/// chat's unread and mentions, a reply to
-/// its thread's replies. Telemost pushes an edit as an ordinary message, so an edit adds
-/// no unread message. A message older than the loaded part of its chat or thread (which starts at
-/// `start` when known) stays out of the feed. Returns whether the message was added.
-pub(super) fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Option<Timestamp>) -> bool {
-    let oldest = s
-        .messages
-        .iter()
-        .filter(|x| x.chat_id == m.chat_id && x.thread_parent == m.thread_parent)
-        .map(|x| x.ts)
-        .min();
-    if start.or(oldest).is_some_and(|from| m.ts < from) {
-        return false;
-    }
-    let mine = m.author == s.me;
-    // Only an unread feed message from someone else can add a mention. A ringing call is not
-    // a message: Telemost counts only the note that the call ended.
-    let seen = s.chat(&m.chat_id).and_then(|ch| ch.seen_seq);
-    let counts =
-        !mine && !viewing && !m.edited && m.thread_parent.is_none() && !m.is_ringing() && past_seen(seen, m.seq_no);
-    let mention = counts && (m.personal_mention || s.mentions_me(&m.text));
-    if let Some(parent) = m.thread_parent {
-        if !m.edited
-            && let Some(p) = s.messages.iter_mut().find(|x| x.chat_id == m.chat_id && x.ts == parent)
-        {
-            let t = p.thread.get_or_insert(ThreadSummary {
-                reply_count: 0,
-                last_reply_ts: m.ts,
-                participants: vec![],
-            });
-            t.reply_count = t.reply_count.saturating_add(1);
-            t.last_reply_ts = t.last_reply_ts.max(m.ts);
-            if !t.participants.contains(&m.author) {
-                t.participants.push(m.author.clone());
-            }
-        }
-    } else if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-        ch.last_ts = ch.last_ts.max(m.ts);
-        ch.last_seq = ch.last_seq.max(m.seq_no);
-        // Not counted, so no unread one to delete later (see `Snapshot::among_unread`): the user's
-        // own moves the read position past it, as Telemost does; one seen as it came in the open
-        // chat is noted apart, since unread ones from before may still be above the position.
-        if !m.edited && m.seq_no > 0 {
-            if mine {
-                let seen = ch.seen_seq.unwrap_or(0).max(m.seq_no);
-                ch.seen_seq = Some(seen);
-                ch.seen_ts = ch.seen_ts.max(m.ts);
-                ch.uncounted.retain(|n| *n > seen);
-            } else if viewing && !ch.uncounted.contains(&m.seq_no) {
-                // Not bounded: a number dropped early would make its message an unread one. The
-                // list empties when the chat is read and loses a number when its message is
-                // deleted.
-                ch.uncounted.push(m.seq_no);
-            }
-        }
-        if counts && !ch.personal_mentions.contains(&m.ts) {
-            ch.unread = ch.unread.saturating_add(1);
-            if mention {
-                ch.mentions = ch.mentions.saturating_add(1);
-            }
-            if m.personal_mention {
-                ch.personal_mentions.insert(m.ts);
-            }
-        }
-    }
-    s.messages.push(m.clone());
-    apply::sort_sections(s);
-    true
 }
 
 /// Whether chat `id` is in front of the user, so what comes in it is read: it is open and its

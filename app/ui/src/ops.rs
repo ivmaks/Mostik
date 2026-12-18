@@ -190,8 +190,8 @@ pub fn play_sound(c: Ctx, id: String) {
 mod tests {
     use super::chats::{older_page_before, page_start};
     use super::links::{link_to, split_message_link, split_reply};
-    use super::snapshot::add_new;
     use super::*;
+    use mostik_core::apply::add_new;
 
     #[test]
     fn oversized_answers_keep_the_method_and_optional_file_name() {

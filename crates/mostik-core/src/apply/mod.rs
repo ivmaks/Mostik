@@ -4,6 +4,8 @@
 
 mod merge;
 mod sections;
+mod unread;
 
 pub use merge::*;
 pub use sections::*;
+pub use unread::*;
