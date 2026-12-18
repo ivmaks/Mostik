@@ -10,7 +10,7 @@ use crate::bridge::{self, Page};
 use crate::i18n::tr;
 
 use super::failed;
-use super::snapshot::{document_visible, in_sight, keep_known, reading};
+use super::snapshot::{document_visible, in_sight, reading};
 use super::threads::{Thread, departed, departures, open_thread_at};
 
 /// Selects a chat, loads its fresh history and marks it as read.
@@ -479,7 +479,7 @@ pub(super) type Reactions = (ChatId, Timestamp, Vec<Reaction>);
 type Reacted = (u64, std::collections::VecDeque<(u64, Reactions)>);
 
 thread_local! {
-    /// Reaction updates as they came, numbered, loaded messages or not, for [`merge_page`]: a
+    /// Reaction updates as they came, numbered, loaded messages or not, for [`apply::merge_page`]: a
     /// message that came by push without reactions has those of the last one, even none, rather
     /// than the page's.
     static REACTED: std::cell::RefCell<Reacted> = Default::default();
@@ -507,83 +507,6 @@ pub(super) fn reactions_mark() -> u64 {
 /// The reactions pushes set after `mark`, the latest last.
 pub(super) fn reacted_since(mark: u64) -> Vec<Reactions> {
     REACTED.with_borrow(|(_, list)| list.iter().filter(|(n, _)| *n > mark).map(|(_, r)| r.clone()).collect())
-}
-
-/// A history page of messages (of a feed, or of one thread) in place of those there now, `now`,
-/// given those there when it was asked for, `had`; `newest` is the time of its newest record,
-/// deleted ones included. Each message is the page's copy, but what changed in the one there while
-/// the page was on its way (its text, reactions, the important mark, its thread: a push is newer)
-/// stays, and so
-/// does a message that came by push meanwhile, as it came; one deleted meanwhile stays out; one
-/// that came meanwhile and is newer than the page stays, or it would be gone until the next
-/// reconnection. `reacted` are the reactions pushes set meanwhile, the latest last.
-pub(super) fn merge_page(
-    page: Vec<Message>,
-    newest: Option<Timestamp>,
-    now: Vec<Message>,
-    had: &std::collections::HashMap<Timestamp, Message>,
-    deleted: &Deleted,
-    reacted: &[Reactions],
-) -> Vec<Message> {
-    let gone = |m: &Message| is_deleted(deleted, m);
-    let newest = newest.or_else(|| page.iter().map(|m| m.ts).max());
-    let mut out: Vec<Message> = page
-        .into_iter()
-        .filter(|m| !gone(m))
-        .map(|mut m| match (now.iter().find(|o| o.ts == m.ts), had.get(&m.ts)) {
-            // Came by push meanwhile: as it came, with what a push may lack (an edit comes without
-            // reactions or a sequence number) taken from the page, as `upsert` does; reactions a
-            // push set since, even to none, from that push.
-            (Some(known), None) => {
-                let mut known = known.clone();
-                if known.reactions.is_empty() {
-                    known.reactions = reacted
-                        .iter()
-                        .rev()
-                        .find(|(chat, ts, _)| *chat == known.chat_id && *ts == known.ts)
-                        .map_or_else(|| std::mem::take(&mut m.reactions), |(_, _, r)| r.clone());
-                }
-                if known.seq_no == 0 {
-                    known.seq_no = m.seq_no;
-                }
-                if known.thread.is_none() {
-                    known.thread = m.thread.take();
-                }
-                known.keep_reads(&m);
-                known
-            }
-            (Some(known), Some(before)) if before != known => {
-                let known = known.clone();
-                let mut m = keep_known(m, &now);
-                if known.text != before.text
-                    || known.edited != before.edited
-                    || known.personal_mention != before.personal_mention
-                {
-                    (m.text, m.edited) = (known.text, known.edited);
-                    m.personal_mention = known.personal_mention;
-                }
-                if known.reactions != before.reactions {
-                    m.reactions = known.reactions;
-                }
-                if known.important != before.important {
-                    m.important = known.important;
-                }
-                // A thread begun or grown meanwhile: its summary came with the reply.
-                if known.thread != before.thread {
-                    m.thread = known.thread;
-                }
-                m
-            }
-            _ => keep_known(m, &now),
-        })
-        .collect();
-    let came: Vec<Message> = now
-        .into_iter()
-        .filter(|m| !had.contains_key(&m.ts) && newest.is_none_or(|n| m.ts > n) && !gone(m))
-        .filter(|m| !out.iter().any(|p| p.ts == m.ts))
-        .collect();
-    out.extend(came);
-    out
 }
 
 /// The numbered feed messages loaded `before` a page that the feed after it, `feed`, no longer has
@@ -713,7 +636,7 @@ fn apply_latest(
                     .collect();
                 let mut parent = kept.and_then(|ts| old.iter().find(|m| m.ts == ts).cloned());
                 let before = old.clone();
-                let feed = merge_page(page.messages, page.newest, old, had, &deleted, &reacted_since(mark));
+                let feed = apply::merge_page(page.messages, page.newest, old, had, &deleted, &reacted_since(mark));
                 // Deleted while no push could tell (offline): the page has them no more. Each
                 // leaves the counts once, even where they cannot be counted afresh below.
                 let gone = vanished(&before, &feed, from);
@@ -1644,16 +1567,6 @@ mod tests {
         assert!(misses_unread(Some(10), &[reply, numbered(&[30])[0].clone()]));
     }
 
-    fn reacted_one() -> Vec<Reaction> {
-        vec![Reaction {
-            kind: 100102,
-            emoji: "👍".into(),
-            count: 1,
-            mine: true,
-            users: vec![],
-        }]
-    }
-
     #[test]
     fn a_duplicate_older_page_changes_nothing() {
         let mut s = mostik_core::mock::demo(0);
@@ -1688,112 +1601,11 @@ mod tests {
         assert!(!merge_older(&mut s, vec![], vec![m(10, "deleted")], &deleted));
     }
 
-    /// The page replaces what was there, but what came or changed while it was on its way stays,
-    /// and what was deleted meanwhile does not come back.
-    #[test]
-    fn a_page_keeps_what_came_or_changed_on_its_way() {
-        // Asked for with 10 and 20 there; meanwhile 20 is edited, 30 comes by push, 15 is deleted,
-        // and 5, older than the page, was never there.
-        let had: std::collections::HashMap<_, _> = [(10, m(10, "a")), (20, m(20, "b"))].into();
-        let now = vec![m(10, "a"), m(20, "b edited"), m(30, "new"), m(5, "stray")];
-        let page = vec![m(10, "a"), m(15, "gone"), m(20, "b")];
-        let deleted: std::collections::VecDeque<_> = [(ChatId("c".into()), 15)].into();
-        let out = merge_page(page, Some(25), now, &had, &deleted, &[]);
-        let got: Vec<(Timestamp, &str)> = out.iter().map(|m| (m.ts, m.text.as_str())).collect();
-        assert_eq!(got, [(10, "a"), (20, "b edited"), (30, "new")]);
-        // Pushed while the page was on its way, then edited: the pushed copy stays. A reaction
-        // added meanwhile stays, while the page brings the text edited elsewhere before.
-        let had: std::collections::HashMap<_, _> = [(20, m(20, "old"))].into();
-        let mut reacted = m(20, "old");
-        reacted.reactions = reacted_one();
-        let now = vec![m(30, "new, edited"), reacted];
-        let page = vec![m(20, "fresh"), m(30, "new")];
-        let out = merge_page(page, None, now, &had, &Default::default(), &[]);
-        let got: Vec<(Timestamp, &str, usize)> =
-            out.iter().map(|m| (m.ts, m.text.as_str(), m.reactions.len())).collect();
-        assert_eq!(got, [(20, "fresh", 1), (30, "new, edited", 0)]);
-        // An edit pushed while the first page was on its way comes without reactions or a sequence
-        // number: the edited text stays, they come from the page.
-        let mut paged = m(30, "new");
-        paged.reactions = reacted_one();
-        paged.seq_no = 7;
-        let out = merge_page(
-            vec![paged.clone()],
-            None,
-            vec![m(30, "new, edited")],
-            &Default::default(),
-            &Default::default(),
-            &[],
-        );
-        let got: Vec<(&str, usize, u64)> = out
-            .iter()
-            .map(|m| (m.text.as_str(), m.reactions.len(), m.seq_no))
-            .collect();
-        assert_eq!(got, [("new, edited", 1, 7)]);
-        // Its last reaction taken off by a push meanwhile: none, not the page's.
-        let out = merge_page(
-            vec![paged],
-            None,
-            vec![m(30, "new, edited")],
-            &Default::default(),
-            &Default::default(),
-            &[(ChatId("c".into()), 30, vec![])],
-        );
-        assert!(out[0].reactions.is_empty());
-        // Set by a push before the message itself came: those, not the page's (none here).
-        let out = merge_page(
-            vec![m(30, "new")],
-            None,
-            vec![m(30, "new, edited")],
-            &Default::default(),
-            &Default::default(),
-            &[(ChatId("c".into()), 30, reacted_one())],
-        );
-        assert_eq!(out[0].reactions.len(), 1);
-        // A deleted record newer than any message still bounds the page: an older stray stays out.
-        let out = merge_page(
-            vec![],
-            Some(40),
-            vec![m(30, "older")],
-            &Default::default(),
-            &Default::default(),
-            &[],
-        );
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn a_page_keeps_personal_mention_changes_from_edits_in_flight() {
-        let original = Message {
-            personal_mention: true,
-            edited: true,
-            ..m(20, "@Ivan")
-        };
-        let had = [(20, original.clone())].into();
-        // Even the same visible text can be changed to a manually typed name.
-        for text in ["removed", "@Ivan"] {
-            let edited = Message {
-                edited: true,
-                ..m(20, text)
-            };
-            let out = merge_page(
-                vec![original.clone()],
-                None,
-                vec![edited],
-                &had,
-                &Default::default(),
-                &[],
-            );
-            assert_eq!(out[0].text, text);
-            assert!(!out[0].personal_mention);
-        }
-    }
-
     /// The latest page in place of the feed keeps the parent of the thread open, older than the
     /// page: the thread would show nothing. Once.
     #[test]
     fn the_latest_page_keeps_the_parent_of_the_thread_open() {
-        let page = merge_page(
+        let page = apply::merge_page(
             vec![m(20, "new")],
             None,
             vec![m(5, "parent")],

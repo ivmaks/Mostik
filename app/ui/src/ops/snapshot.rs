@@ -48,30 +48,7 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
             }
         }
         if let Some(i) = known {
-            let old = &mut s.messages[i];
-            // An edit push may come without reactions or a sequence number: keep the known ones.
-            // Reaction changes arrive as separate `Reactions` events.
-            let thread = match (m.thread.clone(), &old.thread) {
-                (Some(mut t), Some(known)) => {
-                    t.keep_known(known);
-                    Some(t)
-                }
-                (t, known) => t.or_else(|| known.clone()),
-            };
-            let reactions = if m.reactions.is_empty() {
-                std::mem::take(&mut old.reactions)
-            } else {
-                m.reactions.clone()
-            };
-            let seq_no = if m.seq_no == 0 { old.seq_no } else { m.seq_no };
-            let mut fresh = Message {
-                thread,
-                reactions,
-                seq_no,
-                ..m.clone()
-            };
-            fresh.keep_reads(old);
-            *old = fresh;
+            apply::merge_pushed(&mut s.messages[i], &m);
             return;
         }
         added = add_new(s, &m, viewing, start);
@@ -461,43 +438,4 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
         }
     }
     super::nav::message_gone(chat, ts);
-}
-
-/// A message Telemost sent again, with the thread details and the call length this session
-/// knows from `old`.
-pub(super) fn keep_known(mut m: Message, old: &[Message]) -> Message {
-    let Some(known) = old.iter().find(|o| o.chat_id == m.chat_id && o.ts == m.ts) else {
-        return m;
-    };
-    m.keep_reads(known);
-    if let Some(t) = m.thread.as_mut()
-        && let Some(known) = known.thread.as_ref()
-    {
-        t.keep_known(known);
-    }
-    if let Some(CallNote::Ended { seconds: s @ None, .. }) = m.call.as_mut()
-        && let Some(CallNote::Ended {
-            seconds: Some(lasted), ..
-        }) = known.call
-    {
-        *s = Some(lasted);
-    }
-    m
-}
-
-/// The end of a group call with its length: Telemost reports the call ended, with its start,
-/// a moment before the end note comes, which does not say how long it went.
-pub(super) fn with_call_length(mut m: Message, meeting: Option<&Meeting>) -> Message {
-    let Some(meeting) = meeting.filter(|meeting| meeting.ended) else {
-        return m;
-    };
-    let lasted = call_seconds(&m, Some(meeting.started));
-    if let Some(CallNote::Ended {
-        url, seconds: s @ None, ..
-    }) = m.call.as_mut()
-        && *url == meeting.url
-    {
-        *s = lasted;
-    }
-    m
 }

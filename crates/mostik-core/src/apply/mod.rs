@@ -2,6 +2,8 @@
 //! messages and the thread list. What the session keeps apart (roles held for chats not there
 //! yet, deletions seen, threads left) stays with the caller and comes in as arguments.
 
+mod merge;
 mod sections;
 
+pub use merge::*;
 pub use sections::*;

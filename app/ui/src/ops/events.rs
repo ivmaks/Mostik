@@ -12,7 +12,7 @@ use super::chats::{drop_chat, forget_fresh, peer_seen};
 use super::messages::set_pinned;
 use super::people::{apply_presence, heartbeat};
 use super::sidebar::apply_starred;
-use super::snapshot::{remove, upsert, with_call_length};
+use super::snapshot::{remove, upsert};
 use super::threads::{leave_thread, merge_threads, rejoin_thread};
 
 thread_local! {
@@ -127,7 +127,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
             observe_notes(c, std::slice::from_ref(&message), true);
             let message = c.call_activity.with_untracked(|calls| {
                 let meeting = calls.get(&message.chat_id).and_then(|call| call.meeting());
-                with_call_length(*message, meeting)
+                apply::with_call_length(*message, meeting)
             });
             if let Some(payload) = payload_id {
                 let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
