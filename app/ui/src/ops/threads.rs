@@ -1435,43 +1435,14 @@ pub(super) fn merge_threads(c: Ctx, mut fresh: Vec<FollowedThread>) {
     // it is newer than any departure the UI has seen.
     settle_left(&mut fresh, u64::MAX);
     apply_thread_settings(c, &mut fresh);
-    c.threads.try_maybe_update(|list| (merge_thread_list(list, fresh), ()));
+    c.threads.try_maybe_update(|list| {
+        (
+            UNCOUNTED.with_borrow_mut(|u| apply::merge_thread_list(list, fresh, u)),
+            (),
+        )
+    });
     LIST.set(Listed::Known);
     LISTED_OVER.set(Some(connection_mark()));
-}
-
-fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread>) -> bool {
-    let same =
-        |a: &FollowedThread, b: &FollowedThread| a.parent.chat_id == b.parent.chat_id && a.parent.ts == b.parent.ts;
-    for t in &mut out {
-        let newer = list.iter().find(|o| same(o, t) && o.last_ts > t.last_ts);
-        if newer.is_none() {
-            // Telemost's count takes in what was seen here and not counted.
-            UNCOUNTED.with_borrow_mut(|u| u.remove(&(t.parent.chat_id.clone(), t.parent.ts)));
-        }
-        if let Some(old) = newer {
-            t.personal_mentions
-                .extend(old.personal_mentions.iter().filter(|&&ts| ts > t.last_ts));
-            if old.unread == 0 {
-                t.personal_mentions.clear();
-            }
-            (t.unread, t.last_ts, t.last_seq) = (old.unread, old.last_ts, old.last_seq);
-            (t.seen_seq, t.seen_ts) = (old.seen_seq, old.seen_ts);
-            // Its count too: a thread the list has with all replies deleted got one since.
-            t.parent.thread.clone_from(&old.parent.thread);
-        }
-    }
-    for old in list.iter() {
-        if !out.iter().any(|t| same(t, old)) {
-            out.push(old.clone());
-        }
-    }
-    out.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
-    if *list == out {
-        return false;
-    }
-    *list = out;
-    true
 }
 
 /// A new reply in the thread of message `parent`: the thread list follows it. Someone else's
@@ -1482,13 +1453,18 @@ fn merge_thread_list(list: &mut Vec<FollowedThread>, mut out: Vec<FollowedThread
 /// sends it as [`LiveEvent::Threads`].
 pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
     let mentioned = m.personal_mention;
-    let (me, parent_msg) = c.snap.with_untracked(|s| {
+    let (me, parent_msg, level) = c.snap.with_untracked(|s| {
         let parent_msg = s
             .messages
             .iter()
             .find(|x| x.chat_id == m.chat_id && x.ts == parent)
             .cloned();
-        (s.me.clone(), parent_msg)
+        let level = m
+            .chat_id
+            .thread_id(parent)
+            .and_then(|id| s.thread_mutings.get(&id).copied())
+            .unwrap_or(NotifyLevel::All);
+        (s.me.clone(), parent_msg, level)
     });
     let mine = m.author == me;
     let key = (m.chat_id.clone(), parent);
@@ -1508,53 +1484,21 @@ pub(super) fn track_thread(c: Ctx, m: &Message, parent: Timestamp) {
     let open = there && at_end && shows(c, &m.chat_id, parent) && in_sight();
     // Seen as well, but what a reconnection skipped before it is not.
     let held = held(c, &key);
-    let mut read_now = false;
+    let sight = apply::ReplySight {
+        left,
+        open,
+        held,
+        read_on_open,
+    };
+    let mut read = false;
     c.threads.update(|list| {
-        let at = list
-            .iter()
-            .position(|t| t.parent.chat_id == m.chat_id && t.parent.ts == parent);
-        let at = match (at, parent_msg) {
-            (Some(i), _) => {
-                // One more reply, unless the fetched list counts it already. A thread added below
-                // takes its parent from the chat, which counts the reply already.
-                if m.seq_no == 0 || m.seq_no > list[i].last_seq {
-                    list[i].add_reply(m.ts);
-                }
-                i
-            }
-            (None, Some(p)) if mine || mentioned || (p.author == me && !left) => {
-                let level = c.snap.with_untracked(|s| {
-                    m.chat_id
-                        .thread_id(parent)
-                        .and_then(|id| s.thread_mutings.get(&id).copied())
-                        .unwrap_or(NotifyLevel::All)
-                });
-                list.push(FollowedThread {
-                    level,
-                    personal_mentions: Default::default(),
-                    parent: p,
-                    unread: 0,
-                    last_ts: 0,
-                    last_seq: 0,
-                    seen_seq: None,
-                    seen_ts: 0,
-                });
-                list.len() - 1
-            }
-            _ => return,
-        };
-        let t = &mut list[at];
-        read_now = !mine && open && !held && (t.unread > 0 || m.seq_no > 0);
-        if open && !mine && (!read_on_open || held) && t.unread > 0 {
-            // Seen, so not counted; but the replies before it the user has not seen stay unread.
-            (t.last_ts, t.last_seq) = (t.last_ts.max(m.ts), t.last_seq.max(m.seq_no));
+        let tracked = apply::track_reply(list, m, parent, parent_msg, &me, level, sight);
+        if tracked.uncounted {
             note_uncounted(&key, m.seq_no);
-        } else {
-            t.receive_reply(m, mine || open && !held);
         }
-        list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
+        read = tracked.read;
     });
-    if read_now && read_on_open {
+    if read {
         read_thread(c, m.chat_id.clone(), parent);
     }
 }
@@ -1683,24 +1627,6 @@ mod tests {
             seen_seq: None,
             seen_ts: 0,
         }
-    }
-
-    #[test]
-    fn a_thread_refresh_only_updates_a_changed_merge() {
-        let fresh = thread(10);
-        let newer = FollowedThread {
-            unread: 2,
-            last_ts: 40,
-            last_seq: 2,
-            ..fresh.clone()
-        };
-        let local = thread(20);
-        let mut list = vec![newer.clone(), local.clone()];
-        assert!(!merge_thread_list(&mut list, vec![fresh.clone()]));
-        assert_eq!(list, [newer.clone(), local.clone()]);
-        let newest = FollowedThread { last_ts: 50, ..fresh };
-        assert!(merge_thread_list(&mut list, vec![newest.clone()]));
-        assert_eq!(list, [newest, local]);
     }
 
     #[test]

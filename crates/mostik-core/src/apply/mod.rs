@@ -5,9 +5,11 @@
 mod delete;
 mod merge;
 mod sections;
+mod threads;
 mod unread;
 
 pub use delete::*;
 pub use merge::*;
 pub use sections::*;
+pub use threads::*;
 pub use unread::*;
