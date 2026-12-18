@@ -209,7 +209,7 @@ pub(super) fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Optio
         }
     }
     s.messages.push(m.clone());
-    sort_sections(s);
+    apply::sort_sections(s);
     true
 }
 
@@ -238,39 +238,11 @@ pub(crate) fn in_sight() -> bool {
     cfg!(not(target_arch = "wasm32")) || document_visible() && document().has_focus().unwrap_or(true)
 }
 
-/// Chats in the sections ordered by recency, as in Telemost.
-pub(super) fn sort_sections(s: &mut Snapshot) {
-    // Key: the chat with oneself always comes first, the rest by recency.
-    let key: std::collections::HashMap<ChatId, (bool, Timestamp)> = s
-        .chats
-        .iter()
-        .map(|c| (c.id.clone(), (c.kind == ChatKind::Notes, c.last_ts)))
-        .collect();
-    for sec in &mut s.sections {
-        if sec.id != "starred" {
-            sec.chats.sort_by(|a, b| key.get(b).cmp(&key.get(a)));
-        }
-    }
-}
-
-/// A channel the user has just joined or created goes on top of "Channels". The push about it
-/// may have brought it a moment earlier, without messages and so at the bottom: this one takes
-/// its place.
+/// A channel the user has just joined or created goes on top of "Channels"
+/// ([`apply::add_channel`]), with the role changes held for it.
 pub fn add_channel(s: &mut Snapshot, mut chat: Chat) {
     super::events::apply_held_roles(std::slice::from_mut(&mut chat));
-    // The push may have brought the chat's role already, newer than the command's (none).
-    if let Some(known) = s.chat(&chat.id).and_then(|ch| ch.role) {
-        chat.keep_newer_role(known);
-    }
-    let id = chat.id.clone();
-    s.chats.retain(|ch| ch.id != id);
-    s.chats.push(chat);
-    for sec in &mut s.sections {
-        sec.chats.retain(|x| x != &id);
-    }
-    if let Some(sec) = s.sections.iter_mut().find(|sec| sec.id == "channels") {
-        sec.chats.insert(0, id);
-    }
+    apply::add_channel(s, chat);
 }
 
 /// Deletions [`remove`] remembers: the push of the user's own comes back within seconds, and a page or

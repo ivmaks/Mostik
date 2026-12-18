@@ -12,7 +12,7 @@ use super::chats::{drop_chat, forget_fresh, peer_seen};
 use super::messages::set_pinned;
 use super::people::{apply_presence, heartbeat};
 use super::sidebar::apply_starred;
-use super::snapshot::{remove, sort_sections, upsert, with_call_length};
+use super::snapshot::{remove, upsert, with_call_length};
 use super::threads::{leave_thread, merge_threads, rejoin_thread};
 
 thread_local! {
@@ -200,16 +200,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
         } => c.snap.update(|s| {
             apply_held_roles(std::slice::from_mut(&mut chat));
             s.learn_users(users);
-            if s.chat(&chat.id).is_some() {
-                return;
-            }
-            if let Some(sec) = s.sections.iter_mut().find(|sec| sec.id == section)
-                && !sec.chats.contains(&chat.id)
-            {
-                sec.chats.push(chat.id.clone());
-            }
-            s.chats.push(chat);
-            sort_sections(s);
+            apply::insert_chat(s, chat, &section);
         }),
         LiveEvent::Connection { online } => {
             if !online {

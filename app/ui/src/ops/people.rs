@@ -9,7 +9,6 @@ use crate::bridge;
 use crate::i18n::tr;
 
 use super::chats::open_chat;
-use super::snapshot::sort_sections;
 use super::{failed, now_mcs};
 
 /// Opens the "Profile" panel (over the thread or the details, which come back when it closes) and
@@ -75,17 +74,8 @@ pub(super) fn add_direct_chat(c: Ctx, dm: mostik_ipc::DirectChat) -> ChatId {
     let id = chat.id.clone();
     c.snap.update(|s| {
         s.learn_users(vec![peer]);
-        if s.chat(&id).is_some() {
-            return;
-        }
         let section = chat.home_section();
-        if let Some(sec) = s.sections.iter_mut().find(|sec| sec.id == section)
-            && !sec.chats.contains(&id)
-        {
-            sec.chats.push(id.clone());
-        }
-        s.chats.push(chat);
-        sort_sections(s);
+        apply::insert_chat(s, chat, section);
     });
     id
 }

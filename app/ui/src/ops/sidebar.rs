@@ -12,7 +12,7 @@ use crate::hidden::Kept;
 use crate::i18n::tr;
 
 use super::failed;
-use super::snapshot::{add_channel, sort_sections};
+use super::snapshot::add_channel;
 
 /// Records a successful join. The join response has no last message time, so save the channel
 /// even if it is visible now. The next chat list may give it an older last message time.
@@ -263,39 +263,7 @@ pub fn toggle_star(c: Ctx, id: ChatId) {
 
 /// Sorts chats into sections: starred ones into "Starred", the rest by kind.
 pub(super) fn apply_starred(s: &mut Snapshot, starred: Vec<ChatId>) {
-    let starred: Vec<ChatId> = starred.into_iter().filter(|id| s.chat(id).is_some()).collect();
-    let old: Vec<ChatId> = s
-        .sections
-        .iter()
-        .find(|sec| sec.id == "starred")
-        .map(|sec| sec.chats.clone())
-        .unwrap_or_default();
-    s.sections.retain(|sec| sec.id != "starred");
-    for sec in &mut s.sections {
-        sec.chats.retain(|id| !starred.contains(id));
-    }
-    // Unstarred chats return to their own section.
-    for id in old.iter().filter(|id| !starred.contains(id)) {
-        let Some(ch) = s.chat(id) else { continue };
-        let target = ch.home_section();
-        if let Some(sec) = s.sections.iter_mut().find(|sec| sec.id == target)
-            && !sec.chats.contains(id)
-        {
-            sec.chats.push(id.clone());
-        }
-    }
-    if !starred.is_empty() {
-        let title = tr().section("starred", "").to_owned();
-        s.sections.insert(
-            0,
-            Section {
-                id: "starred".into(),
-                title,
-                chats: starred,
-            },
-        );
-    }
-    sort_sections(s);
+    apply::apply_starred(s, starred, tr().sec_starred);
 }
 
 #[cfg(test)]
