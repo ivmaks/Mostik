@@ -213,8 +213,10 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
     match ev {
         LiveEvent::Joined { chat_id } => {
             if sh.ready {
+                // Counted now: a removal in the moment before the fetch makes its answer old.
+                let departures = sh.departures(&chat_id.0);
                 let (app, shared, chat) = (app.clone(), shared.clone(), chat_id.0.clone());
-                tauri::async_runtime::spawn(async move { join_later(app, shared, chat).await });
+                tauri::async_runtime::spawn(async move { join_later(app, shared, chat, departures).await });
             }
             false
         }
@@ -307,16 +309,19 @@ fn newer_reactions(
 
 /// A `StateSync` says the user is in a new chat. When the user created or joined it here, the
 /// command that did it records the chat a moment later: only a chat still unknown is fetched.
-async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String) {
+/// Not one the user has left since the push, `departures` times by then.
+async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String, departures: u64) {
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let departures = {
+    {
         let Ok(mut sh) = shared.lock() else { return };
-        if sh.titles.contains_key(&chat_id) || sh.pending.contains_key(&chat_id) {
+        if sh.titles.contains_key(&chat_id)
+            || sh.pending.contains_key(&chat_id)
+            || sh.departures(&chat_id) != departures
+        {
             return;
         }
         sh.pending.insert(chat_id.clone(), vec![]);
-        sh.departures(&chat_id)
-    };
+    }
     add_chat(app, shared, chat_id, departures).await;
 }
 
@@ -505,21 +510,26 @@ async fn fetch_chat(live: &Live, chat_id: &str) -> Option<Fetched> {
         (ChatKind::Group { .. }, Some(open)) => Some((chat.id.clone(), open)),
         _ => None,
     };
-    let mut users = vec![];
-    if let ChatKind::Direct { peer } = &chat.kind {
-        let known = live.shared.lock().is_ok_and(|sh| sh.names.contains_key(&peer.0));
-        if !known {
-            let mut peer = vec![stand_in(peer.clone())];
-            fill_profiles(&live.web, &mut peer).await;
-            for u in &mut peer {
-                if !u.has_name() {
-                    u.display_name = mostik_core::UNKNOWN_USER.into();
-                }
-            }
-            users.extend(peer);
+    let users = peer_of(live, &chat).await;
+    Some((chat, users, told))
+}
+
+/// The peer of direct chat `chat`, if the app does not know them yet: from the directory.
+pub(super) async fn peer_of(live: &Live, chat: &Chat) -> Vec<User> {
+    let ChatKind::Direct { peer } = &chat.kind else {
+        return vec![];
+    };
+    if live.shared.lock().is_ok_and(|sh| sh.names.contains_key(&peer.0)) {
+        return vec![];
+    }
+    let mut peer = vec![stand_in(peer.clone())];
+    fill_profiles(&live.web, &mut peer).await;
+    for u in &mut peer {
+        if !u.has_name() {
+            u.display_name = mostik_core::UNKNOWN_USER.into();
         }
     }
-    Some((chat, users, told))
+    peer
 }
 
 /// Chat `chat_id` is fetched by a fetch begun after `departures` departures, in session

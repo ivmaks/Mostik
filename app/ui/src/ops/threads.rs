@@ -237,8 +237,15 @@ pub fn open_thread(c: Ctx, parent: Timestamp) {
 
 /// Opens the thread of message `parent` of the current chat at its reply `ts` and calls `then` once
 /// the reply is there to be shown: one no page has brought yet comes with a page from it on. Not if
-/// it is gone or the page fails, nor if the user has gone elsewhere or jumped again meanwhile.
-pub(super) fn open_thread_at(c: Ctx, parent: Timestamp, ts: Timestamp, then: impl FnOnce() + 'static) {
+/// the page fails, nor if the user has gone elsewhere or jumped again meanwhile; `missing` if the
+/// thread has no such reply.
+pub(super) fn open_thread_at(
+    c: Ctx,
+    parent: Timestamp,
+    ts: Timestamp,
+    then: impl FnOnce() + 'static,
+    missing: impl FnOnce() + 'static,
+) {
     // Not of a date, though the jump may have opened a stretch of history to reach the parent: the
     // user asked for the reply, and the thread stays as that stretch goes.
     let thread = open_pane(c, parent, false);
@@ -286,10 +293,13 @@ pub(super) fn open_thread_at(c: Ctx, parent: Timestamp, ts: Timestamp, then: imp
                 }
             }
         }
-        let shown = here() && show_reply(c, &thread, ts);
+        let here = here();
+        let shown = here && show_reply(c, &thread, ts);
         over();
         if shown {
             then();
+        } else if here {
+            missing();
         }
     });
 }

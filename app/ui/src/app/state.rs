@@ -41,6 +41,8 @@ pub struct Ctx {
     pub call_invite: RwSignal<Option<CallInvite>>,
     /// The target of a captioned meeting link, pending a click on Join.
     pub confirm_meeting: RwSignal<Option<String>>,
+    /// The chat of a link the user is not in, offered to join.
+    pub join_link: RwSignal<Option<crate::ops::JoinOffer>>,
     /// New version of Mostik: the "Update" button in the top bar.
     pub update: RwSignal<bridge::UpdateStatus>,
     /// `true` means data from Telemost (in Tauri), `false` means demo data in a browser.

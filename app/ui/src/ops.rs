@@ -32,7 +32,7 @@ pub use chats::{
     recount_soon, resume_feed, saw_first_new, stop_older, take_renewed, uncovered,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
-pub use links::{message_link, open_url};
+pub use links::{JoinOffer, join_offered, joining_link, message_link, open_url};
 pub use messages::{
     EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete, detach_file,
     drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, is_invitation, mark_unread,
@@ -192,7 +192,6 @@ pub fn play_sound(c: Ctx, id: String) {
 #[cfg(test)]
 mod tests {
     use super::chats::{older_page_before, page_start};
-    use super::links::{link_to, split_message_link, split_reply};
     use super::*;
     use mostik_core::apply::add_new;
 
@@ -797,37 +796,5 @@ mod tests {
         assert!(add_new(&mut s, &reply(780, false), false, None));
         assert_eq!(count(&s), Some(4));
         assert_eq!(counters(&s), (0, 0));
-    }
-
-    /// A link to a reply leads to it, and to its thread where only the route is read.
-    #[test]
-    fn a_link_to_a_reply_names_it_and_its_thread() {
-        let read = |url: &str| {
-            let (link, reply) = split_reply(url);
-            split_message_link(link).map(|(chat, ts)| (chat.to_owned(), ts, reply))
-        };
-        assert_eq!(read(&link_to("a_b", 9, Some(7))), Some(("a_b".into(), 7, Some(9))));
-        assert_eq!(read(&link_to("a_b", 7, None)), Some(("a_b".into(), 7, None)));
-        let other = "https://messenger.360.yandex.ru/chats/a_b/7?x=1&reply=no";
-        assert_eq!(read(other), Some(("a_b".into(), 7, None)));
-    }
-
-    #[test]
-    fn splits_message_links() {
-        let own = "https://messenger.360.yandex.ru/chats/0%2F0%2Fabc/123";
-        assert_eq!(split_message_link(own), Some(("0%2F0%2Fabc", 123)));
-        assert_eq!(
-            split_message_link("https://telemost.360.yandex.ru/chat/#/chats/a_b/7/"),
-            Some(("a_b", 7))
-        );
-        assert_eq!(
-            split_message_link("https://messenger.360.yandex.ru/#/chats/x/9"),
-            Some(("x", 9))
-        );
-        assert_eq!(
-            split_message_link("https://messenger.360.yandex.ru/chats/x/notanumber"),
-            None
-        );
-        assert_eq!(split_message_link("https://example.com/chats/x/1"), None);
     }
 }

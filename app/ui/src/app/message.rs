@@ -890,7 +890,7 @@ pub(super) fn message_menu_items(
                 {menu_item(I::MarkUnread, tr().mark_unread)}
             </button>
         })}
-        <button class="menu-icon-item" on:click=move |_| { close_menus(c); copy(ops::message_link(&m_link)); c.notice.set(Some(tr().link_copied.into())); }>
+        <button class="menu-icon-item" on:click=move |_| { close_menus(c); super::menus::copy_link_text(c, &ops::message_link(&m_link)); }>
             {menu_item(I::Link, tr().copy_link)}
         </button>
         // With text of the message selected, the selection, as "Copy" does anywhere else.

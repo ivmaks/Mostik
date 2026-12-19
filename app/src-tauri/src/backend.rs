@@ -202,6 +202,16 @@ impl Shared {
         }
     }
 
+    /// A chat the user has joined, as [`Shared::note_chat`]: not if they have left it since they asked
+    /// to join it, `departures` times by then. Returns whether it is noted.
+    fn note_joined(&mut self, chat: &Chat, title: String, departures: u64) -> bool {
+        let still = self.departures(&chat.id.0) == departures;
+        if still {
+            self.note_chat(chat, title);
+        }
+        still
+    }
+
     /// Whether the user follows thread `key`: by the list, or by Telemost's word since it was fetched.
     fn follows(&self, key: &(String, Timestamp)) -> bool {
         self.followed.contains(key) || self.joined.contains(key)
@@ -604,6 +614,19 @@ mod tests {
         assert_eq!(sh.take_pending("c", first), None);
         assert_eq!(sh.take_pending("c", second), Some(vec![online]));
         assert_eq!(sh.take_pending("c", second), None);
+    }
+
+    /// A chat joined is not noted when the user has left it while joining: the answer is old.
+    #[test]
+    fn a_chat_left_while_joining_is_not_noted() {
+        let mut sh = Shared::default();
+        let chat = Chat::new(ChatId("0/0/c".into()), ChatKind::Group { public: true });
+        let asked = sh.departures("0/0/c");
+        sh.forget_chat("0/0/c");
+        assert!(!sh.note_joined(&chat, "c".into(), asked));
+        assert!(!sh.titles.contains_key("0/0/c"));
+        assert!(sh.note_joined(&chat, "c".into(), sh.departures("0/0/c")));
+        assert_eq!(sh.titles.get("0/0/c").map(String::as_str), Some("c"));
     }
 
     /// A late history page does not take the read marker back from a message that came meanwhile,

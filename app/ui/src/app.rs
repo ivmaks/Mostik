@@ -64,7 +64,7 @@ use avatar::HoverTip;
 use composer::Composer;
 use dialogs::{
     AboutDialog, AudienceDialog, BrowseChannelsDialog, BugReportDialog, CallInviteDialog, ChannelDetailsDialog,
-    CreateChannelDialog, DeleteDialog, FolderDialog, ForwardDialog, LeaveDialog, NewMessageDialog,
+    CreateChannelDialog, DeleteDialog, FolderDialog, ForwardDialog, JoinLinkDialog, LeaveDialog, NewMessageDialog,
 };
 use feed::{ChannelHeader, MessageList, PinsView};
 use files::FilesView;
@@ -128,6 +128,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         bug_report: RwSignal::new(false),
         call_invite: RwSignal::new(None),
         confirm_meeting: RwSignal::new(None),
+        join_link: RwSignal::new(None),
         update: RwSignal::new(bridge::UpdateStatus::None),
         live,
         phase: RwSignal::new(Phase::Loading(tr().connecting)),
@@ -557,6 +558,11 @@ pub fn App() -> impl IntoView {
             c.adding_emoji.set(false);
         } else if c.confirm_meeting.with_untracked(Option::is_some) {
             c.confirm_meeting.set(None);
+        } else if c.join_link.with_untracked(Option::is_some) {
+            // While joining, the dialog waits for the answer.
+            if !ops::joining_link() {
+                c.join_link.set(None);
+            }
         } else if c.confirm_delete.with_untracked(Option::is_some) {
             c.confirm_delete.set(None);
         } else if c.confirm_leave.with_untracked(Option::is_some) {
@@ -708,6 +714,10 @@ pub fn App() -> impl IntoView {
         {move || c.folder_edit.get().map(|edit| view! { <FolderDialog edit=edit/> })}
         {move || c.adding_emoji.get().then(|| view! { <AddEmojiDialog/> })}
         {move || c.confirm_meeting.get().map(|url| view! { <text::ConfirmMeetingDialog url=url/> })}
+        {move || {
+            let ready = c.phase.with(|p| *p == Phase::Ready);
+            c.join_link.get().filter(|_| ready).map(|offer| view! { <JoinLinkDialog offer=offer/> })
+        }}
         // What an agent wants of the user: what waits is under what is over it.
         {
             let asks = Memo::new(move |_| plugin_access::asked_first(c));

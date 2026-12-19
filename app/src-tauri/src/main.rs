@@ -562,6 +562,8 @@ fn main() {
             backend::chats::update_chat,
             backend::chats::leave_chat,
             backend::chats::chat_details,
+            backend::chats::chat_by_link,
+            backend::chats::join_linked,
             backend::files::pick_files,
             backend::files::keep_file,
             backend::files::forget_file,

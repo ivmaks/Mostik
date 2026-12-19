@@ -46,6 +46,24 @@ impl ChatId {
         self.is_personal().then(|| ChatId(format!("110/0/{}_{parent}", self.0)))
     }
 
+    /// Inverse of [`ChatId::thread_id`]: the chat of thread chat `self` and the time of the
+    /// thread's parent message.
+    pub fn thread_of(&self) -> Option<(ChatId, Timestamp)> {
+        let (chat, ts) = if let Some(rest) = self.0.strip_prefix("100/") {
+            let (ns, tail) = rest.split_once('/')?;
+            let (uuid, ts) = tail.rsplit_once('_')?;
+            (ChatId(format!("0/{ns}/{uuid}")), ts)
+        } else {
+            let (chat, ts) = self.0.strip_prefix("110/0/")?.rsplit_once('_')?;
+            let chat = ChatId(chat.to_owned());
+            if !chat.is_personal() {
+                return None;
+            }
+            (chat, ts)
+        };
+        Some((chat, ts.parse().ok()?))
+    }
+
     pub fn is_thread(&self) -> bool {
         self.0.starts_with("100/") || self.0.starts_with("110/")
     }

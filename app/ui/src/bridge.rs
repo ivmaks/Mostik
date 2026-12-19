@@ -3,7 +3,7 @@
 pub use mostik_core::event::LiveEvent;
 use mostik_core::{ChatId, Message, Timestamp, UnreadBadge, UserId};
 use mostik_ipc::cmd::{self, Command};
-pub use mostik_ipc::cmd::{PluginGive, ReplyRef, SearchFilter, SendOptions};
+pub use mostik_ipc::cmd::{ChatLinkArgs, PluginGive, ReplyRef, SearchFilter, SendOptions};
 pub use mostik_ipc::plugins::{
     AccessAsk, AccessHint, ActionDecl, AgentAsk, AnswerState, AuditEntry, CatalogPlugin, ChatGrant, ChatRight,
     MAX_GRANT_CHATS, MAX_GRANT_HOURS, MAX_PREFIX, MAX_SECTIONS, Outgoing, OutgoingAnswer, Permission, PluginChat,
@@ -447,6 +447,11 @@ pub async fn chat_details(chat_id: &str) -> Result<ChatDetails, String> {
     call::<cmd::ChatDetails>(chat_args(chat_id)).await
 }
 
+/// What Telemost says of the chat a link names, as far as the user may see it.
+pub async fn chat_by_link(name: ChatLinkArgs) -> Result<mostik_ipc::LinkAnswer, String> {
+    call::<cmd::ChatByLink>(name).await
+}
+
 pub const FILES_EVENT: &str = "mostik://files";
 /// Files are dragged over the window: where, in logical pixels of the window; `None` when the drag ends.
 pub const DRAG_EVENT: &str = "mostik://drag";
@@ -674,6 +679,20 @@ pub async fn recommended_chats() -> Result<Vec<mostik_core::Chat>, String> {
 
 pub async fn join_chat(chat_id: &str) -> Result<mostik_core::Chat, String> {
     call::<cmd::JoinChat>(chat_args(chat_id)).await
+}
+
+/// Joins the chat of a link the user asked to join, by its invite hash if there is one.
+pub async fn join_linked(
+    chat_id: ChatId,
+    invite_hash: Option<String>,
+    connection: u64,
+) -> Result<Option<mostik_core::Chat>, String> {
+    call::<cmd::JoinLinked>(cmd::JoinLinkedArgs {
+        chat_id,
+        invite_hash,
+        connection,
+    })
+    .await
 }
 
 /// Custom emoji sets of the user's organizations (from the disk cache until the chats are read).
