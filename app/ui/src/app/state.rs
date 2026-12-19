@@ -239,6 +239,17 @@ pub enum DraftsTab {
     Sent,
 }
 
+impl DraftsTab {
+    /// The tab shown: with scheduling not offered (turned off, offline) "Scheduled" is gone, and
+    /// Drafts shows instead.
+    pub fn shown(self, scheduling: bool) -> Self {
+        match self {
+            Self::Scheduled if !scheduling => Self::Drafts,
+            tab => tab,
+        }
+    }
+}
+
 /// What a custom time to send at is picked for.
 #[derive(Clone, PartialEq)]
 pub enum SchedulePick {
@@ -634,6 +645,15 @@ pub(super) fn empty_snapshot() -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tab of scheduled messages gone with scheduling, Drafts shows rather than its empty list.
+    #[test]
+    fn drafts_show_when_the_scheduled_tab_is_gone() {
+        assert!(DraftsTab::Scheduled.shown(false) == DraftsTab::Drafts);
+        assert!(DraftsTab::Scheduled.shown(true) == DraftsTab::Scheduled);
+        assert!(DraftsTab::Sent.shown(false) == DraftsTab::Sent);
+        assert!(DraftsTab::Drafts.shown(false) == DraftsTab::Drafts);
+    }
 
     /// The pane keeps its width while the chat has room, narrows down to its least, then takes the
     /// chat's place.

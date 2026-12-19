@@ -565,6 +565,11 @@ fn MessageField(thread: bool) -> impl IntoView {
         crate::compose::attach_dropped(c);
     }
     let on_key = move |ev: web_sys::KeyboardEvent| {
+        // While the field is being scheduled, Enter neither sends nor changes it: a line break
+        // would keep the field from emptying once Telemost has taken the message.
+        if ev.key() == "Enter" && scheduling_here.get_untracked() {
+            return ev.prevent_default();
+        }
         let n = suggestions.with_untracked(Vec::len);
         if n > 0 {
             match ev.key().as_str() {
@@ -687,6 +692,8 @@ fn MessageField(thread: bool) -> impl IntoView {
                     <crate::compose::FieldArea
                         field
                         placeholder=Signal::derive(placeholder)
+                        // Enter with the focus elsewhere (the page, a dialog) still edits the field.
+                        no_breaks=scheduling_here
                         on_input=move |text: String| {
                             remember(&text);
                             set_draft.set(text);
@@ -808,9 +815,11 @@ fn MessageField(thread: bool) -> impl IntoView {
                     <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || waits() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
                         // "Send later" for the text of a chat's field.
-                        {move || (!thread && ops::scheduled::offered(c)).then(|| super::scheduled::send_later_button(c, move || {
-                            draft.with(|d| d.trim().is_empty()) || waits()
-                        }))}
+                        {move || (!thread && ops::scheduled::offered(c)).then(|| super::scheduled::send_later_button(
+                            c,
+                            move || draft.with(|d| d.trim().is_empty()) || waits(),
+                            move || draft.with(|d| d.trim().is_empty()) && !files().is_empty(),
+                        ))}
                     </div>
                 </div>
             </div>

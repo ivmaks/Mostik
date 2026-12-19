@@ -19,8 +19,13 @@ use super::avatar::{Avatar, Mark, chat_face, display_title, kind_icon};
 use super::state::{Ctx, CtxMenu, CtxTarget, DraftsTab, SchedulePick, close_menus, ctx};
 
 /// The arrow next to Send, in the field of a chat (the web client does not schedule in threads).
-/// Waits, as Send does, while the field has nothing to send.
-pub(super) fn send_later_button(c: Ctx, idle: impl Fn() -> bool + Send + Sync + 'static) -> impl IntoView {
+/// Waits, as Send does, while the field has nothing to send; with files only, `only_files` says
+/// why.
+pub(super) fn send_later_button(
+    c: Ctx,
+    idle: impl Fn() -> bool + Send + Sync + 'static,
+    only_files: impl Fn() -> bool + Send + Sync + 'static,
+) -> impl IntoView {
     let open = move || {
         c.ctx_menu.with(|m| {
             matches!(
@@ -33,7 +38,8 @@ pub(super) fn send_later_button(c: Ctx, idle: impl Fn() -> bool + Send + Sync + 
         })
     };
     view! {
-        <button class="send-later" class:open=open title=tr().send_later disabled=idle
+        <button class="send-later" class:open=open disabled=idle
+            title=move || if only_files() { tr().schedule_no_files } else { tr().send_later }
             on:mousedown=|e: ev::MouseEvent| { e.stop_propagation(); e.prevent_default(); }
             on:click=move |e| {
                 if open() {
