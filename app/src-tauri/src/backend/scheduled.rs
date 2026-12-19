@@ -56,11 +56,21 @@ fn moved(m: &ScheduledMessage, send_at: Timestamp) -> Option<Result<Value, Strin
         .then(|| sched::reschedule(&m.id, send_at).ok_or_else(|| cmd::SCHEDULED_GONE.to_owned()))
 }
 
-/// An earlier attempt found scheduled goes at `send_at`.
-async fn at_time(live: &Live, m: ScheduledMessage, send_at: Timestamp) -> Result<ScheduledMessage, String> {
-    match moved(&m, send_at) {
-        None => Ok(m),
-        Some(params) => answered(&call(live, sched::UPDATE, params?).await?),
+/// An earlier attempt found scheduled with `text` goes at `send_at`. Its text is looked at again
+/// in the answer: it may have been changed in "Scheduled" since the list was read.
+async fn at_time(live: &Live, m: ScheduledMessage, text: &str, send_at: Timestamp) -> Result<ScheduledMessage, String> {
+    let Some(params) = moved(&m, send_at) else {
+        return Ok(m);
+    };
+    still(answered(&call(live, sched::UPDATE, params?).await?)?, text)
+}
+
+/// `m` as moved, if it still has `text`.
+fn still(m: ScheduledMessage, text: &str) -> Result<ScheduledMessage, String> {
+    if text_taken(&m, text) {
+        Ok(m)
+    } else {
+        Err(cmd::SCHEDULE_CHANGED.to_owned())
     }
 }
 
@@ -192,7 +202,7 @@ pub async fn schedule_message(
     if let Some(first_at) = taken_for {
         let found = taken(&live, &chat_id, &payload_id).await.map_err(|e| uncertain(&e))?;
         match earlier(found, part, first_at, mostik_yandex::clock::now_mcs()) {
-            Earlier::Found(m) => return at_time(&live, m, send_at).await,
+            Earlier::Found(m) => return at_time(&live, m, part, send_at).await,
             Earlier::Changed => return Err(cmd::SCHEDULE_CHANGED.to_owned()),
             Earlier::MaybeSent => return Err(cmd::SCHEDULE_MAYBE_SENT.to_owned()),
             Earlier::Missing => {}
@@ -382,6 +392,16 @@ mod tests {
         assert_eq!(earlier(Some(m), "hello", 1_000_000, 5), Earlier::Changed);
         assert_eq!(earlier(None, "hi", 1_000_000, 999_999), Earlier::Missing);
         assert_eq!(earlier(None, "hi", 1_000_000, 1_000_000), Earlier::MaybeSent);
+    }
+
+    /// A move that answers with another text was changed meanwhile: no success.
+    #[test]
+    fn a_moved_attempt_counts_only_with_its_text() {
+        assert_eq!(still(message(2_000, "hi"), "hi"), Ok(message(2_000, "hi")));
+        assert_eq!(
+            still(message(2_000, "changed"), "hi"),
+            Err(cmd::SCHEDULE_CHANGED.to_owned())
+        );
     }
 
     #[test]

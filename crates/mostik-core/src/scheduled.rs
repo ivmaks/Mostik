@@ -32,6 +32,9 @@ pub struct ScheduledMessage {
     /// It carries more than a text and a reply (images, a file, a poll…, scheduled in the web
     /// client), or what Mostik does not know: shown as it is, its text is not changed here.
     pub attachments: bool,
+    /// The payload id it was scheduled with: a field's attempt not answered is known by it.
+    #[serde(default)]
+    pub payload_id: Option<String>,
 }
 
 /// What a chat's field needs of its scheduled messages, without the list.

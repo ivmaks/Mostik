@@ -592,7 +592,10 @@ fn MessageField(thread: bool) -> impl IntoView {
         match ev.key().as_str() {
             "Enter" if crate::keys::enter_sends_message(&ev, enter_sends()) => {
                 ev.prevent_default();
-                submit();
+                // A key held down sends once: its repeats would send what the first one only closed.
+                if !ev.repeat() {
+                    submit();
+                }
             }
             // A line break of our own: the browser would put the new line in a block.
             "Enter" => {

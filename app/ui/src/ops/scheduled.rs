@@ -372,6 +372,9 @@ async fn fetch_list(c: Ctx, session: u64, chat: ChatId) {
     };
     match bridge::scheduled_list(&chat).await {
         Ok(list) => {
+            if same(c, session) {
+                settle_all(c, &list);
+            }
             apply(c, session, |s| s.apply_list(&chat, asked, list));
         }
         Err(e) if e == cmd::SCHEDULING_OFF => {
@@ -637,10 +640,10 @@ pub fn schedule_field(c: Ctx, chat: ChatId, at: Timestamp) {
         })
         .clone();
     let key = DraftKey::Chat(chat.clone());
-    let first_at = asked.schedule_at.map_or(at, |was| was.min(at));
-    if asked.schedule_retry.as_ref() != Some(&send) || asked.schedule_at != Some(first_at) {
+    let first_at = first_time(&asked, at);
+    if asked.schedule_retry.as_ref() != Some(&send) || asked.schedule_at != first_at {
         asked.schedule_retry = Some(send);
-        asked.schedule_at = Some(first_at);
+        asked.schedule_at = first_at;
         drafts::put(c, &key, asked.clone());
     }
     let session = session(c);
@@ -671,6 +674,49 @@ pub fn schedule_field(c: Ctx, chat: ChatId, at: Timestamp) {
             }
         }
     });
+}
+
+/// The earliest time the attempt of `draft` is for, once it goes for `at` too. An attempt kept
+/// without its time gets none until what became of it is known: it counts as gone by.
+fn first_time(draft: &Draft, at: Timestamp) -> Option<Timestamp> {
+    match (&draft.schedule_retry, draft.schedule_at) {
+        (None, _) => Some(at),
+        (Some(_), Some(was)) => Some(was.min(at)),
+        (Some(_), None) => None,
+    }
+}
+
+/// Telemost has the attempt with `payload_id` of the field of `chat`, with `text`: listed, moved,
+/// sent now or at its time (its echo). If the field still has that text, it has gone where it was
+/// meant to, and the draft goes, as a send confirmed late; with a text changed in "Scheduled"
+/// since, what the field has is a message of its own. A field being scheduled settles itself.
+pub fn settle(c: Ctx, chat: &ChatId, payload_id: &str, text: &str) {
+    if c.scheduled.with_untracked(|s| s.pending.contains(chat)) {
+        return;
+    }
+    let key = DraftKey::Chat(chat.clone());
+    let draft = drafts::get(c, &key);
+    if !draft
+        .schedule_retry
+        .as_ref()
+        .is_some_and(|attempt| attempt.payload(0) == payload_id)
+    {
+        return;
+    }
+    if field_text(c, chat, &draft).is_ok_and(|sent| sent.trim() == text.trim()) {
+        drafts::drop_draft(c, &key);
+    } else {
+        forget_attempt(c, &key, &draft);
+    }
+}
+
+/// [`settle`] for the messages Telemost lists or answers with.
+fn settle_all(c: Ctx, list: &[ScheduledMessage]) {
+    for m in list {
+        if let Some(payload_id) = &m.payload_id {
+            settle(c, &m.chat_id, payload_id, &m.text);
+        }
+    }
 }
 
 /// The field of `key` no longer looks for its earlier attempt, if it still has the text of `asked`.
@@ -714,12 +760,18 @@ fn act(c: Ctx, m: ScheduledMessage, change: Change) {
                 bridge::update_scheduled(&owner, &m, Some(at), None).await.map(|moved| {
                     c.notice
                         .set(Some(tr().will_be_sent(&crate::time::when_ahead(moved.send_at))));
+                    if same(c, session) {
+                        settle_all(c, std::slice::from_ref(&moved));
+                    }
                     apply(c, session, |s| s.apply_item(moved));
                 }),
             ),
             Change::SendNow => (
                 tr().err_send_now,
                 bridge::send_scheduled_now(&owner, &m).await.map(|()| {
+                    if same(c, session) {
+                        settle_all(c, std::slice::from_ref(&m));
+                    }
                     apply(c, session, |s| s.apply_gone(&m.chat_id, &m.id));
                 }),
             ),
@@ -780,6 +832,9 @@ pub async fn change_text(c: Ctx, m: ScheduledMessage, edited: String) -> Result<
     let result = bridge::update_scheduled(&me(c), &m, None, Some(text)).await;
     apply(c, session, |s| s.busy.remove(&m.id));
     let changed = result.map_err(|why| in_own_words(&why))?;
+    if same(c, session) {
+        settle_all(c, std::slice::from_ref(&changed));
+    }
     apply(c, session, |s| s.apply_item(changed));
     Ok(())
 }
@@ -858,6 +913,7 @@ mod tests {
             failed: false,
             reply: false,
             attachments: false,
+            payload_id: None,
         }
     }
 
@@ -1093,6 +1149,70 @@ mod tests {
         assert_eq!((args.send, args.taken_for), (None, None));
         drafts::drop_draft(c, &key);
         assert_eq!(field_args(c, &chat, NOW + 60_000_000, NOW), Ok(None));
+    }
+
+    /// Telemost having the attempt of a field (listed, moved, sent) settles it: the same text
+    /// takes the draft away; a text changed since leaves the field's as a message of its own.
+    #[test]
+    fn an_attempt_telemost_has_settles_the_field() {
+        const NOW: Timestamp = 1_794_300_000_000_000;
+        let c = crate::ops::test_ctx();
+        c.snap.set(mostik_core::mock::demo(NOW));
+        let chat = c.snap.with_untracked(|s| s.chats[0].id.clone());
+        let key = DraftKey::Chat(chat.clone());
+        let attempt = TextSend {
+            id: "up-1".into(),
+            part: 0,
+        };
+        let payload = attempt.payload(0);
+        let kept = Draft {
+            text: "later".into(),
+            schedule_retry: Some(attempt),
+            schedule_at: Some(NOW),
+            ..Draft::default()
+        };
+        drafts::put(c, &key, kept.clone());
+        settle(c, &chat, "another", "later");
+        assert_eq!(drafts::get(c, &key), kept);
+        // Being scheduled, the field settles itself.
+        c.scheduled.update(|s| {
+            s.pending.insert(chat.clone());
+        });
+        settle(c, &chat, &payload, "later");
+        assert_eq!(drafts::get(c, &key), kept);
+        c.scheduled.update(|s| {
+            s.pending.clear();
+        });
+        settle(c, &chat, &payload, "changed in Scheduled");
+        let left = drafts::get(c, &key);
+        assert_eq!(
+            (left.text.as_str(), left.schedule_retry, left.schedule_at),
+            ("later", None, None)
+        );
+        drafts::put(c, &key, kept);
+        settle(c, &chat, &payload, " later ");
+        assert!(drafts::get(c, &key).is_empty());
+    }
+
+    /// An attempt keeps the earliest time it was for; one kept without it gets none until settled.
+    #[test]
+    fn an_attempt_without_its_time_gets_none() {
+        let attempt = Some(TextSend {
+            id: "up-1".into(),
+            part: 0,
+        });
+        assert_eq!(first_time(&Draft::default(), 50), Some(50));
+        let timed = Draft {
+            schedule_retry: attempt.clone(),
+            schedule_at: Some(30),
+            ..Draft::default()
+        };
+        assert_eq!((first_time(&timed, 50), first_time(&timed, 20)), (Some(30), Some(20)));
+        let untimed = Draft {
+            schedule_retry: attempt,
+            ..Draft::default()
+        };
+        assert_eq!(first_time(&untimed, 50), None);
     }
 
     /// The field empties after scheduling only when it has what was scheduled: the caret aside.

@@ -282,7 +282,7 @@ pub const SCHEDULED_CHAT_FULL: &str = "too many messages scheduled in the chat: 
 pub const SCHEDULED_USER_FULL: &str = "too many messages scheduled in all chats: ";
 
 /// How scheduling fails when no answer came and the chat's list could not tell whether Telemost
-/// took the message; what went wrong follows. Asking again with `maybe_taken` looks first.
+/// took the message; what went wrong follows. Asking again with `taken_for` looks first.
 pub const SCHEDULE_UNCERTAIN: &str = "it is not known whether the message was scheduled: ";
 
 /// How scheduling fails when an earlier attempt is not in the chat's list and its time has gone by:
