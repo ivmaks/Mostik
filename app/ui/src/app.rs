@@ -270,15 +270,9 @@ pub fn App() -> impl IntoView {
         let now = (c.now.get() * 1000.0) as Timestamp;
         if c.snap.with_untracked(|s| s.paused.is_some_and(|p| !p.active_at(now))) {
             c.snap.update(|s| {
-                s.paused = None;
-                let me = s.me.clone();
-                if let Some(u) = s.users.iter_mut().find(|u| u.id == me)
-                    && u.availability == Availability::DoNotDisturb
-                {
-                    u.availability = Availability::Default;
-                }
+                ops::end_pause(s, now);
                 // A poll asked before does not bring the pause back.
-                ops::status_ended(me);
+                ops::status_ended(s.me.clone());
             });
         }
     });

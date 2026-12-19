@@ -44,9 +44,11 @@ pub use nav::{
     unmeasured, visible_thread,
 };
 pub use people::{
-    PRESENCE_EVERY, StatusChange, expire_presence, message_user, open_profile, refresh_me, refresh_presence,
-    set_status, status_ended, watch_new_people,
+    Opened, PRESENCE_EVERY, STATUS_MAX_CHARS, StatusChange, end_pause, expire_presence, message_user, open_profile,
+    opened, refresh_me, refresh_presence, sent_status, set_status, set_status_then, status_ended, watch_new_people,
 };
+#[cfg(test)]
+pub(crate) use people::{restart, send_now};
 pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,

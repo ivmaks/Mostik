@@ -118,6 +118,9 @@ pub struct PresenceInfo {
     /// not that there has been none, but that the person is to be asked about again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub heartbeat_unknown: bool,
+    /// When Telemost was told the status (µs, Telemost's clock), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_at: Option<Timestamp>,
 }
 
 /// Notifications paused on every device of the user: Telemost's "Do not disturb".

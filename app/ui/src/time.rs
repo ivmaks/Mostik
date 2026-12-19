@@ -75,12 +75,20 @@ fn date(ts: Timestamp) -> Date {
 /// `10:42` or `10:42 AM`.
 pub fn hm(ts: Timestamp) -> String {
     let d = date(ts);
-    let (h, m) = (d.get_hours(), d.get_minutes());
-    if format().1 {
+    clock(d.get_hours(), d.get_minutes())
+}
+
+/// An hour and minute as [`hm`] writes them.
+pub fn clock(h: u32, m: u32) -> String {
+    clock_in(h, m, format().1)
+}
+
+fn clock_in(h: u32, m: u32, clock24: bool) -> String {
+    if clock24 {
         format!("{h:02}:{m:02}")
     } else {
         let suffix = if h < 12 { "AM" } else { "PM" };
-        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        let h12 = if h.is_multiple_of(12) { 12 } else { h % 12 };
         format!("{h12}:{m:02} {suffix}")
     }
 }
@@ -125,6 +133,24 @@ pub fn full(ts: Timestamp) -> String {
         ),
     };
     crate::i18n::for_lang(lang).day_at(&day, &hms(ts))
+}
+
+/// A local date and time, in microseconds. `month` counts from 0; a value past either end rolls
+/// over, as in `Date`.
+pub fn local_moment(year: i32, month: i32, day: i32, hour: u32, minute: u32) -> Timestamp {
+    let d = Date::new_with_year_month_day_hr_min(year.max(0) as u32, month, day, hour as i32, minute as i32);
+    (d.get_time() * 1000.0).max(0.0) as Timestamp
+}
+
+/// The local hour and minute of a time.
+pub fn local_hm(ts: Timestamp) -> (u32, u32) {
+    let d = date(ts);
+    (d.get_hours(), d.get_minutes())
+}
+
+/// The local weekday of a time: 0 for Sunday.
+pub fn weekday(ts: Timestamp) -> u32 {
+    date(ts).get_day()
 }
 
 /// The local midnight starting a date, in microseconds. `month` counts from 0; a day or month
@@ -284,9 +310,191 @@ pub fn short_date(ts: Timestamp) -> String {
     }
 }
 
+/// Months in a date at the end of a status: "24 дек.", as `Intl` shortens them in Russian.
+const MONTHS_RU_SHORT: [&str; 12] = [
+    "янв.",
+    "февр.",
+    "мар.",
+    "апр.",
+    "мая",
+    "июн.",
+    "июл.",
+    "авг.",
+    "сент.",
+    "окт.",
+    "нояб.",
+    "дек.",
+];
+
+/// "24 дек." or "Dec 24", with the year when it is not `this_year`: "2 янв. 2027", "Jan 2, 2027".
+fn short_day(lang: Lang, (y, m, d): (i32, i32, i32), this_year: i32) -> String {
+    let year = (y != this_year).then_some(y);
+    match (lang, year) {
+        (Lang::Ru, None) => format!("{d} {}", MONTHS_RU_SHORT[m as usize]),
+        (Lang::Ru, Some(y)) => format!("{d} {} {y}", MONTHS_RU_SHORT[m as usize]),
+        (Lang::En, None) => format!("{} {d}", &MONTHS_EN[m as usize][..3]),
+        (Lang::En, Some(y)) => format!("{} {d}, {y}", &MONTHS_EN[m as usize][..3]),
+    }
+}
+
+/// When a status that clears at `until` ends, as its text says it after [`with_until`]: "до 15:30",
+/// "до конца дня", "до 24 дек. 15:30", "по 23 дек." (and the English equivalents). Another day is
+/// a date, not "tomorrow": the text stays as it is after midnight. To the nearest minute: Telemost
+/// counts the time from its own clock.
+pub fn status_until(until: Timestamp) -> String {
+    const MINUTE: Timestamp = 60_000_000;
+    let end = (until + MINUTE / 2) / MINUTE * MINUTE;
+    let (lang, clock24) = format();
+    let last = ymd(end.saturating_sub(MINUTE));
+    status_until_in(lang, clock24, today(), (ymd(end), local_hm(end)), last)
+}
+
+/// [`status_until`] for the end on a day at an hour and minute, `last` the day of the minute before
+/// it, seen on `today`.
+fn status_until_in(
+    lang: Lang,
+    clock24: bool,
+    today: (i32, i32, i32),
+    (day, (h, m)): ((i32, i32, i32), (u32, u32)),
+    last: (i32, i32, i32),
+) -> String {
+    let tr = crate::i18n::for_lang(lang);
+    // A midnight ends the day before it.
+    if (h, m) == (0, 0) {
+        return if last == today {
+            tr.until_end_of_day.to_owned()
+        } else {
+            format!("{}{}", tr.through_prefix, short_day(lang, last, today.0))
+        };
+    }
+    let at = clock_in(h, m, clock24);
+    let when = if day == today {
+        at
+    } else {
+        format!("{} {at}", short_day(lang, day, today.0))
+    };
+    format!("{}{when}", tr.until_prefix)
+}
+
+/// The text of a status as Telemost shows it to others: `body`, then when it clears, `(until 15:30)`,
+/// if it does. The body is never cut: when the whole would be longer than `max` UTF-16 units (as
+/// the field's `maxlength` counts), it goes without the end.
+pub fn with_until(body: &str, until: Option<&str>, max: usize) -> String {
+    let Some(words) = until else {
+        return body.to_owned();
+    };
+    // A body that already ends so, as written by the user or by Mostik elsewhere, keeps one end.
+    let end = format!("({words})");
+    let trimmed = body.trim_end();
+    if trimmed == end || trimmed.ends_with(&format!(" {end}")) {
+        return body.to_owned();
+    }
+    let text = match body.trim_end() {
+        "" => format!("({words})"),
+        body => format!("{body} ({words})"),
+    };
+    if text.encode_utf16().count() <= max {
+        text
+    } else {
+        body.to_owned()
+    }
+}
+
+/// The end of `text` saying when a status clears, as [`with_until`] puts it in either language and
+/// clock, with the space before it: " (до 15:30)", " (until Dec 24 3:30 PM)"; `None` for any other.
+pub fn told_until(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    let open = text.strip_suffix(')')?.rfind('(')?;
+    let words = &text[open + 1..text.len() - 1];
+    let start = if text[..open].ends_with(' ') { open - 1 } else { open };
+    until_words(words).then(|| &text[start..])
+}
+
+fn until_words(words: &str) -> bool {
+    let day_then_clock = |rest: &str, day: fn(&str) -> bool| {
+        is_clock(rest)
+            || rest
+                .match_indices(' ')
+                .any(|(i, _)| day(&rest[..i]) && is_clock(&rest[i + 1..]))
+    };
+    match words {
+        "до конца дня" | "until end of day" => true,
+        _ => {
+            if let Some(day) = words.strip_prefix("по ") {
+                ru_day(day)
+            } else if let Some(day) = words.strip_prefix("through ") {
+                en_day(day)
+            } else if let Some(rest) = words.strip_prefix("до ") {
+                day_then_clock(rest, ru_day)
+            } else if let Some(rest) = words.strip_prefix("until ") {
+                day_then_clock(rest, en_day)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// A number of `len` digits at most, with no leading zero.
+fn plain_number(s: &str, len: usize) -> Option<u32> {
+    (!s.is_empty() && s.len() <= len && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// "15:30" or "3:30 PM", as [`clock_in`] writes it.
+fn is_clock(s: &str) -> bool {
+    let (t, twelve) = match s.strip_suffix(" AM").or_else(|| s.strip_suffix(" PM")) {
+        Some(t) => (t, true),
+        None => (s, false),
+    };
+    let Some((h, m)) = t.split_once(':') else {
+        return false;
+    };
+    let two = |x: &str| {
+        (x.len() == 2 && x.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| x.parse::<u32>().ok())
+            .flatten()
+    };
+    let minutes = two(m).is_some_and(|m| m < 60);
+    let hours = if twelve {
+        plain_number(h, 2).is_some_and(|h| (1..=12).contains(&h))
+    } else {
+        two(h).is_some_and(|h| h < 24)
+    };
+    minutes && hours
+}
+
+/// "24 дек." or "2 янв. 2027", as [`short_day`] writes it.
+fn ru_day(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(' ').collect();
+    let (day, month, year) = match parts[..] {
+        [d, m] => (d, m, None),
+        [d, m, y] => (d, m, Some(y)),
+        _ => return false,
+    };
+    plain_number(day, 2).is_some_and(|d| (1..=31).contains(&d))
+        && MONTHS_RU_SHORT.contains(&month)
+        && year.is_none_or(|y| plain_number(y, 4).is_some_and(|y| y >= 1000))
+}
+
+/// "Dec 24" or "Jan 2, 2027", as [`short_day`] writes it.
+fn en_day(s: &str) -> bool {
+    let (s, year) = match s.split_once(", ") {
+        Some((s, y)) => (s, Some(y)),
+        None => (s, None),
+    };
+    let Some((month, day)) = s.split_once(' ') else {
+        return false;
+    };
+    MONTHS_EN.iter().any(|m| &m[..3] == month)
+        && plain_number(day, 2).is_some_and(|d| (1..=31).contains(&d))
+        && year.is_none_or(|y| plain_number(y, 4).is_some_and(|y| y >= 1000))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::month_cells;
+    use super::*;
 
     #[test]
     fn a_month_fills_whole_weeks_from_its_first_weekday() {
@@ -300,5 +508,145 @@ mod tests {
         assert_eq!(sunday.len(), 35);
         // February 2027 starts on a Monday: four whole weeks.
         assert_eq!(month_cells(1, 28, false).len(), 28);
+    }
+}
+
+#[cfg(test)]
+mod status_until_tests {
+    use super::*;
+
+    /// The ends [`status_until_in`] writes, in either language and clock, are told apart from the
+    /// user's own brackets.
+    #[test]
+    fn an_end_mostik_wrote_is_known_by_its_form() {
+        for words in [
+            "до 15:30",
+            "до 3:30 PM",
+            "до 12:05 AM",
+            "до конца дня",
+            "по 23 дек.",
+            "по 2 мая 2027",
+            "до 24 дек. 15:30",
+            "до 2 янв. 2027 9:15 AM",
+            "until 15:30",
+            "until end of day",
+            "through Dec 23",
+            "until Jan 2, 2027 3:30 PM",
+        ] {
+            let text = format!("Обед ({words})");
+            assert_eq!(told_until(&text), Some(&text[text.find(" (").unwrap()..]), "{words}");
+        }
+        for text in [
+            "Обед",
+            "Обед (до 15:30) тут",
+            "Обед (до 25:30)",
+            "Обед (до 3:30)",
+            "Обед (до 15:3)",
+            "Обед (до 03:30 PM)",
+            "Обед (до 13:30 PM)",
+            "Обед (до вечера)",
+            "Обед (по 32 дек.)",
+            "Обед (по 23 декабря)",
+            "Обед (до 24 дек.15:30)",
+            "Обед (through Dec 23, 27)",
+            "Обед (до 15:30 и дольше)",
+        ] {
+            assert_eq!(told_until(text), None, "{text}");
+        }
+    }
+
+    /// A body that already ends with the same end keeps one.
+    #[test]
+    fn the_same_end_is_not_added_twice() {
+        assert_eq!(with_until("Обед (до 15:30)", Some("до 15:30"), 100), "Обед (до 15:30)");
+        assert_eq!(with_until("(до 15:30)", Some("до 15:30"), 100), "(до 15:30)");
+        assert_eq!(
+            with_until("Обед(до 15:30)", Some("до 15:30"), 100),
+            "Обед(до 15:30) (до 15:30)"
+        );
+        assert_eq!(
+            with_until("Обед (до 15:30)", Some("до 17:00"), 100),
+            "Обед (до 15:30) (до 17:00)"
+        );
+    }
+
+    const TODAY: (i32, i32, i32) = (2026, 11, 19);
+
+    fn until(lang: Lang, clock24: bool, day: (i32, i32, i32), at: (u32, u32), last: (i32, i32, i32)) -> String {
+        status_until_in(lang, clock24, TODAY, (day, at), last)
+    }
+
+    #[test]
+    fn the_end_of_a_status_says_the_date_when_it_is_not_today() {
+        assert_eq!(until(Lang::Ru, true, TODAY, (15, 30), TODAY), "до 15:30");
+        assert_eq!(until(Lang::En, false, TODAY, (15, 30), TODAY), "until 3:30 PM");
+        assert_eq!(until(Lang::Ru, true, (2026, 11, 20), (0, 0), TODAY), "до конца дня");
+        assert_eq!(until(Lang::En, true, (2026, 11, 20), (0, 0), TODAY), "until end of day");
+        assert_eq!(
+            until(Lang::Ru, true, (2026, 11, 20), (9, 0), (2026, 11, 20)),
+            "до 20 дек. 09:00"
+        );
+        assert_eq!(
+            until(Lang::En, false, (2026, 11, 20), (9, 0), (2026, 11, 20)),
+            "until Dec 20 9:00 AM"
+        );
+        assert_eq!(
+            until(Lang::Ru, true, (2026, 11, 24), (15, 30), (2026, 11, 24)),
+            "до 24 дек. 15:30"
+        );
+        assert_eq!(
+            until(Lang::En, true, (2026, 11, 24), (15, 30), (2026, 11, 24)),
+            "until Dec 24 15:30"
+        );
+        assert_eq!(
+            until(Lang::Ru, true, (2026, 11, 24), (0, 0), (2026, 11, 23)),
+            "по 23 дек."
+        );
+        assert_eq!(
+            until(Lang::En, true, (2027, 0, 1), (0, 0), (2026, 11, 31)),
+            "through Dec 31"
+        );
+        assert_eq!(
+            until(Lang::Ru, true, (2027, 0, 2), (13, 15), (2027, 0, 2)),
+            "до 2 янв. 2027 13:15"
+        );
+        assert_eq!(
+            until(Lang::En, true, (2027, 0, 2), (13, 15), (2027, 0, 2)),
+            "until Jan 2, 2027 13:15"
+        );
+        assert_eq!(
+            until(Lang::Ru, true, (2027, 4, 2), (0, 0), (2027, 4, 1)),
+            "по 1 мая 2027"
+        );
+        assert_eq!(
+            until(Lang::En, true, (2027, 4, 2), (0, 0), (2027, 4, 1)),
+            "through May 1, 2027"
+        );
+    }
+
+    #[test]
+    fn twelve_hours_go_from_12_am() {
+        assert_eq!(clock_in(0, 5, false), "12:05 AM");
+        assert_eq!(clock_in(12, 45, false), "12:45 PM");
+        assert_eq!(clock_in(23, 59, false), "11:59 PM");
+        assert_eq!(clock_in(9, 0, true), "09:00");
+    }
+
+    #[test]
+    fn a_status_too_long_for_its_end_goes_whole_without_it() {
+        // " (до 15:30)" takes 11 units: 89 letters fit with it, 90 do not.
+        let fits = "ё".repeat(89);
+        assert_eq!(with_until(&fits, Some("до 15:30"), 100), format!("{fits} (до 15:30)"));
+        assert_eq!(with_until(&"ё".repeat(90), Some("до 15:30"), 100), "ё".repeat(90));
+        let body = "ё".repeat(100);
+        assert_eq!(with_until(&body, Some("до 15:30"), 100), body);
+        // UTF-16 units, as `maxlength` counts them: an emoji takes two.
+        let emoji = "😀".repeat(45);
+        assert_eq!(with_until(&emoji, Some("до 15:30"), 100), emoji);
+        assert_eq!(
+            with_until(&"😀".repeat(44), Some("до 15:30"), 100),
+            format!("{} (до 15:30)", "😀".repeat(44))
+        );
+        assert_eq!(with_until(&"x".repeat(150), None, 100), "x".repeat(150));
     }
 }

@@ -284,7 +284,10 @@ fn take_storage(c: Ctx, me: &str) {
         return withhold(c);
     }
     match storage::get(OWNER_KEY) {
-        Some(owner) if owner != me => storage::forget_account(),
+        Some(owner) if owner != me => {
+            storage::forget_account();
+            super::people::forget_sent();
+        }
         Some(_) | None => {}
     }
     storage::set(OWNER_KEY, me);
@@ -308,6 +311,7 @@ fn clear_account(c: Ctx) {
     c.chat_order.set(Default::default());
     c.collapsed.set(Default::default());
     c.org.set(None);
+    super::people::forget_sent();
 }
 
 /// The session is of another account than the page has, or it is not known of which: the page loads
@@ -361,6 +365,7 @@ fn begin_sign_out(c: Ctx) {
 /// The backend has signed out, or failed with `problem`: that is for the login screen.
 fn end_sign_out(problem: Option<&str>) {
     storage::forget_account();
+    super::people::forget_sent();
     match problem {
         Some(problem) => storage::set(SIGN_OUT_NOTE, problem),
         None => storage::remove(SIGN_OUT_NOTE),
