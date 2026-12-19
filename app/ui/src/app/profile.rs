@@ -469,14 +469,11 @@ thread_local! {
     static REFUSED: std::cell::RefCell<Option<Draft>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Keeps `draft` for the next status dialog, unless one is open (`open`): then the user is only told
-/// why, returned.
-fn keep_refused(draft: Draft, open: bool) -> Option<String> {
-    if open {
-        return Some(draft.why);
-    }
+/// Keeps `draft` for the next status dialog; returns whether it opens now. One already open (`open`)
+/// keeps what is in it: the draft waits for the dialog to be opened again, and the user is told why.
+fn keep_refused(draft: Draft, open: bool) -> bool {
     REFUSED.set(Some(draft));
-    None
+    !open
 }
 
 /// The [`Draft`] kept for this dialog, once.
@@ -694,9 +691,14 @@ pub(super) fn StatusDialog() -> impl IntoView {
                     Saved::Close | Saved::Stay => {}
                     Saved::Refused(why) => {
                         if let Some(Some(why)) = refused.try_set(Some(why)) {
-                            match keep_refused(Draft { why, ..draft }, c.status_dialog.get_untracked()) {
-                                Some(why) => ops::report(c, why),
-                                None => c.status_dialog.set(true),
+                            let draft = Draft {
+                                why: why.clone(),
+                                ..draft
+                            };
+                            if keep_refused(draft, c.status_dialog.get_untracked()) {
+                                c.status_dialog.set(true);
+                            } else {
+                                ops::report(c, why);
                             }
                         }
                     }
@@ -1287,7 +1289,7 @@ mod tests {
         let now = at(24 + 8, 0);
         let current = own_status(&mut s).clone().unwrap();
         let opened = ops::opened(&current, None, false, now).unwrap();
-        let forms = time::status_until_forms(((2026, 11, 21), (9, 0)), (2026, 11, 21));
+        let forms = time::status_until_forms(((2026, 11, 21), (9, 0)), (2026, 11, 21), (2026, 11, 21));
         assert!(forms.contains(&"до 21 дек. 09:00".to_owned()) && forms.contains(&"до 09:00".to_owned()));
         let told = ToldEnd::of(&opened.text, opened.as_told, &forms);
         let text = without_told_end(&opened.text, told.end(), false);
@@ -1322,7 +1324,7 @@ mod tests {
     /// What Mostik anywhere writes for a status until 15:30 today, 19 Dec 2026.
     fn half_past_three() -> Vec<String> {
         let today = (2026, 11, 19);
-        time::status_until_forms((today, (15, 30)), today)
+        time::status_until_forms((today, (15, 30)), today, today)
     }
 
     /// Only an end Mostik would write for the status's own deadline goes: "Приём заявок (до 15:30)"
@@ -1331,7 +1333,7 @@ mod tests {
     #[test]
     fn only_an_end_for_the_own_deadline_is_told_anew() {
         let today = (2026, 11, 19);
-        let end_of_day = time::status_until_forms(((2026, 11, 20), (0, 0)), today);
+        let end_of_day = time::status_until_forms(((2026, 11, 20), (0, 0)), today, today);
         assert!(end_of_day.contains(&"до конца дня".to_owned()));
         let own = ToldEnd::of("Приём заявок (до 15:30)", true, &end_of_day);
         assert_eq!(own.end(), None);
@@ -1350,6 +1352,23 @@ mod tests {
             Some("(до 15:30)")
         );
         assert_eq!(ToldEnd::of("Обед (до 15:30)", true, &[]).end(), None);
+    }
+
+    /// On 19 Dec "Приём заявок (до конца дня)" until 21 Dec 00:00 is the user's: Mostik says "по 20
+    /// дек." for it until 20 Dec, and "до конца дня" only then. Only the emoji changed, it keeps its
+    /// text.
+    #[test]
+    fn an_end_only_a_later_day_would_say_is_the_users() {
+        let forms = time::status_until_forms(((2026, 11, 21), (0, 0)), (2026, 11, 20), (2026, 11, 19));
+        assert!(forms.contains(&"по 20 дек.".to_owned()));
+        assert!(!forms.contains(&"до конца дня".to_owned()));
+        let text = "Приём заявок (до конца дня)";
+        let told = ToldEnd::of(text, true, &forms);
+        assert_eq!(told.end(), None);
+        assert_eq!(without_told_end(text, told.end(), false), text);
+        // Opened on 20 Dec, it is Mostik's.
+        let on_20 = time::status_until_forms(((2026, 11, 21), (0, 0)), (2026, 11, 20), (2026, 11, 20));
+        assert_eq!(ToldEnd::of(text, true, &on_20).end(), Some(" (до конца дня)"));
     }
 
     type Asked = (ops::StatusChange, Box<dyn FnOnce(Result<bool, String>)>);
@@ -1419,8 +1438,8 @@ mod tests {
     }
 
     /// A save refused after its dialog closed is what the next dialog opens with, once, with why and
-    /// the deadline chosen; while another dialog is open the user is only told why. "Recent" stays as
-    /// it was.
+    /// the deadline chosen. While another dialog is open, that one keeps what is in it, the user is
+    /// told why, and the draft waits for the dialog opened after it. "Recent" stays as it was.
     #[test]
     fn a_save_refused_after_the_dialog_closed_opens_it_again() {
         save_recent(status("В дороге", 0), false);
@@ -1441,9 +1460,11 @@ mod tests {
         };
         assert_eq!(recent_statuses()[0].text, "В дороге");
         let refused = Draft { why, ..draft };
-        assert_eq!(keep_refused(refused.clone(), true), Some("нет связи".into()));
+        assert!(keep_refused(refused.clone(), false));
+        assert_eq!(take_refused(), Some(refused.clone()));
         assert_eq!(take_refused(), None);
-        assert_eq!(keep_refused(refused.clone(), false), None);
+        // Refused with the dialog opened again: it stays as it is, the draft is there next time.
+        assert!(!keep_refused(refused.clone(), true));
         assert_eq!(take_refused(), Some(refused));
         assert_eq!(take_refused(), None);
     }
