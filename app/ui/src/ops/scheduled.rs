@@ -1,0 +1,1169 @@
+//! Scheduled messages ("Send later", as in Slack): Telemost keeps them and sends each at its time,
+//! with Mostik closed too. Here are what the chats have scheduled, kept as Telemost last told, and
+//! the actions on them. Nothing waits in Mostik: an action goes to Telemost or fails.
+//!
+//! Answers come in any order: each request and each change of a chat takes the next revision, and
+//! an answer applies only when nothing of its chat changed since it was asked for and no later
+//! answer has applied ([`Scheduled::fresh`]). A change made here shows at once and the chat is
+//! asked again.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use mostik_core::scheduled::{self as sched, BadTime, Day, LocalClock, ScheduledHint, ScheduledId, ScheduledMessage};
+use mostik_core::*;
+use mostik_ipc::cmd::{self, TextSend};
+
+use crate::app::Ctx;
+use crate::app::drafts::{self, Draft, DraftKey};
+use crate::bridge;
+use crate::i18n::tr;
+
+use super::messages::{named_text, with_mention_ids};
+use super::{Picks, Slash, report};
+
+/// The chats seen with scheduled messages, kept between runs: Telemost lists them only chat by chat,
+/// so "Scheduled" asks these first.
+pub(super) const KNOWN_KEY: &str = "mostik.scheduled_chats";
+
+/// How many chats "Scheduled" asks at most when looking for the ones it does not know of.
+const LOOK_AT_MOST: usize = 200;
+
+/// What Telemost has scheduled, as far as Mostik knows.
+#[derive(Default)]
+pub struct Scheduled {
+    /// How many each chat has scheduled, for the line above its field.
+    pub hints: HashMap<ChatId, ScheduledHint>,
+    /// The messages of the chats "Scheduled" has asked for, by the time they go.
+    pub lists: HashMap<ChatId, Vec<ScheduledMessage>>,
+    /// The chats seen with scheduled messages (see [`KNOWN_KEY`]).
+    pub known: BTreeSet<ChatId>,
+    /// Whether the organization has scheduling: `None` until the connection has told.
+    pub enabled: Option<bool>,
+    /// "Scheduled" is open: a chat found with messages gets its list asked for as well.
+    pub listing: bool,
+    /// The lists on their way, and the ones that could not be read, with why.
+    pub loading: HashSet<ChatId>,
+    pub load_failed: HashMap<ChatId, String>,
+    /// The messages an action is on its way for: their buttons wait.
+    pub busy: HashSet<ScheduledId>,
+    /// The chats whose field is being scheduled: it is neither sent nor scheduled again meanwhile.
+    pub pending: HashSet<ChatId>,
+    /// The number of the text editor opened last: an answer for an earlier one does not close it.
+    pub editor: u64,
+    /// How many the user has in all chats, as Telemost last said.
+    pub total: Option<u32>,
+    /// Which account's data this is: answers asked for under an earlier one are dropped.
+    pub session: u64,
+    rev: u64,
+    revs: HashMap<ChatId, Revs>,
+}
+
+/// The revisions of a chat: of its last change made here, and of the requests of its list and of
+/// its hint whose answers applied last. The two are apart: a hint asked later, with the same count,
+/// does not make a list with a new time stale.
+#[derive(Default, Clone, Copy)]
+struct Revs {
+    changed: u64,
+    list: u64,
+    hint: u64,
+}
+
+/// Which answer a revision is checked for.
+#[derive(Clone, Copy)]
+enum Asked {
+    List,
+    Hint,
+}
+
+impl Scheduled {
+    /// Whether "Send later" shows: only once the connection has said the organization has it.
+    fn offers(&self) -> bool {
+        self.enabled == Some(true)
+    }
+
+    /// Adds the chats kept for the account: read only once whose account it is is known.
+    fn take_known(&mut self) {
+        let kept = crate::storage::load::<Vec<ChatId>>(KNOWN_KEY).unwrap_or_default();
+        self.known.extend(kept);
+    }
+
+    /// Nothing of the account stays; answers on their way for it are dropped.
+    pub fn reset(&mut self) {
+        *self = Self {
+            session: self.session + 1,
+            ..Self::default()
+        };
+    }
+
+    /// The revision a request for a chat starts with.
+    fn ask(&mut self) -> u64 {
+        self.rev += 1;
+        self.rev
+    }
+
+    /// Something of `chat` changed here: the answers of requests made before do not apply.
+    fn touch(&mut self, chat: &ChatId) {
+        self.rev += 1;
+        self.revs.entry(chat.clone()).or_default().changed = self.rev;
+    }
+
+    /// Whether the answer of a request of `chat` made at revision `asked` applies; if so, it is
+    /// the latest of its kind that has.
+    fn fresh(&mut self, chat: &ChatId, asked: u64, kind: Asked) -> bool {
+        let revs = self.revs.entry(chat.clone()).or_default();
+        let applied = match kind {
+            Asked::List => &mut revs.list,
+            Asked::Hint => &mut revs.hint,
+        };
+        if asked < revs.changed || asked < *applied {
+            return false;
+        }
+        *applied = asked;
+        true
+    }
+
+    /// A list of `chat` asked for after `asked` has applied: it knows better than a hint of then.
+    fn listed_since(&self, chat: &ChatId, asked: u64) -> bool {
+        self.lists.contains_key(chat) && self.revs.get(chat).is_some_and(|r| r.list > asked)
+    }
+
+    /// An action on message `id` starts, unless one is on its way: one change of a message at a
+    /// time, or a later one could be undone by an earlier still going.
+    fn begin(&mut self, id: &ScheduledId) -> bool {
+        self.busy.insert(id.clone())
+    }
+
+    /// The message `id` of `chat`, as the lists have it now.
+    pub fn message(&self, chat: &ChatId, id: &ScheduledId) -> Option<ScheduledMessage> {
+        self.lists.get(chat)?.iter().find(|m| &m.id == id).cloned()
+    }
+
+    /// A text editor opens: its number.
+    pub fn open_editor(&mut self) -> u64 {
+        self.editor += 1;
+        self.editor
+    }
+
+    /// Keeps what is known of `chat`: `count` scheduled there.
+    fn saw(&mut self, chat: &ChatId, count: u32) {
+        let changed = if count > 0 {
+            self.known.insert(chat.clone())
+        } else {
+            self.known.remove(chat)
+        };
+        if changed {
+            crate::storage::save(KNOWN_KEY, &self.known.iter().collect::<Vec<_>>());
+        }
+    }
+
+    fn hint_of(&mut self, chat: &ChatId) -> &mut ScheduledHint {
+        self.hints.entry(chat.clone()).or_insert(ScheduledHint {
+            enabled: true,
+            ..ScheduledHint::default()
+        })
+    }
+
+    /// The count and the failure mark follow the list, which is dropped when empty.
+    fn counted(&mut self, chat: &ChatId) {
+        let Some(list) = self.lists.get(chat) else {
+            return;
+        };
+        let (count, failed) = (list.len() as u32, list.iter().any(|m| m.failed));
+        let hint = self.hint_of(chat);
+        (hint.count, hint.failed) = (count, failed);
+        if count == 0 {
+            self.lists.remove(chat);
+        }
+        self.saw(chat, count);
+    }
+
+    /// The hint of `chat` asked for at `asked` came. Returns whether its list is to be asked for:
+    /// "Scheduled" is open and does not have it, or has another count.
+    fn apply_hint(&mut self, chat: &ChatId, asked: u64, hint: ScheduledHint) -> bool {
+        if !self.fresh(chat, asked, Asked::Hint) {
+            return false;
+        }
+        if !hint.enabled {
+            self.turn_off();
+            return false;
+        }
+        self.enabled = Some(true);
+        self.total = hint.total.or(self.total);
+        if self.listed_since(chat, asked) {
+            self.hints.insert(chat.clone(), hint);
+            self.counted(chat);
+            return false;
+        }
+        self.saw(chat, hint.count);
+        self.hints.insert(chat.clone(), hint);
+        if hint.count == 0 {
+            self.lists.remove(chat);
+            return false;
+        }
+        match self.lists.get(chat) {
+            Some(list) => list.len() as u32 != hint.count,
+            None => self.listing,
+        }
+    }
+
+    /// The list of `chat` asked for at `asked` came.
+    fn apply_list(&mut self, chat: &ChatId, asked: u64, list: Vec<ScheduledMessage>) {
+        self.loading.remove(chat);
+        self.load_failed.remove(chat);
+        if !self.fresh(chat, asked, Asked::List) {
+            return;
+        }
+        self.lists.insert(chat.clone(), list);
+        self.counted(chat);
+    }
+
+    fn list_failed(&mut self, chat: &ChatId, why: String) {
+        self.loading.remove(chat);
+        self.load_failed.insert(chat.clone(), why);
+    }
+
+    /// Telemost has message `m` now, new or changed: the list shows it once, at its time.
+    fn apply_item(&mut self, m: ScheduledMessage) {
+        let chat = m.chat_id.clone();
+        self.touch(&chat);
+        match self.lists.get_mut(&chat) {
+            Some(list) => {
+                list.retain(|x| x.id != m.id);
+                list.push(m);
+                list.sort_by_key(|m| m.send_at);
+                self.counted(&chat);
+            }
+            // Its count comes with the hint asked for next: one more may count it twice.
+            None => self.saw(&chat, 1),
+        }
+    }
+
+    /// Message `id` of `chat` went or was deleted.
+    fn apply_gone(&mut self, chat: &ChatId, id: &ScheduledId) {
+        self.touch(chat);
+        self.busy.remove(id);
+        if let Some(list) = self.lists.get_mut(chat) {
+            list.retain(|m| &m.id != id);
+            self.counted(chat);
+        } else if let Some(hint) = self.hints.get_mut(chat) {
+            hint.count = hint.count.saturating_sub(1);
+            let count = hint.count;
+            self.saw(chat, count);
+        }
+    }
+
+    /// The user is no longer in `chat`.
+    pub fn forget_chat(&mut self, chat: &ChatId) {
+        self.touch(chat);
+        self.pending.remove(chat);
+        self.hints.remove(chat);
+        self.lists.remove(chat);
+        self.loading.remove(chat);
+        self.load_failed.remove(chat);
+        self.saw(chat, 0);
+    }
+
+    fn turn_off(&mut self) {
+        self.enabled = Some(false);
+        self.hints.clear();
+        self.lists.clear();
+        self.loading.clear();
+        self.load_failed.clear();
+    }
+
+    /// All the lists asked for, by the time the messages go.
+    pub fn all(&self) -> Vec<ScheduledMessage> {
+        let mut all: Vec<ScheduledMessage> = self.lists.values().flatten().cloned().collect();
+        all.sort_by_key(|m| m.send_at);
+        all
+    }
+
+    /// How many messages the chats asked about have: fewer than [`Self::total`] means some chats
+    /// are not known.
+    fn found(&self) -> u32 {
+        self.hints.values().map(|h| h.count).sum()
+    }
+}
+
+/// "Send later" is offered: in the app, once the connection has told it is on. A view follows it.
+pub fn offered(c: Ctx) -> bool {
+    c.live && c.scheduled.with(Scheduled::offers)
+}
+
+/// [`offered`], for an action: not followed.
+fn on(c: Ctx) -> bool {
+    c.live && c.scheduled.with_untracked(|s| s.enabled != Some(false))
+}
+
+/// The account of `session` is still the page's.
+fn same(c: Ctx, session: u64) -> bool {
+    c.scheduled
+        .try_with_untracked(|s| s.session == session)
+        .unwrap_or(false)
+}
+
+/// Applies `change` to the state of the account of `session`, if it is still the page's.
+fn apply<T>(c: Ctx, session: u64, change: impl FnOnce(&mut Scheduled) -> T) -> Option<T> {
+    c.scheduled
+        .try_update(|s| (s.session == session).then(|| change(s)))
+        .flatten()
+}
+
+/// The connection is ready, first or again: whether scheduling is on, and what changed meanwhile
+/// in the chats known (a message may have gone while Mostik was offline).
+pub fn refresh(c: Ctx) {
+    let Some(session) = c.scheduled.try_update(|s| {
+        s.take_known();
+        s.session
+    }) else {
+        return;
+    };
+    if !c.live {
+        return;
+    }
+    spawn_local(async move {
+        match bridge::scheduling_enabled().await {
+            Ok(false) => {
+                apply(c, session, Scheduled::turn_off);
+            }
+            Ok(true) => {
+                apply(c, session, |s| s.enabled = Some(true));
+                let mut chats = c
+                    .scheduled
+                    .with_untracked(|s| s.known.iter().chain(s.lists.keys()).cloned().collect::<BTreeSet<_>>());
+                chats.insert(c.current.get_untracked());
+                for chat in chats.into_iter().filter(|chat| !chat.0.is_empty()) {
+                    if same(c, session) {
+                        changed(c, chat);
+                    }
+                }
+            }
+            Err(e) => leptos::logging::warn!("scheduling: {e}"),
+        }
+    });
+}
+
+/// Asks Telemost how many messages `chat` has scheduled, and its list when "Scheduled" wants it.
+/// Nothing for another account than that of `session`.
+async fn fetch_hint(c: Ctx, session: u64, chat: ChatId) {
+    let Some(asked) = apply(c, session, Scheduled::ask) else {
+        return;
+    };
+    match bridge::scheduled_summary(&chat).await {
+        Ok(hint) => {
+            if apply(c, session, |s| s.apply_hint(&chat, asked, hint)) == Some(true) {
+                fetch_list(c, session, chat).await;
+            }
+        }
+        // Only the line above the field misses it.
+        Err(e) => leptos::logging::warn!("scheduled messages of {}: {e}", chat.0),
+    }
+}
+
+/// Asks Telemost for the messages scheduled in `chat`, for the account of `session`.
+async fn fetch_list(c: Ctx, session: u64, chat: ChatId) {
+    let Some(asked) = apply(c, session, |s| {
+        s.loading.insert(chat.clone());
+        s.ask()
+    }) else {
+        return;
+    };
+    match bridge::scheduled_list(&chat).await {
+        Ok(list) => {
+            apply(c, session, |s| s.apply_list(&chat, asked, list));
+        }
+        Err(e) if e == cmd::SCHEDULING_OFF => {
+            apply(c, session, Scheduled::turn_off);
+        }
+        Err(e) => {
+            apply(c, session, |s| s.list_failed(&chat, in_own_words(&e)));
+        }
+    }
+}
+
+fn session(c: Ctx) -> u64 {
+    c.scheduled.with_untracked(|s| s.session)
+}
+
+pub fn load_hint(c: Ctx, chat: ChatId) {
+    if on(c) && !chat.0.is_empty() {
+        spawn_local(fetch_hint(c, session(c), chat));
+    }
+}
+
+pub fn load_list(c: Ctx, chat: ChatId) {
+    if on(c) {
+        spawn_local(fetch_list(c, session(c), chat));
+    }
+}
+
+/// "Scheduled" opens: the lists of every chat known to have some and of the open one, then, while
+/// Telemost counts more than those have, the other chats, the latest first, a few at a time.
+pub fn open_list(c: Ctx) {
+    c.scheduled.update(|s| s.listing = true);
+    if !on(c) {
+        return;
+    }
+    let mut chats = c.scheduled.with_untracked(|s| s.known.clone());
+    let current = c.current.get_untracked();
+    if !current.0.is_empty() {
+        chats.insert(current.clone());
+    }
+    let session = c.scheduled.with_untracked(|s| s.session);
+    spawn_local(async move {
+        for chat in &chats {
+            fetch_list(c, session, chat.clone()).await;
+        }
+        // The hint tells the user's total.
+        if let Some(chat) = chats.first() {
+            fetch_hint(c, session, chat.clone()).await;
+        }
+        let mut others: Vec<(Timestamp, ChatId)> = c.snap.with_untracked(|s| {
+            s.chats
+                .iter()
+                .filter(|ch| !chats.contains(&ch.id) && ch.can_post(false))
+                .map(|ch| (ch.last_ts, ch.id.clone()))
+                .collect()
+        });
+        others.sort_by(|a, b| b.cmp(a));
+        let mut others = others.into_iter().map(|(_, id)| id).take(LOOK_AT_MOST);
+        loop {
+            let wanted = c
+                .scheduled
+                .try_with_untracked(|s| {
+                    s.session == session && s.listing && s.total.is_some_and(|total| s.found() < total)
+                })
+                .unwrap_or(false);
+            if !wanted {
+                break;
+            }
+            let batch: Vec<ChatId> = others.by_ref().take(4).collect();
+            let [a, b, d, e] = std::array::from_fn(|i| batch.get(i).cloned());
+            if a.is_none() {
+                break;
+            }
+            let hint = |chat: Option<ChatId>| async move {
+                if let Some(chat) = chat {
+                    fetch_hint(c, session, chat).await;
+                }
+            };
+            futures_util::future::join4(hint(a), hint(b), hint(d), hint(e)).await;
+        }
+    });
+}
+
+pub fn close_list(c: Ctx) {
+    c.scheduled.try_update(|s| s.listing = false);
+}
+
+/// Telemost says the scheduled messages of `chat` have changed: here, on the web or by sending.
+pub fn changed(c: Ctx, chat: ChatId) {
+    if c.scheduled.with_untracked(|s| s.listing || s.lists.contains_key(&chat)) {
+        load_list(c, chat.clone());
+    }
+    load_hint(c, chat);
+}
+
+/// The user is no longer in `chat`.
+pub fn forget_chat(c: Ctx, chat: &ChatId) {
+    c.scheduled.try_update(|s| s.forget_chat(chat));
+}
+
+/// The account's data goes (a sign-out, another account): nothing of it stays, the dialogs close.
+pub fn forget_account(c: Ctx) {
+    c.scheduled.update(Scheduled::reset);
+    c.schedule_pick.set(None);
+    c.scheduled_edit.set(None);
+    c.scheduled_delete.set(None);
+}
+
+/// A failure of the scheduling commands in the words of the interface.
+fn in_own_words(why: &str) -> String {
+    let t = tr();
+    let limit = |n: &str| Some(n.to_owned()).filter(|n| !n.is_empty());
+    if why == cmd::SCHEDULING_OFF {
+        t.scheduling_off.to_owned()
+    } else if why == cmd::SCHEDULE_TOO_LONG {
+        t.schedule_too_long.to_owned()
+    } else if why == cmd::SCHEDULED_GONE {
+        t.scheduled_gone.to_owned()
+    } else if why.starts_with(cmd::SCHEDULE_UNCERTAIN) {
+        t.schedule_uncertain.to_owned()
+    } else if why == cmd::SCHEDULED_TEXT_KEPT {
+        t.scheduled_text_kept.to_owned()
+    } else if why == cmd::SCHEDULE_CHANGED {
+        t.schedule_changed.to_owned()
+    } else if why == cmd::SCHEDULE_MAYBE_SENT {
+        t.schedule_maybe_sent.to_owned()
+    } else if why == cmd::SCHEDULE_OTHER_ACCOUNT {
+        t.schedule_other_account.to_owned()
+    } else if let Some(n) = why.strip_prefix(cmd::SCHEDULED_CHAT_FULL) {
+        t.scheduled_chat_full(limit(n).as_deref())
+    } else if let Some(n) = why.strip_prefix(cmd::SCHEDULED_USER_FULL) {
+        t.scheduled_user_full(limit(n).as_deref())
+    } else {
+        super::in_own_words(why)
+    }
+}
+
+fn failed(c: Ctx, what: &str, why: &str) {
+    if why == cmd::SCHEDULING_OFF {
+        c.scheduled.update(Scheduled::turn_off);
+    }
+    // A limit, or what became of an earlier attempt, says all by itself.
+    if why.starts_with(cmd::SCHEDULED_CHAT_FULL)
+        || why.starts_with(cmd::SCHEDULED_USER_FULL)
+        || why.starts_with(cmd::SCHEDULE_UNCERTAIN)
+        || why == cmd::SCHEDULE_CHANGED
+        || why == cmd::SCHEDULE_MAYBE_SENT
+    {
+        return report(c, in_own_words(why));
+    }
+    report(c, format!("{what}: {}", in_own_words(why)));
+}
+
+/// The text of the field of `chat`, as it would be sent, or why it cannot be scheduled. Only the
+/// chat's own field schedules: the web client does not schedule in threads.
+fn field_text(c: Ctx, chat: &ChatId, draft: &Draft) -> Result<String, String> {
+    if super::has_attachments(c, chat, None) {
+        return Err(tr().schedule_no_files.to_owned());
+    }
+    // A send of this text went without an answer: it may be in the chat already.
+    if draft.retry.is_some() {
+        return Err(tr().schedule_unconfirmed.to_owned());
+    }
+    let typed = draft.text.trim();
+    // A plugin command runs now or not at all; a `/word` that is no command goes as text, as on Send.
+    let text = match super::slash(typed) {
+        Slash::Command(name, _) => {
+            let command = c.plugins.with_untracked(|p| {
+                !c.plugins_known.get_untracked()
+                    || p.changed_outside
+                    || p.problem.is_some()
+                    || p.command_plugin(name).is_some()
+            });
+            if command {
+                return Err(tr().schedule_no_commands.to_owned());
+            }
+            typed.to_owned()
+        }
+        Slash::Escaped(rest) if super::slash_escapes(c, typed) => rest.to_owned(),
+        Slash::Escaped(_) | Slash::Text => typed.to_owned(),
+    };
+    let text = with_mention_ids(c, &text, &draft.picked);
+    if split::utf16_len(&text) > split::MESSAGE_LIMIT {
+        return Err(tr().schedule_too_long.to_owned());
+    }
+    Ok(text)
+}
+
+/// What scheduling the field of `chat` for `at` asks for, with the draft it is of; `None` with
+/// nothing to schedule. The field keeps it until Telemost has taken it. The attempt keeps one
+/// payload id while its text stays the same, in the draft, so that a retry looks for it first,
+/// after a restart of Mostik too.
+fn field_args(
+    c: Ctx,
+    chat: &ChatId,
+    at: Timestamp,
+    now: Timestamp,
+) -> Result<Option<(cmd::ScheduleArgs, Draft)>, String> {
+    let key = DraftKey::Chat(chat.clone());
+    let draft = drafts::get(c, &key);
+    if !draft.has_text() {
+        return Ok(None);
+    }
+    if at <= now {
+        return Err(tr().time_past.to_owned());
+    }
+    let text = field_text(c, chat, &draft)?;
+    // Permissions may have changed since the switches were set.
+    let mut options = draft.options;
+    c.snap.with_untracked(|s| {
+        options.silent &= s.can_send_silent(chat);
+        options.important &= s.chat(chat).is_some_and(|ch| ch.can_mark_important());
+    });
+    let args = cmd::ScheduleArgs {
+        owner: me(c),
+        send: draft.schedule_retry.clone(),
+        chat_id: chat.clone(),
+        text,
+        send_at: at,
+        reply: draft.reply.as_ref().map(|r| bridge::ReplyRef {
+            ts: r.msg.ts,
+            quote: r.quote.clone(),
+        }),
+        options,
+        // A draft of before the time was kept: as if it had gone by.
+        taken_for: draft.schedule_retry.as_ref().map(|_| draft.schedule_at.unwrap_or(0)),
+    };
+    Ok(Some((args, draft)))
+}
+
+/// Whether the field still has what was scheduled from it (`asked`): its text, reply, switches
+/// and mentions; where the caret is does not count.
+fn unchanged(now: &Draft, asked: &Draft) -> bool {
+    let bare = |d: &Draft| Draft {
+        caret: None,
+        ..d.clone()
+    };
+    bare(now) == bare(asked)
+}
+
+/// Whether the field of `chat` is being scheduled: Send and "Send later" wait. A view follows it.
+pub fn pending(c: Ctx, chat: &ChatId) -> bool {
+    c.scheduled.with(|s| s.pending.contains(chat))
+}
+
+/// Schedules what the field of `chat` has for `at`, with its reply and switches. The field keeps
+/// it until Telemost has taken it, and Send waits meanwhile; then it empties, unless it was
+/// changed. On a failure the text stays where it is. Nothing is asked for blindly again: the
+/// backend looks for an attempt not answered in the chat's list first.
+pub fn schedule_field(c: Ctx, chat: ChatId, at: Timestamp) {
+    if c.scheduled.with_untracked(|s| s.pending.contains(&chat)) {
+        return;
+    }
+    let (mut args, mut asked) = match field_args(c, &chat, at, super::now_mcs()) {
+        Ok(Some(taken)) => taken,
+        Ok(None) => return,
+        Err(why) => return report(c, why),
+    };
+    let send = args
+        .send
+        .get_or_insert_with(|| TextSend {
+            id: format!("up-{:x}", super::random_u64()),
+            part: 0,
+        })
+        .clone();
+    let key = DraftKey::Chat(chat.clone());
+    let first_at = asked.schedule_at.map_or(at, |was| was.min(at));
+    if asked.schedule_retry.as_ref() != Some(&send) || asked.schedule_at != Some(first_at) {
+        asked.schedule_retry = Some(send);
+        asked.schedule_at = Some(first_at);
+        drafts::put(c, &key, asked.clone());
+    }
+    let session = session(c);
+    c.scheduled.update(|s| {
+        s.pending.insert(chat.clone());
+    });
+    spawn_local(async move {
+        let result = bridge::schedule_message(args).await;
+        if apply(c, session, |s| s.pending.remove(&chat)).is_none() {
+            return;
+        }
+        match result {
+            Ok(m) => {
+                if unchanged(&drafts::get(c, &key), &asked) {
+                    drafts::drop_draft(c, &key);
+                }
+                c.notice
+                    .set(Some(tr().will_be_sent(&crate::time::when_ahead(m.send_at))));
+                apply(c, session, |s| s.apply_item(m));
+                changed(c, chat);
+            }
+            Err(why) => {
+                // The attempt is not to be found again: the text is a new message to schedule.
+                if why == cmd::SCHEDULE_CHANGED || why == cmd::SCHEDULE_MAYBE_SENT {
+                    forget_attempt(c, &key, &asked);
+                }
+                failed(c, tr().err_schedule, &why);
+            }
+        }
+    });
+}
+
+/// The field of `key` no longer looks for its earlier attempt, if it still has the text of `asked`.
+fn forget_attempt(c: Ctx, key: &DraftKey, asked: &Draft) {
+    let now = drafts::get(c, key);
+    if now.text == asked.text && now.schedule_retry.is_some() {
+        drafts::put(
+            c,
+            key,
+            Draft {
+                schedule_retry: None,
+                schedule_at: None,
+                ..now
+            },
+        );
+    }
+}
+
+/// The account the page is of, as the scheduling commands check it.
+fn me(c: Ctx) -> UserId {
+    c.snap.with_untracked(|s| s.me.clone())
+}
+
+/// What an action on scheduled message `m` does.
+enum Change {
+    Move(Timestamp),
+    SendNow,
+    Delete,
+}
+
+fn act(c: Ctx, m: ScheduledMessage, change: Change) {
+    if !on(c) || !c.scheduled.try_update(|s| s.begin(&m.id)).unwrap_or(false) {
+        return;
+    }
+    let session = session(c);
+    let owner = me(c);
+    spawn_local(async move {
+        let (what, result) = match change {
+            Change::Move(at) => (
+                tr().err_reschedule,
+                bridge::update_scheduled(&owner, &m, Some(at), None).await.map(|moved| {
+                    c.notice
+                        .set(Some(tr().will_be_sent(&crate::time::when_ahead(moved.send_at))));
+                    apply(c, session, |s| s.apply_item(moved));
+                }),
+            ),
+            Change::SendNow => (
+                tr().err_send_now,
+                bridge::send_scheduled_now(&owner, &m).await.map(|()| {
+                    apply(c, session, |s| s.apply_gone(&m.chat_id, &m.id));
+                }),
+            ),
+            Change::Delete => (
+                tr().err_delete_scheduled,
+                bridge::delete_scheduled(&owner, &m).await.map(|()| {
+                    apply(c, session, |s| s.apply_gone(&m.chat_id, &m.id));
+                }),
+            ),
+        };
+        if !same(c, session) {
+            return;
+        }
+        apply(c, session, |s| s.busy.remove(&m.id));
+        if let Err(why) = result {
+            failed(c, what, &why);
+        }
+        // Sent or deleted meanwhile: the list as it is now shows that.
+        changed(c, m.chat_id);
+    });
+}
+
+/// Moves `m` to `at`.
+pub fn reschedule(c: Ctx, m: ScheduledMessage, at: Timestamp) {
+    act(c, m, Change::Move(at));
+}
+
+pub fn send_now(c: Ctx, m: ScheduledMessage) {
+    act(c, m, Change::SendNow);
+}
+
+pub fn delete(c: Ctx, m: ScheduledMessage) {
+    act(c, m, Change::Delete);
+}
+
+/// The text of `m` as the user edits it: `@<guid>` mentions as `@Name`.
+pub fn editable_text(c: Ctx, m: &ScheduledMessage) -> String {
+    named_text(c, &m.text).0
+}
+
+/// Gives `m` the text `edited` (as [`editable_text`] showed it) once Telemost has taken it; the
+/// failure in the words of the interface otherwise.
+pub async fn change_text(c: Ctx, m: ScheduledMessage, edited: String) -> Result<(), String> {
+    let edited = edited.trim();
+    let picked: Picks = named_text(c, &m.text).1;
+    let text = with_mention_ids(c, edited, &picked);
+    if split::utf16_len(&text) > split::MESSAGE_LIMIT {
+        return Err(tr().schedule_too_long.to_owned());
+    }
+    if text == m.text {
+        return Ok(());
+    }
+    // One change of a message at a time: an earlier save still going could write its text over this one.
+    if !c.scheduled.try_update(|s| s.begin(&m.id)).unwrap_or(false) {
+        return Err(tr().scheduled_busy.to_owned());
+    }
+    let session = session(c);
+    let result = bridge::update_scheduled(&me(c), &m, None, Some(text)).await;
+    apply(c, session, |s| s.busy.remove(&m.id));
+    let changed = result.map_err(|why| in_own_words(&why))?;
+    apply(c, session, |s| s.apply_item(changed));
+    Ok(())
+}
+
+/// The local clock of the page, as JavaScript's `Date` keeps it.
+pub struct JsClock;
+
+impl LocalClock for JsClock {
+    fn moment(&self, day: Day, (hour, minute): (u32, u32)) -> i64 {
+        let d = js_sys::Date::new_with_year_month_day_hr_min(
+            day.year.max(0) as u32,
+            day.month as i32 - 1,
+            day.day as i32,
+            hour as i32,
+            minute as i32,
+        );
+        d.get_time() as i64
+    }
+
+    fn read(&self, ms: i64) -> (Day, (u32, u32)) {
+        let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
+        (
+            Day::new(d.get_full_year() as i32, d.get_month() + 1, d.get_date()),
+            (d.get_hours(), d.get_minutes()),
+        )
+    }
+}
+
+/// Today in the local calendar.
+pub fn today() -> Day {
+    JsClock.read(js_sys::Date::now() as i64).0
+}
+
+/// The day and the hour and minute of `ts` in the local calendar.
+pub fn local_day(ts: Timestamp) -> (Day, (u32, u32)) {
+    JsClock.read((ts / 1000) as i64)
+}
+
+/// When to send for `day` at `at` of the local clock, checked against the clock now (see
+/// [`sched::moment`]).
+pub fn when(day: Day, at: (u32, u32)) -> Result<Timestamp, BadTime> {
+    sched::moment(&JsClock, js_sys::Date::now() as i64, day, at).map(|ms| ms as Timestamp * 1000)
+}
+
+/// What the dialog says of a time that cannot be picked.
+pub fn bad_time(why: BadTime) -> &'static str {
+    match why {
+        BadTime::Past => tr().time_past,
+        BadTime::TooFar => tr().time_too_far,
+        BadTime::Skipped => tr().time_skipped,
+    }
+}
+
+/// The days of "Tomorrow at 9:00" and "Monday at 9:00" from today.
+pub fn preset_days() -> [Day; 2] {
+    let today = today();
+    [sched::tomorrow(today), sched::next_monday(today)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(id: &str) -> ChatId {
+        ChatId(id.into())
+    }
+
+    fn message(chat: &str, id: &str, send_at: Timestamp) -> ScheduledMessage {
+        ScheduledMessage {
+            id: ScheduledId(format!("\"{id}\"")),
+            chat_id: ChatId(chat.into()),
+            send_at,
+            text: id.into(),
+            important: false,
+            silent: false,
+            failed: false,
+            reply: false,
+            attachments: false,
+        }
+    }
+
+    fn hint(count: u32) -> ScheduledHint {
+        ScheduledHint {
+            enabled: true,
+            count,
+            ..ScheduledHint::default()
+        }
+    }
+
+    fn texts(s: &Scheduled) -> Vec<String> {
+        s.all().into_iter().map(|m| m.text).collect()
+    }
+
+    #[test]
+    fn scheduled_lists_merge_by_time_and_chats_are_remembered_while_they_have_some() {
+        let mut s = Scheduled::default();
+        let (a, b) = (s.ask(), s.ask());
+        s.apply_list(&chat("a"), a, vec![message("a", "a1", 30), message("a", "a2", 50)]);
+        s.apply_list(&chat("b"), b, vec![message("b", "b1", 40)]);
+        assert_eq!(texts(&s), ["a1", "b1", "a2"]);
+        let kept = || {
+            let mut fresh = Scheduled::default();
+            fresh.take_known();
+            fresh.known.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(kept().len(), 2);
+        let later = s.ask();
+        s.apply_list(&chat("b"), later, vec![]);
+        assert_eq!(kept(), [chat("a")]);
+        assert_eq!(s.hints[&chat("b")].count, 0);
+    }
+
+    /// A list asked for before a deletion here, or before a later list, does not bring back what
+    /// is gone, nor hide what came; a hint of the past does not either.
+    #[test]
+    fn an_answer_of_an_earlier_request_does_not_apply() {
+        let mut s = Scheduled::default();
+        let first = s.ask();
+        s.apply_list(&chat("a"), first, vec![message("a", "a1", 10), message("a", "a2", 20)]);
+        let stale = s.ask();
+        s.apply_gone(&chat("a"), &ScheduledId("\"a1\"".into()));
+        assert_eq!(texts(&s), ["a2"]);
+        s.apply_list(&chat("a"), stale, vec![message("a", "a1", 10), message("a", "a2", 20)]);
+        assert_eq!(texts(&s), ["a2"]);
+        assert_eq!(s.hints[&chat("a")].count, 1);
+
+        let (older, newer) = (s.ask(), s.ask());
+        s.apply_list(&chat("a"), newer, vec![message("a", "a2", 20), message("a", "a3", 30)]);
+        s.apply_list(&chat("a"), older, vec![]);
+        assert_eq!(texts(&s), ["a2", "a3"]);
+        assert!(s.known.contains(&chat("a")));
+        assert!(!s.apply_hint(&chat("a"), older, hint(0)));
+        assert_eq!(s.hints[&chat("a")].count, 2);
+    }
+
+    /// The answer of a create may come after the list has it already: it shows once, and the count
+    /// follows the list. Without a list the count is left to the hint asked for next.
+    #[test]
+    fn a_created_message_shows_once() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 10)]);
+        s.apply_item(message("a", "a1", 10));
+        s.apply_item(message("a", "a2", 5));
+        assert_eq!(texts(&s), ["a2", "a1"]);
+        assert_eq!(s.hints[&chat("a")].count, 2);
+        // Moved: in its new place, still once.
+        s.apply_item(message("a", "a2", 50));
+        assert_eq!(texts(&s), ["a1", "a2"]);
+
+        s.apply_item(message("b", "b1", 10));
+        assert!(s.known.contains(&chat("b")) && !s.hints.contains_key(&chat("b")));
+    }
+
+    /// Sent now or deleted: the row goes at once, the count with it.
+    #[test]
+    fn a_message_sent_now_or_deleted_goes_at_once() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 10)]);
+        s.busy.insert(ScheduledId("\"a1\"".into()));
+        s.apply_gone(&chat("a"), &ScheduledId("\"a1\"".into()));
+        assert!(s.all().is_empty() && s.busy.is_empty());
+        assert_eq!(s.hints[&chat("a")].count, 0);
+        assert!(!s.known.contains(&chat("a")));
+        // Without a list, the count of the hint.
+        let asked = s.ask();
+        s.apply_hint(&chat("b"), asked, hint(2));
+        s.apply_gone(&chat("b"), &ScheduledId("\"b1\"".into()));
+        assert_eq!(s.hints[&chat("b")].count, 1);
+    }
+
+    /// "Scheduled" open: a chat found with messages gets its list; a count that differs from the
+    /// list asks again; none left drops the list.
+    #[test]
+    fn a_hint_asks_for_the_list_while_scheduled_is_open() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        assert!(!s.apply_hint(&chat("a"), asked, hint(1)));
+        s.listing = true;
+        let asked = s.ask();
+        assert!(s.apply_hint(&chat("a"), asked, hint(1)));
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 10)]);
+        let asked = s.ask();
+        assert!(!s.apply_hint(&chat("a"), asked, hint(1)));
+        let asked = s.ask();
+        assert!(s.apply_hint(&chat("a"), asked, hint(2)));
+        let asked = s.ask();
+        assert!(!s.apply_hint(&chat("a"), asked, hint(0)));
+        assert!(s.all().is_empty());
+    }
+
+    /// The user's total says whether chats are missing.
+    #[test]
+    fn the_total_tells_of_chats_not_known() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        s.apply_hint(
+            &chat("a"),
+            asked,
+            ScheduledHint {
+                total: Some(3),
+                ..hint(1)
+            },
+        );
+        assert_eq!((s.found(), s.total), (1, Some(3)));
+        let asked = s.ask();
+        s.apply_hint(&chat("b"), asked, hint(2));
+        assert_eq!(s.found(), 3);
+    }
+
+    /// Scheduling off: nothing is offered and nothing kept; a leaving or another account leaves
+    /// nothing either, and what was asked before does not apply after.
+    #[test]
+    fn off_left_chats_and_another_account_leave_nothing() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 10)]);
+        let asked = s.ask();
+        s.apply_hint(
+            &chat("a"),
+            asked,
+            ScheduledHint {
+                enabled: false,
+                ..hint(0)
+            },
+        );
+        assert_eq!(s.enabled, Some(false));
+        assert!(s.all().is_empty() && s.hints.is_empty());
+
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 10)]);
+        let pending = s.ask();
+        s.forget_chat(&chat("a"));
+        s.apply_list(&chat("a"), pending, vec![message("a", "a1", 10)]);
+        assert!(s.all().is_empty() && !s.known.contains(&chat("a")));
+
+        s.apply_item(message("b", "b1", 10));
+        let session = s.session;
+        s.reset();
+        assert!(s.known.is_empty() && s.session == session + 1);
+    }
+
+    /// Scheduling is offered only once the connection has said the organization has it.
+    #[test]
+    fn scheduling_waits_for_the_connection_to_tell() {
+        let mut s = Scheduled::default();
+        assert!(!s.offers());
+        s.enabled = Some(true);
+        assert!(s.offers());
+        s.turn_off();
+        assert!(!s.offers());
+    }
+
+    /// Scheduling leaves the field as it is: the text goes only once Telemost has it. A retry
+    /// goes with the payload id kept in the draft, looked for first, until the text changes.
+    #[test]
+    fn the_field_keeps_its_text_and_the_attempt_its_id() {
+        const NOW: Timestamp = 1_794_300_000_000_000;
+        let c = crate::ops::test_ctx();
+        c.snap.set(mostik_core::mock::demo(NOW));
+        let chat = c.snap.with_untracked(|s| s.chats[0].id.clone());
+        let key = DraftKey::Chat(chat.clone());
+        let typed = Draft {
+            text: "later".into(),
+            ..Draft::default()
+        };
+        drafts::put(c, &key, typed.clone());
+        assert_eq!(field_args(c, &chat, NOW - 1, NOW), Err(tr().time_past.to_owned()));
+        let (args, asked) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
+        assert_eq!((args.text.as_str(), args.send, args.taken_for), ("later", None, None));
+        // It goes as the account of the page.
+        assert_eq!(args.owner, c.snap.with_untracked(|s| s.me.clone()));
+        assert_eq!((&asked, drafts::get(c, &key)), (&typed, typed.clone()));
+        let attempt = TextSend {
+            id: "up-1".into(),
+            part: 0,
+        };
+        drafts::put(
+            c,
+            &key,
+            Draft {
+                schedule_retry: Some(attempt.clone()),
+                schedule_at: Some(NOW + 30_000_000),
+                ..typed.clone()
+            },
+        );
+        // The attempt is looked for with the time it was for.
+        let (args, asked) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
+        assert_eq!(
+            (args.send, args.taken_for),
+            (Some(attempt.clone()), Some(NOW + 30_000_000))
+        );
+        // Found changed, or not found after its time: the next one is a new message.
+        forget_attempt(c, &key, &asked);
+        assert_eq!(drafts::get(c, &key), typed);
+        // A draft kept without the time: as if it had gone by.
+        drafts::put(
+            c,
+            &key,
+            Draft {
+                schedule_retry: Some(attempt.clone()),
+                ..typed
+            },
+        );
+        let (args, _) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
+        assert_eq!((args.send, args.taken_for), (Some(attempt), Some(0)));
+        drafts::set_text(c, &key, "later, changed", None);
+        let (args, _) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
+        assert_eq!((args.send, args.taken_for), (None, None));
+        drafts::drop_draft(c, &key);
+        assert_eq!(field_args(c, &chat, NOW + 60_000_000, NOW), Ok(None));
+    }
+
+    /// The field empties after scheduling only when it has what was scheduled: the caret aside.
+    #[test]
+    fn a_field_changed_meanwhile_is_not_emptied() {
+        let asked = Draft {
+            text: "later".into(),
+            ..Draft::default()
+        };
+        let moved = Draft {
+            caret: Some(2),
+            ..asked.clone()
+        };
+        assert!(unchanged(&moved, &asked));
+        let typed = Draft {
+            text: "later!".into(),
+            ..asked.clone()
+        };
+        assert!(!unchanged(&typed, &asked));
+        let mut switched = asked.clone();
+        switched.options.silent = !switched.options.silent;
+        assert!(!unchanged(&switched, &asked));
+    }
+
+    /// A list and a hint are asked for together: a hint asked later, with the same count, does not
+    /// make the list with a new time stale, and an earlier hint does not undo a later list.
+    #[test]
+    fn a_list_and_a_hint_apply_each_by_its_own_revision() {
+        let mut s = Scheduled::default();
+        let a = s.ask();
+        s.apply_list(&chat("a"), a, vec![message("a", "a1", 18)]);
+        let (list, hint_rev) = (s.ask(), s.ask());
+        assert!(!s.apply_hint(&chat("a"), hint_rev, hint(1)));
+        s.apply_list(&chat("a"), list, vec![message("a", "a1", 10)]);
+        assert_eq!(s.all()[0].send_at, 10);
+        let (old_hint, newer_list) = (s.ask(), s.ask());
+        s.apply_list(&chat("a"), newer_list, vec![message("a", "a1", 10)]);
+        assert!(!s.apply_hint(&chat("a"), old_hint, hint(0)));
+        assert_eq!((texts(&s), s.hints[&chat("a")].count), (vec!["a1".to_owned()], 1));
+    }
+
+    /// One change of a message at a time: a second waits for the first to end.
+    #[test]
+    fn a_message_changes_one_change_at_a_time() {
+        let mut s = Scheduled::default();
+        let (a, b) = (ScheduledId("\"a\"".into()), ScheduledId("\"b\"".into()));
+        assert!(s.begin(&a));
+        assert!(!s.begin(&a));
+        assert!(s.begin(&b));
+        s.busy.remove(&a);
+        assert!(s.begin(&a));
+    }
+
+    /// A row finds its message by chat and id, whatever else the lists have.
+    #[test]
+    fn a_row_finds_its_own_message() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 30), message("a", "a2", 10)]);
+        let id = ScheduledId("\"a1\"".into());
+        assert_eq!(s.message(&chat("a"), &id).map(|m| m.send_at), Some(30));
+        assert_eq!(s.message(&chat("b"), &id), None);
+    }
+
+    /// An answer for an editor closed and opened again does not close the new one.
+    #[test]
+    fn each_editor_has_its_number() {
+        let mut s = Scheduled::default();
+        let first = s.open_editor();
+        let second = s.open_editor();
+        assert_ne!(first, second);
+        assert_eq!(s.editor, second);
+    }
+}

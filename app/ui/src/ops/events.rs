@@ -284,6 +284,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
         LiveEvent::Mutings { chats } => c.snap.update(|s| {
             c.threads.update(|threads| apply_mutings(s, threads, chats));
         }),
+        LiveEvent::ScheduledChanged { chat_id } => super::scheduled::changed(c, chat_id),
     }
 }
 

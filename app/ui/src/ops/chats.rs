@@ -1462,6 +1462,7 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
         load.done.finish();
     }
     crate::app::drafts::forget_chat(c, id);
+    super::scheduled::forget_chat(c, id);
     c.snap.try_maybe_update(|s| {
         let had = (s.chats.len(), s.messages.len());
         s.chats.retain(|ch| &ch.id != id);

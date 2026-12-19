@@ -10,6 +10,7 @@ mod messages;
 mod nav;
 mod people;
 mod plugins;
+pub(crate) mod scheduled;
 mod session;
 mod sidebar;
 mod snapshot;

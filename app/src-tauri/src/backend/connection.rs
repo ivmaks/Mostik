@@ -886,6 +886,7 @@ async fn connect_inner(
             me: me_id,
             user_agent: ua,
             service_id: page.service_id,
+            scheduling: page.scheduling,
             shared,
         },
     ))

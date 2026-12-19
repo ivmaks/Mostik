@@ -108,6 +108,7 @@ fn apply_boot_result(c: Ctx, boot: Result<bridge::Boot, String>, auto_retry: boo
             refresh_presence(c);
             load_threads(c);
             super::plugins::load_plugins(c);
+            super::scheduled::refresh(c);
             match open {
                 Some(crate::opened::Open { chat, thread }) => {
                     crate::opened::set_restoring(thread.is_some());
@@ -312,6 +313,7 @@ fn clear_account(c: Ctx) {
     c.collapsed.set(Default::default());
     c.org.set(None);
     super::people::forget_sent();
+    super::scheduled::forget_account(c);
 }
 
 /// The session is of another account than the page has, or it is not known of which: the page loads
@@ -486,6 +488,7 @@ pub fn subscribe(c: Ctx) {
             c.offers.set(vec![]);
             c.join_link.set(None);
             c.notice.set(None);
+            super::scheduled::forget_account(c);
             c.phase.set(Phase::Login {
                 reason: Some(session_note(reason)),
                 retry: None,
@@ -547,6 +550,7 @@ fn reconnected(c: Ctx, fresh: Snapshot) {
     for id in &gone {
         super::nav::forget(id);
         super::threads::forget_chat(c, id);
+        super::scheduled::forget_chat(c, id);
     }
     c.kept_unread
         .with_untracked(|kept| c.snap.update(|s| merge_fresh(s, fresh, &deleted, kept)));
@@ -554,6 +558,7 @@ fn reconnected(c: Ctx, fresh: Snapshot) {
     check_calls(c);
     refresh_presence(c);
     load_threads(c);
+    super::scheduled::refresh(c);
     let current = c.current.get_untracked();
     if !current.0.is_empty() {
         if let Some(parent) = c.thread.get_untracked() {
@@ -770,6 +775,26 @@ mod tests {
         assert_eq!(drafts(c), 1);
         let c = page();
         assert!(!goes_on(c, BORIS));
+    }
+
+    /// The chats with scheduled messages are read once the account is known: not at the start of
+    /// the page, nor for a session whose account is not known.
+    #[test]
+    fn scheduled_chats_are_read_for_the_account_known_only() {
+        let known = |c: Ctx| c.scheduled.with_untracked(|s| s.known.len());
+        storage::forget_account();
+        let c = page();
+        take_storage(c, ANNA);
+        storage::save(super::super::scheduled::KNOWN_KEY, &["general"]);
+        let c = page();
+        assert_eq!(known(c), 0);
+        take_storage(c, ANNA);
+        super::super::scheduled::refresh(c);
+        assert_eq!(known(c), 1);
+        let c = page();
+        take_storage(c, "me");
+        super::super::scheduled::refresh(c);
+        assert_eq!(known(c), 0);
     }
 
     /// A sign-out of a session whose account is not known leaves nothing of the one before either.

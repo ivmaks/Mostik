@@ -803,6 +803,53 @@ pub struct Tr {
     pub requests_title: &'static str,
     pub requests_hint: &'static str,
     pub command_copied: &'static str,
+    // "Send later" and the scheduled messages.
+    pub send_later: &'static str,
+    pub custom_time: &'static str,
+    pub schedule_no_files: &'static str,
+    pub schedule_no_commands: &'static str,
+    pub schedule_too_long: &'static str,
+    pub schedule_unconfirmed: &'static str,
+    pub schedule_uncertain: &'static str,
+    pub scheduling_now: &'static str,
+    pub scheduled_text_kept: &'static str,
+    pub schedule_changed: &'static str,
+    pub schedule_maybe_sent: &'static str,
+    pub schedule_other_account: &'static str,
+    pub scheduled_busy: &'static str,
+    pub pick_day: &'static str,
+    pub scheduling_off: &'static str,
+    pub scheduled_gone: &'static str,
+    pub err_schedule: &'static str,
+    pub err_reschedule: &'static str,
+    pub err_scheduled_text: &'static str,
+    pub err_send_now: &'static str,
+    pub err_delete_scheduled: &'static str,
+    pub scheduled_some_failed: &'static str,
+    pub see_all: &'static str,
+    pub scheduled_tab: &'static str,
+    pub no_scheduled: &'static str,
+    pub no_scheduled_hint: &'static str,
+    pub scheduled_where: &'static str,
+    pub scheduled_loading: &'static str,
+    pub scheduled_load_failed: &'static str,
+    pub edit_text: &'static str,
+    pub text_fixed: &'static str,
+    pub reschedule: &'static str,
+    pub send_now: &'static str,
+    pub not_sent_in_time: &'static str,
+    pub with_attachments: &'static str,
+    pub schedule_title: &'static str,
+    pub reschedule_title: &'static str,
+    pub schedule_btn: &'static str,
+    pub time_label: &'static str,
+    pub time_past: &'static str,
+    pub time_too_far: &'static str,
+    pub time_skipped: &'static str,
+    pub time_format: &'static str,
+    pub edit_scheduled_title: &'static str,
+    pub delete_scheduled_title: &'static str,
+    pub delete_scheduled_warning: &'static str,
 }
 
 /// Russian strings.
@@ -1547,6 +1594,52 @@ pub static RU: Tr = Tr {
     requests_title: "Запросы плагинов к Телемосту",
     requests_hint: "Общий лимит для плагинов и агентов, чтобы Телемост не принял их за робота. Ваши собственные действия не считаются.",
     command_copied: "Скопировано",
+    send_later: "Отправить позже",
+    custom_time: "Своё время…",
+    schedule_no_files: "Файлы пока нельзя запланировать, их можно только отправить сразу",
+    schedule_no_commands: "Команду плагина нельзя запланировать",
+    schedule_too_long: "Текст слишком длинный, чтобы запланировать его одним сообщением",
+    schedule_unconfirmed: "Доставка этого текста не подтверждена: проверьте чат и отправьте его снова или измените текст",
+    schedule_uncertain: "Не удалось проверить, запланировано ли сообщение. Проверьте вкладку «Запланированные».",
+    scheduling_now: "Сообщение планируется…",
+    scheduled_text_kept: "Телемост оставил прежний текст",
+    schedule_changed: "Запланированное сообщение было изменено",
+    schedule_maybe_sent: "Сообщение могло уже уйти, проверьте чат",
+    schedule_other_account: "Соединение уже другого аккаунта",
+    scheduled_busy: "Предыдущее изменение этого сообщения ещё не завершилось",
+    pick_day: "Выберите день",
+    scheduling_off: "Отложенная отправка выключена в организации",
+    scheduled_gone: "сообщения уже нет: его отправили или удалили",
+    err_schedule: "Не удалось запланировать сообщение",
+    err_reschedule: "Не удалось перенести сообщение",
+    err_scheduled_text: "Не удалось изменить текст",
+    err_send_now: "Не удалось отправить сообщение",
+    err_delete_scheduled: "Не удалось удалить сообщение",
+    scheduled_some_failed: "есть не отправленные вовремя",
+    see_all: "Показать все",
+    scheduled_tab: "Запланированные",
+    no_scheduled: "Нет запланированных сообщений",
+    no_scheduled_hint: "Чтобы запланировать сообщение, нажмите стрелку рядом с кнопкой «Отправить».",
+    scheduled_where: "Сообщения, запланированные в других программах, Мостик ищет по чатам, пока не найдёт все, о которых говорит Телемост.",
+    scheduled_loading: "Загрузка запланированных сообщений…",
+    scheduled_load_failed: "Не удалось загрузить запланированные сообщения",
+    edit_text: "Изменить текст",
+    text_fixed: "Текст сообщения с вложениями меняется только в веб-клиенте",
+    reschedule: "Перенести",
+    send_now: "Отправить сейчас",
+    not_sent_in_time: "Не отправлено вовремя",
+    with_attachments: "с вложениями",
+    schedule_title: "Запланировать сообщение",
+    reschedule_title: "Перенести сообщение",
+    schedule_btn: "Запланировать",
+    time_label: "Время (24 часа)",
+    time_past: "Это время уже прошло",
+    time_too_far: "Можно не дальше чем на год вперёд",
+    time_skipped: "В этот день часы переводятся вперёд, и такого времени нет",
+    time_format: "Время в 24-часовом формате ЧЧ:ММ, например 09:30 или 18:45",
+    edit_scheduled_title: "Изменить запланированное сообщение",
+    delete_scheduled_title: "Удалить запланированное сообщение?",
+    delete_scheduled_warning: "Оно не будет отправлено.",
 };
 
 /// English strings.
@@ -2291,6 +2384,52 @@ pub static EN: Tr = Tr {
     requests_title: "Plugin requests to Telemost",
     requests_hint: "One limit for plugins and agents, so that Telemost does not take them for a bot. Your own actions do not count.",
     command_copied: "Copied",
+    send_later: "Schedule for later",
+    custom_time: "Custom time…",
+    schedule_no_files: "Files cannot be scheduled yet, only sent now",
+    schedule_no_commands: "A plugin command cannot be scheduled",
+    schedule_too_long: "The text is too long to schedule as one message",
+    schedule_unconfirmed: "Delivery of this text is not confirmed: check the chat and send it again, or change the text",
+    schedule_uncertain: "Couldn’t check whether the message was scheduled. See the Scheduled tab.",
+    scheduling_now: "Scheduling the message…",
+    scheduled_text_kept: "Telemost kept the text it had",
+    schedule_changed: "The scheduled message was changed",
+    schedule_maybe_sent: "The message may have been sent already, check the chat",
+    schedule_other_account: "The connection is of another account now",
+    scheduled_busy: "The previous change of this message is still on its way",
+    pick_day: "Pick a day",
+    scheduling_off: "Scheduled messages are off in the organization",
+    scheduled_gone: "the message is no longer there: it was sent or deleted",
+    err_schedule: "Couldn’t schedule the message",
+    err_reschedule: "Couldn’t reschedule the message",
+    err_scheduled_text: "Couldn’t change the text",
+    err_send_now: "Couldn’t send the message",
+    err_delete_scheduled: "Couldn’t delete the message",
+    scheduled_some_failed: "some were not sent on time",
+    see_all: "See all",
+    scheduled_tab: "Scheduled",
+    no_scheduled: "No scheduled messages",
+    no_scheduled_hint: "To schedule a message, use the arrow next to Send.",
+    scheduled_where: "Mostik looks through the chats for messages scheduled in other apps until it has found all Telemost counts.",
+    scheduled_loading: "Loading scheduled messages…",
+    scheduled_load_failed: "Couldn’t load the scheduled messages",
+    edit_text: "Edit text",
+    text_fixed: "The text of a message with attachments changes only in the web client",
+    reschedule: "Reschedule",
+    send_now: "Send now",
+    not_sent_in_time: "Not sent on time",
+    with_attachments: "with attachments",
+    schedule_title: "Schedule message",
+    reschedule_title: "Reschedule message",
+    schedule_btn: "Schedule",
+    time_label: "Time (24-hour)",
+    time_past: "That time has passed",
+    time_too_far: "No more than a year ahead",
+    time_skipped: "The clocks go forward that day, and there is no such time",
+    time_format: "Time in the 24-hour format HH:MM, such as 09:30 or 18:45",
+    edit_scheduled_title: "Edit scheduled message",
+    delete_scheduled_title: "Delete scheduled message?",
+    delete_scheduled_warning: "It will not be sent.",
 };
 
 thread_local! {
@@ -3637,6 +3776,89 @@ pub fn plugin_version(version: &str) -> String {
     match version.is_empty() || version.starts_with(['v', 'V']) {
         true => version.to_owned(),
         false => format!("v{version}"),
+    }
+}
+
+impl Tr {
+    pub fn send_tomorrow(&self, time: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Завтра в {time}"),
+            Lang::En => format!("Tomorrow at {time}"),
+        }
+    }
+
+    pub fn send_monday(&self, time: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("В понедельник в {time}"),
+            Lang::En => format!("Monday at {time}"),
+        }
+    }
+
+    pub fn will_be_sent(&self, when: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Будет отправлено {when}"),
+            Lang::En => format!("Will be sent {when}"),
+        }
+    }
+
+    /// The chat has as many scheduled messages as Telemost allows; `limit` when it named it.
+    pub fn scheduled_chat_full(&self, limit: Option<&str>) -> String {
+        let text = match self.lang {
+            Lang::Ru => "Достигнут лимит запланированных сообщений в чате",
+            Lang::En => "The chat has reached the limit of scheduled messages",
+        };
+        limit.map_or_else(|| text.to_owned(), |n| format!("{text} ({n})"))
+    }
+
+    /// All the user's chats together have as many scheduled messages as Telemost allows.
+    pub fn scheduled_user_full(&self, limit: Option<&str>) -> String {
+        let text = match self.lang {
+            Lang::Ru => "Достигнут лимит запланированных сообщений во всех чатах",
+            Lang::En => "You have reached the limit of scheduled messages in all chats",
+        };
+        limit.map_or_else(|| text.to_owned(), |n| format!("{text} ({n})"))
+    }
+
+    pub fn scheduled_count(&self, n: u32) -> String {
+        match self.lang {
+            Lang::Ru => format!(
+                "{n} {}",
+                ru_plural(
+                    n,
+                    "запланированное сообщение",
+                    "запланированных сообщения",
+                    "запланированных сообщений"
+                )
+            ),
+            Lang::En => format!("{n} scheduled {}", if n == 1 { "message" } else { "messages" }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod scheduled_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_counts_agree_with_the_number() {
+        assert_eq!(RU.scheduled_count(1), "1 запланированное сообщение");
+        assert_eq!(RU.scheduled_count(3), "3 запланированных сообщения");
+        assert_eq!(RU.scheduled_count(11), "11 запланированных сообщений");
+        assert_eq!(EN.scheduled_count(1), "1 scheduled message");
+        assert_eq!(EN.scheduled_count(2), "2 scheduled messages");
+        assert_eq!(RU.will_be_sent("завтра в 09:00"), "Будет отправлено завтра в 09:00");
+        assert_eq!(
+            RU.scheduled_chat_full(Some("20")),
+            "Достигнут лимит запланированных сообщений в чате (20)"
+        );
+        assert_eq!(
+            RU.scheduled_chat_full(None),
+            "Достигнут лимит запланированных сообщений в чате"
+        );
+        assert_eq!(
+            EN.scheduled_user_full(None),
+            "You have reached the limit of scheduled messages in all chats"
+        );
     }
 }
 

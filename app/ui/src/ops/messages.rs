@@ -60,7 +60,7 @@ fn mention_targets(s: &Snapshot, picked: &Picks) -> Vec<(String, String)> {
 }
 
 /// Text to send: `@Name` mentions become `@<guid>`, the way Telemost writes them.
-fn with_mention_ids(c: Ctx, text: &str, picked: &Picks) -> String {
+pub(super) fn with_mention_ids(c: Ctx, text: &str, picked: &Picks) -> String {
     if !text.contains('@') {
         return text.to_owned();
     }
@@ -603,6 +603,8 @@ impl Outgoing {
             reply: self.reply,
             caret: None,
             picked: self.picked,
+            schedule_retry: None,
+            schedule_at: None,
         }
     }
 

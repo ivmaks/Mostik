@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use mostik_core::scheduled::ScheduledMessage;
 use mostik_core::*;
 
 use crate::i18n::Lang;
@@ -219,6 +220,32 @@ pub struct Ctx {
     pub plugins_known: RwSignal<bool>,
     /// Texts plugins offer for the message fields, at most one per field and plugin; in memory only.
     pub offers: RwSignal<Vec<crate::ops::Offer>>,
+    /// What Telemost has scheduled to send later (see `ops::scheduled`).
+    pub scheduled: RwSignal<crate::ops::scheduled::Scheduled>,
+    /// The dialog of a custom time to send at, and what for.
+    pub schedule_pick: RwSignal<Option<SchedulePick>>,
+    /// The scheduled message whose text is being changed, and the one about to be deleted.
+    pub scheduled_edit: RwSignal<Option<ScheduledMessage>>,
+    pub scheduled_delete: RwSignal<Option<ScheduledMessage>>,
+    /// The tab "Drafts & sent" shows.
+    pub drafts_tab: RwSignal<DraftsTab>,
+}
+
+/// The tabs of "Drafts & sent", as in Slack.
+#[derive(Clone, Copy, PartialEq)]
+pub enum DraftsTab {
+    Drafts,
+    Scheduled,
+    Sent,
+}
+
+/// What a custom time to send at is picked for.
+#[derive(Clone, PartialEq)]
+pub enum SchedulePick {
+    /// What the field of the chat has.
+    Field(ChatId),
+    /// A message scheduled already.
+    Move(ScheduledMessage),
 }
 
 /// A stretch of a chat's history away from its latest messages, opened by a jump to a date (see
@@ -316,6 +343,8 @@ pub enum CtxTarget {
     AddChannels,
     /// "Jump to…": the menu of the day pill whose day starts with this message.
     DayJump(Timestamp),
+    /// "Send later": the arrow next to Send in the field of the chat.
+    SendLater(ChatId),
 }
 
 impl CtxMenu {

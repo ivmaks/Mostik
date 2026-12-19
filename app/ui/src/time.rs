@@ -541,6 +541,44 @@ fn en_day(s: &str) -> bool {
         && year.is_none_or(|y| plain_number(y, 4).is_some_and(|y| y >= 1000))
 }
 
+/// When a scheduled message goes: "today at 18:30", "tomorrow at 09:00", otherwise "Dec 21st at
+/// 09:00" ("21 декабря в 09:00"), the year only when it is not this one.
+pub fn when_ahead(ts: Timestamp) -> String {
+    let tr = crate::i18n::for_lang(format().0);
+    let t = Date::new_0();
+    let today = (t.get_full_year(), t.get_month(), t.get_date());
+    t.set_date(t.get_date() + 1);
+    let day = match day_key(ts) {
+        k if k == today => tr.today_in_text.to_owned(),
+        k if k == (t.get_full_year(), t.get_month(), t.get_date()) => tr.tomorrow_in_text.to_owned(),
+        _ => {
+            let d = date(ts);
+            let year = d.get_full_year();
+            let this_year = year == Date::new_0().get_full_year();
+            match format().0 {
+                Lang::Ru => format!(
+                    "{} {}{}",
+                    d.get_date(),
+                    MONTHS_RU[d.get_month() as usize],
+                    if this_year {
+                        String::new()
+                    } else {
+                        format!(" {year} г.")
+                    }
+                ),
+                Lang::En => format!(
+                    "{} {}{}{}",
+                    &MONTHS_EN[d.get_month() as usize][..3],
+                    d.get_date(),
+                    ordinal(d.get_date()),
+                    if this_year { String::new() } else { format!(", {year}") }
+                ),
+            }
+        }
+    };
+    tr.day_at(&day, &hm(ts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

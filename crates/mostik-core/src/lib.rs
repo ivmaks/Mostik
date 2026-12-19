@@ -16,6 +16,7 @@ pub mod mock;
 pub mod model;
 pub mod reactions;
 pub mod receipts;
+pub mod scheduled;
 pub mod split;
 #[cfg(test)]
 pub mod testing;
