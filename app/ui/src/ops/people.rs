@@ -30,16 +30,7 @@ pub fn open_profile(c: Ctx, user: UserId) {
 
 /// "Message" in a profile: opens the direct chat, creating it if needed.
 pub fn message_user(c: Ctx, user: UserId) {
-    let existing = c.snap.with_untracked(|s| {
-        s.chats
-            .iter()
-            .find(|ch| match &ch.kind {
-                ChatKind::Direct { peer } => peer == &user,
-                ChatKind::Notes => user == s.me,
-                _ => false,
-            })
-            .map(|ch| ch.id.clone())
-    });
+    let existing = c.snap.with_untracked(|s| direct_chat(s, &user));
     if let Some(id) = existing {
         // In the direct chat itself the profile closes: the field is under it. Opened elsewhere,
         // it stays with the chat it was opened in, to go back to.
@@ -57,6 +48,18 @@ pub fn message_user(c: Ctx, user: UserId) {
             Err(e) => failed(c, tr().err_open_dm, e),
         }
     });
+}
+
+/// The direct chat with `user` in the list: "Notes" for the user themselves.
+pub(super) fn direct_chat(s: &Snapshot, user: &UserId) -> Option<ChatId> {
+    s.chats
+        .iter()
+        .find(|ch| match &ch.kind {
+            ChatKind::Direct { peer } => peer == user,
+            ChatKind::Notes => *user == s.me,
+            _ => false,
+        })
+        .map(|ch| ch.id.clone())
 }
 
 /// Puts a direct chat `open_dm` opened into the list, with its peer: a new chat is in neither

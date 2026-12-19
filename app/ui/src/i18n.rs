@@ -161,11 +161,13 @@ pub struct Tr {
     pub call_show_window: &'static str,
     pub call_busy: &'static str,
     pub call_no_chat: &'static str,
-    pub call_link: &'static str,
-    pub call_link_copied: &'static str,
-    pub call_link_copied_not_admin: &'static str,
     pub call_link_not_copied: &'static str,
-    pub call_link_not_copied_not_admin: &'static str,
+    pub call_invite_title: &'static str,
+    pub call_invite_hint: &'static str,
+    pub call_invite_not_admin: &'static str,
+    pub call_invite_btn: &'static str,
+    pub err_not_their_chat: &'static str,
+    pub err_invite_too_long: &'static str,
     pub call_started: &'static str,
     pub call_incoming: &'static str,
     pub call_missed: &'static str,
@@ -889,11 +891,13 @@ pub static RU: Tr = Tr {
     call_show_window: "Открыть окно созвона",
     call_busy: "Сначала выйдите из текущего созвона",
     call_no_chat: "У встречи по ссылке нет своего чата в Мостике",
-    call_link: "Ссылка на созвон",
-    call_link_copied: "Ссылка на созвон скопирована: отправьте её тем, кого хотите позвать",
-    call_link_copied_not_admin: "Добавлять людей в этот чат могут только его администраторы. Ссылка на созвон скопирована: отправьте её тем, кого хотите позвать",
     call_link_not_copied: "Скопировать ссылку не удалось: скопируйте её отсюда и отправьте тем, кого хотите позвать",
-    call_link_not_copied_not_admin: "Добавлять людей в этот чат могут только его администраторы. Скопировать ссылку не удалось: скопируйте её отсюда и отправьте тем, кого хотите позвать",
+    call_invite_title: "Пригласить в созвон",
+    call_invite_hint: "Каждому придёт личное сообщение со ссылкой на созвон.",
+    call_invite_not_admin: "Добавлять людей в этот чат могут только его администраторы. Пригласите их в созвон личным сообщением.",
+    call_invite_btn: "Пригласить",
+    err_not_their_chat: "Телемост открыл не личный чат с этим человеком",
+    err_invite_too_long: "Ссылка на созвон не помещается в одно сообщение: скопируйте её и отправьте сами",
     call_started: "Созвон начался",
     call_incoming: "Входящий звонок",
     call_missed: "Пропущенный звонок",
@@ -1616,11 +1620,13 @@ pub static EN: Tr = Tr {
     call_show_window: "Open the call window",
     call_busy: "Leave the current call first",
     call_no_chat: "A meeting from a link has no chat of its own in Mostik",
-    call_link: "Call link",
-    call_link_copied: "Call link copied: send it to the people you want to invite",
-    call_link_copied_not_admin: "Only admins of this chat can add people to it. Call link copied: send it to the people you want to invite",
     call_link_not_copied: "The link could not be copied: copy it from here and send it to the people you want to invite",
-    call_link_not_copied_not_admin: "Only admins of this chat can add people to it. The link could not be copied: copy it from here and send it to the people you want to invite",
+    call_invite_title: "Invite to the call",
+    call_invite_hint: "Each of them gets a direct message with the call link.",
+    call_invite_not_admin: "Only admins of this chat can add people to it. Invite them to the call with a direct message.",
+    call_invite_btn: "Invite",
+    err_not_their_chat: "Telemost opened a chat that is not the direct chat with this person",
+    err_invite_too_long: "The call link does not fit in one message: copy it and send it yourself",
     call_started: "A call started",
     call_incoming: "Incoming call",
     call_missed: "Missed call",
@@ -2386,6 +2392,36 @@ impl Tr {
         match self.lang {
             Lang::Ru => format!("на ваше сообщение в {chat}"),
             Lang::En => format!("on your message in {chat}"),
+        }
+    }
+
+    /// The direct message "Invite" in the call window sends each person picked.
+    pub fn call_invite_text(&self, url: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Присоединяйтесь к созвону: {url}"),
+            Lang::En => format!("Join the call: {url}"),
+        }
+    }
+
+    /// Whose invitations to the call are in the queue of their chats, by name.
+    pub fn call_invite_queued(&self, names: &[String]) -> String {
+        let names = names.join(", ");
+        match self.lang {
+            Lang::Ru => format!("Приглашения поставлены в очередь: {names}"),
+            Lang::En => format!("Invitations queued: {names}"),
+        }
+    }
+
+    /// Whom the invitation to the call has not reached, each with why.
+    pub fn call_invite_failed(&self, failed: &[(String, String)]) -> String {
+        let who = failed
+            .iter()
+            .map(|(name, why)| format!("{name} ({why})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.lang {
+            Lang::Ru => format!("Не удалось отправить приглашение: {who}"),
+            Lang::En => format!("Could not send the invitation: {who}"),
         }
     }
 
@@ -3608,6 +3644,34 @@ mod tests {
         );
         assert_eq!(EN.members_count(1), "1 member");
         assert_eq!(EN.members_count(21), "21 members");
+    }
+
+    /// The bare link stays a link of its own in the message, opened as a meeting by Mostik and Telemost.
+    #[test]
+    fn call_invitation() {
+        let url = "https://telemost.yandex.ru/j/123";
+        assert_eq!(
+            RU.call_invite_text(url),
+            "Присоединяйтесь к созвону: https://telemost.yandex.ru/j/123"
+        );
+        assert_eq!(
+            EN.call_invite_text(url),
+            "Join the call: https://telemost.yandex.ru/j/123"
+        );
+        let names = ["Иван".to_owned(), "Мария".to_owned()];
+        assert_eq!(
+            RU.call_invite_queued(&names),
+            "Приглашения поставлены в очередь: Иван, Мария"
+        );
+        assert_eq!(EN.call_invite_queued(&names[..1]), "Invitations queued: Иван");
+        let failed = [
+            ("Иван".to_owned(), "нет связи".to_owned()),
+            ("Мария".to_owned(), "x".to_owned()),
+        ];
+        assert_eq!(
+            RU.call_invite_failed(&failed),
+            "Не удалось отправить приглашение: Иван (нет связи), Мария (x)"
+        );
     }
 
     #[test]

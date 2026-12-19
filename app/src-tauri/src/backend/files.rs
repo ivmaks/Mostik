@@ -878,8 +878,9 @@ pub async fn open_url(
         let info = call::CallInfo {
             chat_id: None,
             label: text(&app, "Встреча в Телемосте", "Telemost meeting").to_owned(),
+            generation: 0,
         };
-        let opened = call::open(&app, &url, info, live.web.jar(), session).await;
+        let opened = call::open(&app, &url, info, (live.web.jar(), super::call_owner(&live)), session).await;
         // The meeting rings for the user: joining it by its link answers it.
         if opened.is_ok() {
             crate::ring::accept(&app, &url);

@@ -324,6 +324,16 @@ pub struct AppState {
     pub plugins: plugins::State,
 }
 
+/// Whom a call opened over `live` is of: its account or, for a user Telemost has not named, that
+/// connection alone (see [`crate::call::Owner`]).
+pub(crate) fn call_owner(live: &Arc<Live>) -> crate::call::Owner {
+    if live.me.0 == connection::UNKNOWN_ME {
+        let any: Arc<dyn std::any::Any + Send + Sync> = live.clone();
+        return crate::call::Owner::Connection(Arc::downgrade(&any));
+    }
+    crate::call::Owner::Account(live.me.clone())
+}
+
 /// The number of the session the backend works for (see [`connection::Session`]) is still `session`.
 pub(crate) fn session_goes_on(app: &AppHandle, session: u64) -> bool {
     app.state::<AppState>().session.is_current(session)
