@@ -682,8 +682,17 @@ pub async fn join_chat(chat_id: &str) -> Result<mostik_core::Chat, String> {
 }
 
 /// Joins the chat of a link the user asked to join, by its invite hash if there is one.
-pub async fn join_linked(chat_id: ChatId, invite_hash: Option<String>) -> Result<mostik_core::Chat, String> {
-    call::<cmd::JoinLinked>(cmd::JoinLinkedArgs { chat_id, invite_hash }).await
+pub async fn join_linked(
+    chat_id: ChatId,
+    invite_hash: Option<String>,
+    connection: u64,
+) -> Result<Option<mostik_core::Chat>, String> {
+    call::<cmd::JoinLinked>(cmd::JoinLinkedArgs {
+        chat_id,
+        invite_hash,
+        connection,
+    })
+    .await
 }
 
 /// Custom emoji sets of the user's organizations (from the disk cache until the chats are read).

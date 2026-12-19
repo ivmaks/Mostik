@@ -457,21 +457,26 @@ async fn fetch_chat(live: &Live, chat_id: &str) -> Option<(Chat, Vec<User>)> {
         .map_err(|e| eprintln!("new chat {chat_id}: {e}"))
         .ok()?;
     let chat = convert::chat_from_info(&info, Some(&live.me))?;
-    let mut users = vec![];
-    if let ChatKind::Direct { peer } = &chat.kind {
-        let known = live.shared.lock().is_ok_and(|sh| sh.names.contains_key(&peer.0));
-        if !known {
-            let mut peer = vec![stand_in(peer.clone())];
-            fill_profiles(&live.web, &mut peer).await;
-            for u in &mut peer {
-                if !u.has_name() {
-                    u.display_name = mostik_core::UNKNOWN_USER.into();
-                }
-            }
-            users.extend(peer);
+    let users = peer_of(live, &chat).await;
+    Some((chat, users))
+}
+
+/// The peer of direct chat `chat`, if the app does not know them yet: from the directory.
+pub(super) async fn peer_of(live: &Live, chat: &Chat) -> Vec<User> {
+    let ChatKind::Direct { peer } = &chat.kind else {
+        return vec![];
+    };
+    if live.shared.lock().is_ok_and(|sh| sh.names.contains_key(&peer.0)) {
+        return vec![];
+    }
+    let mut peer = vec![stand_in(peer.clone())];
+    fill_profiles(&live.web, &mut peer).await;
+    for u in &mut peer {
+        if !u.has_name() {
+            u.display_name = mostik_core::UNKNOWN_USER.into();
         }
     }
-    Some((chat, users))
+    peer
 }
 
 #[cfg(test)]

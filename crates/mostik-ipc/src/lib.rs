@@ -122,26 +122,33 @@ pub struct DirectoryHits {
 /// What Telemost says of the chat of a link: for `chat_by_link`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkAnswer {
-    /// The chat, as the user may see it without being in it.
+    /// The chat, one the user is in or may join from the link.
     Found(Box<LinkedChat>),
     /// No chat the user may see: gone, closed to them, or a link that names another chat.
     Unavailable,
     /// An answer Mostik does not read (an invite to a chat behind a join wall, an error it does not
-    /// know): the web client deals with it.
+    /// know, a chat the user is neither in nor may join): the web client deals with it.
     Elsewhere,
 }
 
-/// The chat a link names, as the user may see it without being in it ([`LinkAnswer::Found`]).
+/// The chat a link names ([`LinkAnswer::Found`]): one the user is in (and Mostik did not know
+/// of, such as a new direct chat), or one they may join.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedChat {
     /// Its name, kind (public or not as Telemost says), members and description.
     pub chat: Chat,
+    /// The user is in it already: it goes into the list as it is.
+    pub member: bool,
+    /// The people of the chat Mostik may not know: the peer of a direct chat the user is in.
+    pub users: Vec<User>,
     /// The user may join it from the link: a public chat they have the `join` right in, or by a
     /// link with its invite hash, any chat they have that right in.
     pub joinable: bool,
-    /// The invite hash of the link, Telemost's own for the chat: the chat is joined by it. Only
-    /// for a link by its invite hash.
+    /// Telemost's invite hash of the chat, the chat is joined by it: that of a public chat, or
+    /// for a link by its invite hash, the link's, which Telemost's matched.
     pub invite_hash: Option<String>,
+    /// The connection the chat was found over: it is joined over the same one or not at all.
+    pub connection: u64,
 }
 
 /// A chat's name, description, the user's role in it and its member count.

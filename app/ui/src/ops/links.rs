@@ -1,6 +1,7 @@
 //! Links: message links, and opening a link from a message in Mostik or in the browser.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -105,7 +106,14 @@ pub fn open_url(c: Ctx, url: String) {
                 if open_in_app(c, linked.chat.id.clone(), ts, reply) {
                     return;
                 }
-                if linked.joinable {
+                // In it, though Mostik did not know (a direct chat with no message yet, say): as
+                // after joining.
+                if linked.member {
+                    let id = add_linked(c, *linked);
+                    if !open_in_app(c, id.clone(), ts, reply) {
+                        open_chat(c, id);
+                    }
+                } else if linked.joinable {
                     c.join_link.set(Some(JoinOffer {
                         id,
                         linked: *linked,
@@ -114,7 +122,7 @@ pub fn open_url(c: Ctx, url: String) {
                         session,
                     }));
                 } else {
-                    c.notice.set(Some(tr().link_unavailable.into()));
+                    open_outside(c, url);
                 }
             }
             Ok(LinkAnswer::Unavailable) => c.notice.set(Some(tr().link_unavailable.into())),
@@ -143,7 +151,7 @@ pub fn join_offered(c: Ctx, offer: JoinOffer) {
     let left = super::threads::departures(&chat_id);
     let moves = super::calls::moves();
     spawn_local(async move {
-        let joined = bridge::join_linked(chat_id.clone(), linked.invite_hash).await;
+        let joined = bridge::join_linked(chat_id.clone(), linked.invite_hash, linked.connection).await;
         JOINING.set(None);
         c.join_link.update(|offer| {
             if offer.as_ref().is_some_and(|o| o.id == id) {
@@ -153,9 +161,11 @@ pub fn join_offered(c: Ctx, offer: JoinOffer) {
         // Signed out meanwhile, even if signed in again: the answer is of the session before.
         let ready = c.phase.with_untracked(|p| *p == Phase::Ready) && super::session::session() == session;
         match joined {
+            // Another connection by now: its snapshot says whether the user is in the chat.
+            Ok(None) => {}
             // Left again before the answer came (removed meanwhile): the answer is old.
-            Ok(_) if super::threads::departures(&chat_id) != left || !ready => {}
-            Ok(chat) => {
+            Ok(Some(_)) if super::threads::departures(&chat_id) != left || !ready => {}
+            Ok(Some(chat)) => {
                 let id = super::add_joined_channel(c.snap, c.kept, chat);
                 // Where the user is now, if they have gone elsewhere meanwhile, stays.
                 if super::calls::moves() == moves && !open_in_app(c, id.clone(), ts, reply) {
@@ -183,15 +193,48 @@ fn open_in_app(c: Ctx, chat: ChatId, ts: Option<Timestamp>, reply: Option<Timest
             // Not in the feed as far as Mostik knows: the history the jump brings may tell where.
             None => {
                 let again = chat.clone();
-                jump_or(c, chat, ts, None, move || match parent_of(c, &again, ts) {
-                    Some(parent) => jump_or(c, again.clone(), ts, Some(parent), not_found),
-                    None => not_found(),
-                })
+                let at = Rc::new(Cell::new(0));
+                let since = at.clone();
+                jump_or(c, chat, ts, None, move || {
+                    after_history(c, again.clone(), ts, since.get(), not_found)
+                });
+                // Where the jump has taken the user: a move from there drops what comes after.
+                at.set(super::calls::moves());
             }
         },
         (None, _) => open_chat(c, chat),
     }
     true
+}
+
+/// Message `ts` of chat `chat` is not in its feed, now that the history the jump to it brought
+/// (`at` moves ago) has come: a reply in a thread it tells of opens there, else `not_found`. Not
+/// if the user has moved on meanwhile (another thread, the "Files" tab, another message).
+fn after_history(c: Ctx, chat: ChatId, ts: Timestamp, at: u64, not_found: impl Fn() + Clone + 'static) {
+    if super::calls::moves() != at {
+        return;
+    }
+    match parent_of(c, &chat, ts) {
+        Some(parent) => jump_or(c, chat, ts, Some(parent), not_found),
+        None => not_found(),
+    }
+}
+
+/// Puts chat `linked`, which the user is in, into the list with the people Telemost named.
+fn add_linked(c: Ctx, linked: LinkedChat) -> ChatId {
+    let LinkedChat { chat, users, .. } = linked;
+    if let ChatKind::Direct { peer } = &chat.kind {
+        let peer = users
+            .iter()
+            .find(|u| &u.id == peer)
+            .cloned()
+            .unwrap_or_else(|| User::named(peer.clone(), ""));
+        return super::people::add_direct_chat(c, mostik_ipc::DirectChat { chat, peer });
+    }
+    c.snap.update(|s| {
+        s.learn_users(users);
+    });
+    super::add_joined_channel(c.snap, c.kept, chat)
 }
 
 /// [`thread_of_reply`] in what Mostik has now.
@@ -204,8 +247,9 @@ fn parent_of(c: Ctx, chat: &ChatId, ts: Timestamp) -> Option<Timestamp> {
 
 /// The parent of the thread that message `ts` of chat `chat` is a reply in, as far as Mostik knows
 /// without asking: the reply loaded, the last reply of a thread in the feed, or the last reply or
-/// a mention of a thread the user follows. A message of the feed with that time is itself what the
-/// link names, whatever the threads say. A reply linked to without its thread (the address of the
+/// a mention of a thread the user follows. A message of the feed with that time, or a followed
+/// thread's parent, is itself what the link names, whatever the threads say (a thread whose last
+/// reply's time Telemost did not give has its parent's). A reply linked to without its thread (the address of the
 /// web client, a link Mostik copied before the reply's time went into it) opens there.
 fn thread_of_reply(s: &Snapshot, threads: &[FollowedThread], chat: &ChatId, ts: Timestamp) -> Option<Timestamp> {
     let in_chat = || s.messages.iter().filter(move |m| &m.chat_id == chat);
@@ -216,9 +260,12 @@ fn thread_of_reply(s: &Snapshot, threads: &[FollowedThread], chat: &ChatId, ts: 
         .find(|m| m.thread_parent.is_none() && m.thread.as_ref().is_some_and(|t| t.last_reply_ts == ts))
         .map(|m| m.ts)
         .or_else(|| {
-            threads
-                .iter()
-                .find(|t| &t.parent.chat_id == chat && (t.last_ts == ts || t.personal_mentions.contains(&ts)))
+            let in_chat = || threads.iter().filter(|t| &t.parent.chat_id == chat);
+            if in_chat().any(|t| t.parent.ts == ts) {
+                return None;
+            }
+            in_chat()
+                .find(|t| t.last_ts == ts || t.personal_mentions.contains(&ts))
                 .map(|t| t.parent.ts)
         })
 }
@@ -289,7 +336,14 @@ mod tests {
             seen_seq: None,
             seen_ts: 0,
         };
-        let threads = [followed];
+        // A followed thread whose parent is not in the feed, its last reply's time unknown.
+        let parent_only = FollowedThread {
+            parent: message(60, None),
+            personal_mentions: Default::default(),
+            last_ts: 60,
+            ..followed.clone()
+        };
+        let threads = [followed, parent_only];
         let find = |ts| thread_of_reply(&s, &threads, &chat, ts);
         assert_eq!(find(12), Some(10), "loaded");
         assert_eq!(find(15), Some(10), "the last reply of a thread in the feed");
@@ -297,7 +351,27 @@ mod tests {
         assert_eq!(find(35), Some(30), "a mention in a followed thread");
         assert_eq!(find(20), None, "a feed message");
         assert_eq!(find(50), None, "a parent is itself, whatever its thread says");
+        assert_eq!(find(60), None, "a followed thread's parent is itself too");
         assert_eq!(find(99), None, "unknown");
         assert_eq!(thread_of_reply(&s, &threads, &ChatId("0/0/y".into()), 12), None);
+    }
+
+    /// What the history brought is looked at only while the user is where the jump took them: a
+    /// move meanwhile (another thread, the "Files" tab) drops it.
+    #[test]
+    fn a_move_while_the_history_comes_drops_the_link() {
+        let c = crate::ops::test_ctx();
+        let chat = ChatId("general".into());
+        let said = Rc::new(Cell::new(0));
+        let not_found = {
+            let said = said.clone();
+            move || said.set(said.get() + 1)
+        };
+        let at = super::super::calls::moves();
+        super::super::calls::moved_on();
+        after_history(c, chat.clone(), 99, at, not_found.clone());
+        assert_eq!(said.get(), 0);
+        after_history(c, chat, 99, super::super::calls::moves(), not_found);
+        assert_eq!(said.get(), 1);
     }
 }

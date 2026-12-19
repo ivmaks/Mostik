@@ -427,6 +427,8 @@ pub enum ChatLinkArgs {
 pub struct JoinLinkedArgs {
     pub chat_id: ChatId,
     pub invite_hash: Option<String>,
+    /// The connection the chat was found over ([`crate::LinkedChat::connection`]).
+    pub connection: u64,
 }
 
 /// Just a person: for `user_profile` and `open_dm`.
@@ -1080,7 +1082,9 @@ commands! {
     /// Joins the chat of a link the user asked to join: by its invite hash (`invite`), as the web
     /// client does, or else as a public chat (`activate_chat`). Another chat in the answer is an
     /// error.
-    JoinLinked = "join_linked", JoinLinkedArgs => Chat;
+    /// `None` when the connection is not the one the chat was found over any more: the next
+    /// snapshot says whether the user is in it.
+    JoinLinked = "join_linked", JoinLinkedArgs => Option<Chat>;
     RecommendedChats = "recommended_chats", () => Vec<Chat>;
     ChangeMembers = "change_members", MembersArgs => ();
     UpdateChat = "update_chat", UpdateChatArgs => crate::ChatDetails;

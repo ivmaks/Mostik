@@ -863,13 +863,22 @@ pub fn info_public(info: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the user has the right Telemost names `name` in a chat that came over HTTP, read as
-/// [`info_role`] reads the rights: such as `join`, which [`mostik_core::Right`] has no bit for.
+/// Whether the user has the right Telemost names `name` in a chat that came over HTTP, as the web
+/// client reads it: such as `join`, which [`mostik_core::Right`] has no bit for. The rights of the
+/// chat's `chat_member` when there is one (none without its `rights`), else its own `rights`.
 pub fn info_has_right(info: &Value, name: &str) -> bool {
-    info.get("chat_member")
-        .and_then(|m| m.get("rights")?.as_array())
-        .or_else(|| info.get("rights")?.as_array())
+    let rights = match info_member(info) {
+        Some(member) => member.get("rights"),
+        None => info.get("rights"),
+    };
+    rights
+        .and_then(Value::as_array)
         .is_some_and(|rights| rights.iter().any(|r| r == name))
+}
+
+/// The `chat_member` of a chat that came over HTTP: the user's membership, when they are in it.
+pub fn info_member(info: &Value) -> Option<&Value> {
+    info.get("chat_member").filter(|m| m.is_object())
 }
 
 /// A role with its rights by name, its version under `version`.
@@ -1891,8 +1900,11 @@ mod tests {
         assert!(info_has_right(&joinable, "join") && info_public(&joinable));
         let member = json!({"rights": ["join"], "chat_member": {"rights": ["read"], "version": 2}});
         assert!(!info_has_right(&member, "join"));
+        // A member's rights are its own, none without them, as in the web client.
         let no_rights = json!({"rights": ["join"], "chat_member": {"version": 2}});
-        assert!(info_has_right(&no_rights, "join"));
+        assert!(!info_has_right(&no_rights, "join"));
+        let not_member = json!({"rights": ["join"], "chat_member": null});
+        assert!(info_has_right(&not_member, "join") && info_member(&not_member).is_none());
         assert!(!info_has_right(&json!({}), "join"));
         assert!(info_public(&json!({"is_public": true})) && !info_public(&json!({})));
     }

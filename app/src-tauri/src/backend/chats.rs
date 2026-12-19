@@ -19,7 +19,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
-use super::{AppState, Live, fill_profiles, live, note_files, rpc, rpc_ok, service, web_error};
+use super::{AppState, Live, Shared, fill_profiles, live, note_files, rpc, rpc_ok, service, web_error};
 
 /// A person's profile for the "Profile" panel.
 #[tauri::command]
@@ -140,15 +140,31 @@ pub async fn chat_by_link(
     };
     let live = live(&state).await?;
     let reply = live.web.clone_light().rpc("get_chats_info", params).await;
-    linked_chat(reply, &live.me, &args)
+    let mut answer = linked_chat(reply, &live.me, &args)?;
+    if let LinkAnswer::Found(linked) = &mut answer {
+        linked.connection = connection_of(&live);
+        // A chat the user is in that Mostik did not know of goes into the list with its people.
+        if linked.member {
+            linked.users = super::events::peer_of(&live, &linked.chat).await;
+            note_chat(&live, &linked.chat);
+        }
+    }
+    Ok(answer)
+}
+
+/// The number of connection `live` (see [`Shared::connection`]).
+fn connection_of(live: &Live) -> u64 {
+    live.shared.lock().map_or(0, |sh| sh.connection)
 }
 
 /// The chat of a `get_chats_info` answer for link `asked` ([`chat_by_link`]), checked as the web
-/// client checks it: the chat of an ID is that chat, that of an invite hash has that hash. The
-/// user may join a public chat they have the `join` right in, and by its invite hash any chat
-/// they have it in: a closed group stays closed to a link by its ID. A refusal or no chat is
-/// [`LinkAnswer::Unavailable`]; for an invite, an answer Mostik does not read (a join wall, a
-/// refusal it does not know) is [`LinkAnswer::Elsewhere`]. Only a failure to ask is an error.
+/// client checks it: the chat of an ID is that chat, that of an invite hash has that hash. A chat
+/// with the user's `chat_member` (and no `join` right) is one they are in. The user may join a
+/// public chat they have the `join` right in, by Telemost's invite hash of it, as the web client's
+/// "Join" does; by a link with its invite hash, any chat they have it in: a closed group stays
+/// closed to a link by its ID. A refusal or no chat is [`LinkAnswer::Unavailable`]. An answer
+/// Mostik does not read (a join wall, a refusal of an invite it does not know, a chat the user is
+/// neither in nor may join) is [`LinkAnswer::Elsewhere`]. Only a failure to ask is an error.
 fn linked_chat(reply: Result<Value, WebError>, me: &UserId, asked: &ChatLinkArgs) -> Result<LinkAnswer, String> {
     let invite = match asked {
         ChatLinkArgs::InviteHash(hash) => Some(hash),
@@ -190,10 +206,23 @@ fn linked_chat(reply: Result<Value, WebError>, me: &UserId, asked: &ChatLinkArgs
         return Ok(LinkAnswer::Unavailable);
     }
     let may_join = convert::info_has_right(info, "join");
+    let member = convert::info_member(info).is_some() && !may_join;
+    let joinable = !member && may_join && (invite.is_some() || convert::info_public(info));
+    if !member && !joinable {
+        return Ok(LinkAnswer::Elsewhere);
+    }
+    // The link's own, or Telemost's of a public chat.
+    let invite_hash = match invite {
+        Some(asked) => Some(asked.clone()),
+        None => hash.filter(|h| joinable && !h.is_empty()).map(str::to_owned),
+    };
     Ok(LinkAnswer::Found(Box::new(LinkedChat {
-        joinable: may_join && (invite.is_some() || convert::info_public(info)),
-        invite_hash: invite.cloned(),
         chat,
+        member,
+        users: vec![],
+        joinable,
+        invite_hash,
+        connection: 0,
     })))
 }
 
@@ -911,9 +940,8 @@ pub async fn join_chat(
 
 /// Joins the chat of a link the user asked to join ([`chat_by_link`]): by its invite hash
 /// (`invite`), as the web client does and as Telemost lets a non-member in, or else
-/// (`activate_chat`) as a public chat. Another chat in the answer is an error, as in the web
-/// client. A chat the user has left again before the answer came is not recorded: what the answer
-/// says of it is old.
+/// (`activate_chat`) as a public chat. Only over the connection the chat was found over, which is
+/// still the one when the answer comes ([`joined_answer`]).
 #[tauri::command]
 pub async fn join_linked(
     state: tauri::State<'_, AppState>,
@@ -922,18 +950,49 @@ pub async fn join_linked(
     let JoinLinkedArgs {
         chat_id: ChatId(chat_id),
         invite_hash,
+        connection,
     } = args;
     let live = live(&state).await?;
+    // Another connection, maybe of another account: the offer was of the one before.
+    if connection_of(&live) != connection {
+        return Ok(None);
+    }
     let left = live.shared.lock().map(|sh| sh.departures(&chat_id)).unwrap_or(0);
     let v = match invite_hash {
         Some(hash) => rpc(&live, "invite", json!({ "invite": hash })).await?,
         None => rpc(&live, "activate_chat", json!({ "chat_id": chat_id })).await?,
     };
-    let chat = joined_chat(&v, &live.me, &chat_id).ok_or_else(|| "Telemost did not return the chat".to_owned())?;
-    if let Ok(mut sh) = live.shared.lock() {
-        sh.note_joined(&chat, mostik_core::notification_title(&chat, None), left);
+    let now = live_now(&state).await.map(|l| connection_of(&l));
+    let Ok(mut sh) = live.shared.lock() else {
+        return Ok(None);
+    };
+    joined_answer(&v, &live.me, &chat_id, connection, now, &mut sh, left)
+}
+
+/// The connection the backend works over now, if any.
+async fn live_now(state: &AppState) -> Option<Arc<Live>> {
+    state.live.lock().await.clone()
+}
+
+/// What answer `v` to joining chat `expected` over connection `asked` means, now that the
+/// connection is `now`: the chat, noted in `sh`, if it is still the connection and the user has
+/// not left the chat since they asked (`left` times by then). Another connection gives its own
+/// snapshot, which says whether the user is in the chat, and a chat left again is old: `None`.
+fn joined_answer(
+    v: &Value,
+    me: &UserId,
+    expected: &str,
+    asked: u64,
+    now: Option<u64>,
+    sh: &mut Shared,
+    left: u64,
+) -> Result<Option<Chat>, String> {
+    let chat = joined_chat(v, me, expected).ok_or_else(|| "Telemost did not return the chat".to_owned())?;
+    if now != Some(asked) || sh.connection != asked {
+        return Ok(None);
     }
-    Ok(chat)
+    let title = mostik_core::notification_title(&chat, None);
+    Ok(sh.note_joined(&chat, title, left).then_some(chat))
 }
 
 /// Chat `expected` of an `invite` or `activate_chat` answer: the web client reads that of `invite`
@@ -947,6 +1006,29 @@ fn joined_chat(v: &Value, me: &UserId, expected: &str) -> Option<Chat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A join answered over another connection than the one the chat was found over, or of a chat
+    /// left again meanwhile, adds nothing: the new connection's snapshot says what there is.
+    #[test]
+    fn a_join_applies_only_over_its_connection() {
+        let me = UserId("me".into());
+        let v = json!({"status": "ok", "data": {"chat": {"chat_id": "0/0/x", "name": "dev", "public": true}}});
+        let mut sh = Shared {
+            connection: 7,
+            ..Shared::default()
+        };
+        assert_eq!(joined_answer(&v, &me, "0/0/x", 7, Some(8), &mut sh, 0), Ok(None));
+        assert_eq!(joined_answer(&v, &me, "0/0/x", 7, None, &mut sh, 0), Ok(None));
+        assert!(!sh.titles.contains_key("0/0/x"));
+        sh.forget_chat("0/0/x");
+        assert_eq!(joined_answer(&v, &me, "0/0/x", 7, Some(7), &mut sh, 0), Ok(None));
+        let joined = joined_answer(&v, &me, "0/0/x", 7, Some(7), &mut sh, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined.id.0, "0/0/x");
+        assert!(sh.titles.contains_key("0/0/x"));
+        assert!(joined_answer(&v, &me, "0/0/y", 7, Some(7), &mut sh, 1).is_err());
+    }
 
     /// The chat of an `invite` or `activate_chat` answer, wherever it comes: in the data, or under
     /// `chat`. Another chat than the one joined is none.
@@ -981,32 +1063,56 @@ mod tests {
             other => panic!("{other:?}"),
         };
 
-        let open = json!({"chat_id": "0/0/x", "name": "dev", "public": true, "rights": ["join", "read"]});
+        // A public chat, by its ID or alias: joined by Telemost's hash of it, as the web client does.
+        let open = json!({"chat_id": "0/0/x", "name": "dev", "public": true, "invite_hash": "pub",
+            "rights": ["join", "read"]});
         let linked = found(linked_chat(answer(&open), &me, &by_id("0/0/x")).unwrap());
         assert_eq!(linked.chat.kind, ChatKind::Group { public: true });
-        assert_eq!((linked.joinable, linked.invite_hash), (true, None));
+        assert_eq!((linked.member, linked.joinable), (false, true));
+        assert_eq!(linked.invite_hash.as_deref(), Some("pub"));
         let alias = ChatLinkArgs::Alias("dev".into());
-        assert!(found(linked_chat(answer(&open), &me, &alias).unwrap()).joinable);
+        let linked = found(linked_chat(answer(&open), &me, &alias).unwrap());
+        assert_eq!((linked.joinable, linked.invite_hash.as_deref()), (true, Some("pub")));
+        // Without a hash Telemost gave, by `activate_chat`.
+        let unhashed = json!({"chat_id": "0/0/x", "name": "dev", "public": true, "rights": ["join"]});
+        let linked = found(linked_chat(answer(&unhashed), &me, &by_id("0/0/x")).unwrap());
+        assert_eq!((linked.joinable, linked.invite_hash), (true, None));
         // An ID link answered with another chat names none.
         assert_eq!(
             linked_chat(answer(&open), &me, &by_id("0/0/y")),
             Ok(LinkAnswer::Unavailable)
         );
 
-        // A public channel by its right, from the `chat_member` first.
+        // The rights of the user's `chat_member` count, none without them: a member's chat.
         let channel = json!({"chat_id": "1/0/z", "name": "news", "public": true, "rights": ["join"],
             "chat_member": {"rights": ["read"], "version": 1}});
-        assert!(!found(linked_chat(answer(&channel), &me, &by_id("1/0/z")).unwrap()).joinable);
-        let channel = json!({"chat_id": "1/0/z", "name": "news", "public": true, "rights": ["join"]});
-        assert!(found(linked_chat(answer(&channel), &me, &by_id("1/0/z")).unwrap()).joinable);
+        let linked = found(linked_chat(answer(&channel), &me, &by_id("1/0/z")).unwrap());
+        assert_eq!(
+            (linked.member, linked.joinable, linked.invite_hash),
+            (true, false, None)
+        );
+        let bare = json!({"chat_id": "1/0/z", "name": "news", "public": true, "rights": ["join"],
+            "chat_member": {"version": 1}});
+        assert!(found(linked_chat(answer(&bare), &me, &by_id("1/0/z")).unwrap()).member);
+        let channel = json!({"chat_id": "1/0/z", "name": "news", "public": true, "rights": ["join"],
+            "chat_member": null});
+        let linked = found(linked_chat(answer(&channel), &me, &by_id("1/0/z")).unwrap());
+        assert_eq!((linked.member, linked.joinable), (false, true));
+        // A direct chat the user is in, which Mostik did not know of.
+        let direct = json!({"chat_id": "me_peer", "chat_member": {"rights": ["read", "write"], "version": 1}});
+        let linked = found(linked_chat(answer(&direct), &me, &by_id("me_peer")).unwrap());
+        assert!(linked.member && !linked.joinable);
 
-        // A closed group: not by its ID, though Telemost shows its hash; by its invite, joined by it.
+        // A closed group: not by its ID, though Telemost shows its hash (the web client shows
+        // what there is); by its invite, joined by it.
         let closed =
             json!({"chat_id": "0/0/y", "name": "team", "public": false, "invite_hash": "h1", "rights": ["join"]});
-        let linked = found(linked_chat(answer(&closed), &me, &by_id("0/0/y")).unwrap());
-        assert_eq!(linked.chat.kind, ChatKind::Group { public: false });
-        assert_eq!((linked.joinable, linked.invite_hash), (false, None));
+        assert_eq!(
+            linked_chat(answer(&closed), &me, &by_id("0/0/y")),
+            Ok(LinkAnswer::Elsewhere)
+        );
         let linked = found(linked_chat(answer(&closed), &me, &by_hash("h1")).unwrap());
+        assert_eq!(linked.chat.kind, ChatKind::Group { public: false });
         assert_eq!((linked.joinable, linked.invite_hash.as_deref()), (true, Some("h1")));
         // An answer with another hash, or none, is refused.
         assert_eq!(
@@ -1017,6 +1123,12 @@ mod tests {
         assert_eq!(
             linked_chat(answer(&no_hash), &me, &by_hash("h1")),
             Ok(LinkAnswer::Unavailable)
+        );
+        // Neither in it nor allowed to join: the web client shows what there is.
+        let shut = json!({"chat_id": "0/0/x", "name": "dev", "public": true, "rights": []});
+        assert_eq!(
+            linked_chat(answer(&shut), &me, &by_id("0/0/x")),
+            Ok(LinkAnswer::Elsewhere)
         );
 
         // A join wall, or a refusal, of an invite: the web client shows them.
