@@ -362,16 +362,54 @@ fn own_clearing(when: ClearAfter, ahead: Option<Timestamp>) -> Option<Clearing> 
     }
 }
 
+/// Whether a suggestion or "Recent" waits for the pause to end: one whose date is to be chosen
+/// ([`own_clearing`]), while the date and time cannot be.
+fn waits_for_pause(paused: bool, when: ClearAfter, ahead: Option<Timestamp>) -> bool {
+    paused && own_clearing(when, ahead).is_none()
+}
+
+/// What the dialog does once Telemost has answered for the status it saved: once applied, "Recent"
+/// gets `entry` ([`save_recent`]) and the dialog closes; one a later change took the place of stays
+/// with what the user wrote; one refused stays with why.
+#[derive(Debug, PartialEq)]
+enum Saved {
+    Close,
+    Stay,
+    Refused(String),
+}
+
+fn saved(result: Result<bool, String>, entry: Option<RecentStatus>, keeps: bool) -> Saved {
+    match result {
+        Ok(true) => {
+            if let Some(entry) = entry {
+                save_recent(entry, keeps);
+            }
+            Saved::Close
+        }
+        Ok(false) => Saved::Stay,
+        Err(why) => Saved::Refused(why),
+    }
+}
+
 /// The end saying when the status clears that its text came with from Telemost, with no record of
-/// it here ([`time::told_until`]): it goes when the deadline changes ([`without_told_end`]). Only
-/// while the text is that one edited: one from "Recent" or a suggestion, a cleared field, a text
-/// typed over whole or one that no longer ends so is the user's own.
+/// it here ([`time::told_until`]), as Mostik anywhere writes it for the status's own deadline: it
+/// goes, and the status saved gets one of its own ([`without_told_end`]). Any other end, one for
+/// another time included, may be the user's and stays. Only while the text is that one edited: one
+/// from "Recent" or a suggestion, a cleared field, a text typed over whole or one that no longer
+/// ends so is the user's own.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ToldEnd(Option<String>);
 
 impl ToldEnd {
-    fn of(text: &str, as_told: bool) -> Self {
-        Self(as_told.then(|| time::told_until(text).map(str::to_owned)).flatten())
+    /// For `text` as Telemost has it (`as_told`), whose own deadline Mostik would tell as any of
+    /// `own` ([`time::status_until_any`]).
+    fn of(text: &str, as_told: bool, own: &[String]) -> Self {
+        let told = time::told_until(text).filter(|end| {
+            // Mostik puts the end after a space, unless the text is only the end.
+            let spaced = end.starts_with(' ') || end.len() == text.trim_end().len();
+            spaced && own.iter().any(|words| end.trim_start() == format!("({words})"))
+        });
+        Self(told.filter(|_| as_told).map(str::to_owned))
     }
 
     fn end(&self) -> Option<&str> {
@@ -429,13 +467,6 @@ fn keeps_recent_choice(paused: bool, chosen: bool, changed: bool, when: Clearing
     !chosen && (paused || (!changed && matches!(when, Clearing::At(_))))
 }
 
-/// Whether an end saying when the status clears that its text came with from Telemost
-/// ([`ToldEnd`]) goes, to be told anew: when the status had a deadline (`at0`), or gets one. A status
-/// with no deadline keeps its text as it is.
-fn strips_told_end(at0: Option<Timestamp>, when: Clearing) -> bool {
-    at0.is_some() || when != Clearing::After(ClearAfter::Never)
-}
-
 /// A deadline kept as it is keeps the choice "Recent" has for the same status: "1 hour" stays
 /// "1 hour", not the moment that is left of it.
 fn keep_known_clearing(list: &[RecentStatus], entry: &mut RecentStatus) {
@@ -472,7 +503,8 @@ pub(super) fn StatusDialog() -> impl IntoView {
         until: at0,
         as_told,
     } = opened.unwrap_or_default();
-    let told = RwSignal::new(ToldEnd::of(&text0, as_told));
+    let own_words = at0.map(time::status_until_any).unwrap_or_default();
+    let told = RwSignal::new(ToldEnd::of(&text0, as_told, &own_words));
     let emoji0 = current.as_ref().map(|s| s.emoji.clone()).unwrap_or_default();
     let emoji = RwSignal::new(emoji0.clone());
     let text = RwSignal::new(text0.clone());
@@ -556,13 +588,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
             let when = clear.get_untracked();
             // The end told elsewhere goes, and the status gets one of its own: one end, and the
             // record and "Recent" have the text without it.
-            let body = told.with_untracked(|told| {
-                without_told_end(
-                    &t,
-                    told.end().filter(|_| strips_told_end(at0, when)),
-                    e.trim().is_empty(),
-                )
-            });
+            let body = told.with_untracked(|told| without_told_end(&t, told.end(), e.trim().is_empty()));
             let status = (!e.trim().is_empty() || !t.trim().is_empty()).then(|| CustomStatus {
                 emoji: e.trim().to_owned(),
                 text: body.to_owned(),
@@ -607,20 +633,11 @@ pub(super) fn StatusDialog() -> impl IntoView {
             ops::set_status_then(c, change, now, move |result| {
                 // The dialog may have been closed meanwhile.
                 sending.try_set(false);
-                match result {
-                    Ok(true) => {
-                        if let Some(entry) = entry {
-                            save_recent(entry, keeps);
-                        }
-                        // Not another dialog opened meanwhile.
-                        if is_current(instance) {
-                            close();
-                        }
-                    }
-                    // A change asked for later took its place before it went: the dialog stays with
-                    // what the user wrote.
-                    Ok(false) => {}
-                    Err(why) => {
+                match saved(result, entry, keeps) {
+                    // Not another dialog opened meanwhile.
+                    Saved::Close if is_current(instance) => close(),
+                    Saved::Close | Saved::Stay => {}
+                    Saved::Refused(why) => {
                         if let Some(Some(why)) = refused.try_set(Some(why)) {
                             ops::report(c, why);
                         }
@@ -699,10 +716,16 @@ pub(super) fn StatusDialog() -> impl IntoView {
                             (when, None) => Some(when.short_label().to_owned()),
                         };
                         view! {
-                            <button class="status-preset" disabled=move || sending.get() on:click=move |_| {
+                            <button class="status-preset"
+                                disabled=move || sending.get() || waits_for_pause(paused.get(), when, ahead.filter(|&u| u > now()))
+                                on:click=move |_| {
+                                let ahead = ahead.filter(|&u| u > ops::now_mcs());
+                                if waits_for_pause(paused.get_untracked(), when, ahead) {
+                                    return;
+                                }
                                 emoji.set(e.clone());
                                 replace_text(t.clone());
-                                choose_own(own_clearing(when, ahead.filter(|&u| u > ops::now_mcs())));
+                                choose_own(own_clearing(when, ahead));
                             }>
                                 <span class="preset-emoji">{shown_e}</span><span>{shown_t}</span>
                                 {shown_when.map(|w| view! { <span class="preset-clear">{format!("· {w}")}</span> })}
@@ -714,7 +737,11 @@ pub(super) fn StatusDialog() -> impl IntoView {
             <div class="field-label">{tr().for_your_org}</div>
             <div class="status-presets">
                 {tr().status_presets.into_iter().zip(PRESET_CLEARS).map(|((e, t), when)| view! {
-                    <button class="status-preset" disabled=move || sending.get() on:click=move |_| {
+                    <button class="status-preset" disabled=move || sending.get() || waits_for_pause(paused.get(), when, None)
+                        on:click=move |_| {
+                        if waits_for_pause(paused.get_untracked(), when, None) {
+                            return;
+                        }
                         emoji.set(e.to_owned());
                         replace_text(t.to_owned());
                         choose_own(own_clearing(when, None));
@@ -962,9 +989,10 @@ mod tests {
     /// edited: not after "Recent", a suggestion, clearing the field or typing it away.
     #[test]
     fn an_end_told_elsewhere_stays_with_the_text_it_came_with() {
-        let opened = ToldEnd::of("Обед (до 15:30)", true);
+        let own = half_past_three();
+        let opened = ToldEnd::of("Обед (до 15:30)", true, &own);
         assert_eq!(opened.end(), Some(" (до 15:30)"));
-        assert_eq!(ToldEnd::of("Обед (до 15:30)", false).end(), None);
+        assert_eq!(ToldEnd::of("Обед (до 15:30)", false, &own).end(), None);
         let mut edited = opened.clone();
         edited.typed("Обед поздний (до 15:30)");
         assert_eq!(
@@ -1100,9 +1128,8 @@ mod tests {
         let current = own_status(&mut s).clone().unwrap();
         let opened = ops::opened(&current, ops::sent_status().as_ref(), false, at(14, 0)).unwrap();
         assert!(opened.as_told);
-        let told = ToldEnd::of(&opened.text, opened.as_told);
+        let told = ToldEnd::of(&opened.text, opened.as_told, &half_past_three());
         let when = Clearing::At(at(15, 30));
-        assert!(strips_told_end(opened.until, when));
         let text = without_told_end(&opened.text, told.end(), false);
         assert_eq!(text, body);
         let now = at(14, 0);
@@ -1134,52 +1161,117 @@ mod tests {
         );
         let sent = sent.unwrap();
         assert_eq!(sent.text, format!("{body} (до {})", at(17, 0) / MINUTE));
-        // A status with no deadline keeps its text as it is.
-        assert!(!strips_told_end(None, Clearing::After(ClearAfter::Never)));
     }
 
-    /// "Сохранить", the window closed and "Away" before the answer: "Away" waits, and goes reckoned
-    /// from what the save left, with the new text; "Recent" has it.
+    /// What Mostik anywhere writes for a status until 15:30 today, 19 Dec 2026.
+    fn half_past_three() -> Vec<String> {
+        let today = (2026, 11, 19);
+        time::status_until_forms(today, (today, (15, 30)), today)
+    }
+
+    /// Only an end Mostik would write for the status's own deadline goes: "Приём заявок (до 15:30)"
+    /// until the end of the day keeps its text when only the emoji changes; "until 3:30 PM" for 15:30
+    /// goes; brackets right after the text are the user's; a status with no deadline has none.
     #[test]
-    fn away_asked_while_a_status_is_on_its_way_keeps_the_new_text() {
+    fn only_an_end_for_the_own_deadline_is_told_anew() {
+        let today = (2026, 11, 19);
+        let end_of_day = time::status_until_forms(today, ((2026, 11, 20), (0, 0)), today);
+        assert!(end_of_day.contains(&"до конца дня".to_owned()));
+        let own = ToldEnd::of("Приём заявок (до 15:30)", true, &end_of_day);
+        assert_eq!(own.end(), None);
+        assert_eq!(
+            without_told_end("Приём заявок (до 15:30)", own.end(), false),
+            "Приём заявок (до 15:30)"
+        );
+        let other_clock = ToldEnd::of("Обед (until 3:30 PM)", true, &half_past_three());
+        assert_eq!(
+            without_told_end("Обед (until 3:30 PM)", other_clock.end(), false),
+            "Обед"
+        );
+        assert_eq!(ToldEnd::of("Обед(до 15:30)", true, &half_past_three()).end(), None);
+        assert_eq!(
+            ToldEnd::of("(до 15:30)", true, &half_past_three()).end(),
+            Some("(до 15:30)")
+        );
+        assert_eq!(ToldEnd::of("Обед (до 15:30)", true, &[]).end(), None);
+    }
+
+    type Asked = (ops::StatusChange, Box<dyn FnOnce(Result<bool, String>)>);
+
+    /// "Away" on its way, then "В дороге" saved with the window closed, then a pause, all before the
+    /// first answer: they go in that order, each reckoned from what the one before left. The save is
+    /// not lost to the pause: Telemost gets "В дороге" with the pause, and the dialog's answer puts it
+    /// into "Recent".
+    #[test]
+    fn a_save_waiting_between_other_changes_is_not_lost() {
         crate::storage::remove(RECENT_KEY);
         let mut s = mostik_core::mock::demo(0);
         s.paused = None;
         *own_status(&mut s) = None;
-        let mut queue = ops::StatusQueue::new();
-        let lunch = CustomStatus {
-            text: "Обед".into(),
+        let same = |a: &Asked, b: &Asked| ops::same_kind(&a.0, &b.0);
+        let mut queue: ops::StatusQueue<Asked> = ops::StatusQueue::new();
+        let away: Asked = (
+            ops::StatusChange::Availability(Availability::Away, None),
+            Box::new(|_| {}),
+        );
+        let (away, away_done) = queue.ask(away, same).ok().unwrap();
+        let on_its_way = ops::prepare(&s, away, at(15, 0));
+        let road = CustomStatus {
+            text: "В дороге".into(),
             ..on_the_road(None)
         };
-        let save = queue
-            .ask(ops::StatusChange::Custom(Some(lunch.clone()), None))
-            .ok()
-            .unwrap();
-        let on_its_way = ops::prepare(&s, save, at(15, 0));
-        assert!(
-            queue
-                .ask(ops::StatusChange::Availability(Availability::Away, None))
-                .is_err()
+        let entry = RecentStatus {
+            emoji: road.emoji.clone(),
+            text: road.text.clone(),
+            clear: ClearAfter::Never,
+            until: None,
+        };
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let told = answer.clone();
+        let save: Asked = (
+            ops::StatusChange::Custom(Some(road), None),
+            Box::new(move |result| *told.borrow_mut() = Some(saved(result, Some(entry), false))),
         );
+        assert!(matches!(queue.ask(save, same), Err(None)));
+        let pause: Asked = (
+            ops::StatusChange::Availability(Availability::DoNotDisturb, Some(3600)),
+            Box::new(|_| {}),
+        );
+        assert!(matches!(queue.ask(pause, same), Err(None)));
         ops::confirm(&mut s, on_its_way);
-        // What the dialog does once Telemost has it.
-        save_recent(
-            RecentStatus {
-                emoji: lunch.emoji.clone(),
-                text: lunch.text.clone(),
-                clear: ClearAfter::Never,
-                until: None,
-            },
-            false,
-        );
-        let away = queue.answered().unwrap();
-        let (availability, status, _) = ops::send_now(&mut s, away, at(15, 0));
+        away_done(Ok(true));
+        let (save, save_done) = queue.answered().unwrap();
+        let on_its_way = ops::prepare(&s, save, at(15, 1));
+        ops::confirm(&mut s, on_its_way);
+        save_done(Ok(true));
+        assert_eq!(*answer.borrow(), Some(Saved::Close));
+        let (pause, pause_done) = queue.answered().unwrap();
+        let (availability, wire, _) = ops::send_now(&mut s, pause, at(15, 2));
+        pause_done(Ok(true));
         assert_eq!(
-            (availability, status.map(|st| st.text)),
-            (Availability::Away, Some("Обед".into()))
+            (availability, wire.map(|st| st.text)),
+            (Availability::DoNotDisturb, Some("В дороге".into()))
         );
         assert!(queue.answered().is_none());
-        assert_eq!(recent_statuses()[0].text, "Обед");
+        assert_eq!(recent_statuses()[0].text, "В дороге");
+        // Refused, the dialog stays with why; "Recent" stays as it was.
+        assert_eq!(
+            saved(Err("нет".into()), Some(status("Другой", 0)), false),
+            Saved::Refused("нет".into())
+        );
+        assert_eq!(recent_statuses()[0].text, "В дороге");
+    }
+
+    /// During a pause a suggestion or "Recent" whose date is to be chosen waits for its end, so it
+    /// cannot leave the deadline of the one picked before; those with a deadline of their own, or a
+    /// date still to come, can be picked.
+    #[test]
+    fn a_choice_that_needs_a_date_waits_for_the_pause() {
+        assert!(waits_for_pause(true, ClearAfter::Date, None));
+        assert!(!waits_for_pause(false, ClearAfter::Date, None));
+        assert!(!waits_for_pause(true, ClearAfter::Date, Some(at(17, 0))));
+        assert!(!waits_for_pause(true, ClearAfter::Min30, None));
+        assert!(!waits_for_pause(true, ClearAfter::Never, None));
     }
 
     /// A late answer closes only the dialog it was sent from, not one opened after it.

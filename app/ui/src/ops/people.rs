@@ -744,9 +744,10 @@ fn keep_sent(record: Option<SentStatus>) {
     SENT.set(Some(record));
 }
 
-/// Even a fraction of a second left must not turn a timed status into an indefinite one.
+/// Even a fraction of a second left must not turn a timed status into an indefinite one, nor a
+/// deadline that came while the change waited.
 fn remaining(until: Timestamp, now: Timestamp) -> u64 {
-    (until - now).div_ceil(1_000_000)
+    until.saturating_sub(now).div_ceil(1_000_000).max(1)
 }
 
 /// How long a status text may be, with the end saying when it clears, as the status field allows.
@@ -826,50 +827,68 @@ fn outgoing(
 }
 
 /// Status changes go one at a time, in the order asked for: the next one is reckoned and goes once
-/// Telemost has answered the one on its way, from what that left. Of those waiting only the last
-/// asked for goes.
+/// Telemost has answered the one before, from what that left. A change waiting last gives its place
+/// only to one of the same kind ([`same_kind`]).
 pub(crate) struct StatusQueue<T> {
     busy: bool,
-    waiting: Option<T>,
+    waiting: std::collections::VecDeque<T>,
 }
 
 impl<T> StatusQueue<T> {
     pub(crate) const fn new() -> Self {
         Self {
             busy: false,
-            waiting: None,
+            waiting: std::collections::VecDeque::new(),
         }
     }
 
-    /// `item` is asked for: `Ok` to go now, or, while one is on its way, `Err` with the one waiting it
-    /// takes the place of.
-    pub(crate) fn ask(&mut self, item: T) -> Result<T, Option<T>> {
-        if self.busy {
-            return Err(self.waiting.replace(item));
+    /// `item` is asked for: `Ok` to go now, or, while one is on its way, `Err` with the one waiting
+    /// last that it takes the place of, if `same` as it.
+    pub(crate) fn ask(&mut self, item: T, same: impl Fn(&T, &T) -> bool) -> Result<T, Option<T>> {
+        if !self.busy {
+            self.busy = true;
+            return Ok(item);
         }
-        self.busy = true;
-        Ok(item)
+        if let Some(last) = self.waiting.back_mut()
+            && same(last, &item)
+        {
+            return Err(Some(std::mem::replace(last, item)));
+        }
+        self.waiting.push_back(item);
+        Err(None)
     }
 
     /// The one on its way is answered: the next to go, if one waits.
     pub(crate) fn answered(&mut self) -> Option<T> {
-        let next = self.waiting.take();
+        let next = self.waiting.pop_front();
         self.busy = next.is_some();
         next
     }
+}
+
+/// Whether `later` may take the place of `earlier` waiting: availability of availability, a pause
+/// of a pause. A status of the dialog never gives its place, nor takes another's.
+pub(crate) fn same_kind(earlier: &StatusChange, later: &StatusChange) -> bool {
+    let kind = |change: &StatusChange| match change {
+        StatusChange::Availability(Availability::DoNotDisturb, _) => Some(true),
+        StatusChange::Availability(..) => Some(false),
+        StatusChange::Custom(..) | StatusChange::Chosen(..) => None,
+    };
+    kind(earlier).is_some() && kind(earlier) == kind(later)
 }
 
 /// What is told of a status change: applied, not sent (another took its place), or the error.
 type Done = Box<dyn FnOnce(Result<bool, String>)>;
 
 thread_local! {
-    static STATUS_QUEUE: std::cell::RefCell<StatusQueue<(StatusChange, Done)>> =
+    static STATUS_QUEUE: std::cell::RefCell<StatusQueue<(StatusChange, Timestamp, Done)>> =
         const { std::cell::RefCell::new(StatusQueue::new()) };
 }
 
 /// [`set_status`] as counted at `now`, then `done` with Telemost's answer: `true` once applied,
-/// `false` when a change asked for later took its place before it went, or the error in the words of
-/// the interface. One waiting for another goes when that is answered.
+/// `false` when a change of the same kind asked for later took its place before it went, or the error
+/// in the words of the interface. One asked for while another is on its way goes after it, its
+/// deadline still counted from `now`.
 pub fn set_status_then(
     c: Ctx,
     change: StatusChange,
@@ -880,17 +899,18 @@ pub fn set_status_then(
     if !c.live {
         return send_change(c, change, now, done);
     }
-    match STATUS_QUEUE.with_borrow_mut(|q| q.ask((change, done))) {
-        Ok((change, done)) => send_change(c, change, now, done),
+    match STATUS_QUEUE.with_borrow_mut(|q| q.ask((change, now, done), |a, b| same_kind(&a.0, &b.0))) {
+        Ok((change, now, done)) => send_change(c, change, now, done),
         Err(replaced) => {
-            if let Some((_, done)) = replaced {
+            if let Some((_, _, done)) = replaced {
                 done(Ok(false));
             }
         }
     }
 }
 
-/// Sends `change`, reckoned at `now` from what the snapshot has, then the one waiting.
+/// Sends `change`, reckoned at `now`, when it was asked for, from what the snapshot has; then the one
+/// waiting. The time left is counted when it goes.
 fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
     let (me, out) = c.snap.with_untracked(|s| {
         let sent = sent_status();
@@ -905,7 +925,7 @@ fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
         until,
         record,
     } = out;
-    let duration = until.map(|t| remaining(t, now));
+    let duration = until.map(|t| remaining(t, now_mcs()));
     let (emoji, text) = status
         .clone()
         .map_or((String::new(), String::new()), |s| (s.emoji, s.text));
@@ -946,8 +966,8 @@ fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
             Err(e) => Err(format!("{}: {}", tr().err_status, super::in_own_words(&e.to_string()))),
         };
         done(result);
-        if let Some((change, done)) = STATUS_QUEUE.with_borrow_mut(StatusQueue::answered) {
-            send_change(c, change, now_mcs(), done);
+        if let Some((change, now, done)) = STATUS_QUEUE.with_borrow_mut(StatusQueue::answered) {
+            send_change(c, change, now, done);
         }
     });
 }
@@ -1614,19 +1634,33 @@ mod tests {
         );
     }
 
-    /// One change at a time: a second waits for the answer to the first, a third takes the second's
-    /// place, and the queue is idle once the last is answered.
+    /// One change at a time, in the order asked for: a waiting one gives its place only to one of
+    /// the same kind asked for right after it; the queue is idle once the last is answered.
     #[test]
-    fn status_changes_go_one_at_a_time_the_last_asked_for() {
+    fn status_changes_go_one_at_a_time_in_order() {
         let mut q = StatusQueue::new();
-        assert_eq!(q.ask(1), Ok(1));
-        assert_eq!(q.ask(2), Err(None));
-        assert_eq!(q.ask(3), Err(Some(2)));
-        assert_eq!(q.answered(), Some(3));
-        assert_eq!(q.ask(4), Err(None));
-        assert_eq!(q.answered(), Some(4));
+        let same = |a: &(char, u8), b: &(char, u8)| a.0 == b.0;
+        assert_eq!(q.ask(('a', 1), same), Ok(('a', 1)));
+        assert_eq!(q.ask(('c', 2), same), Err(None));
+        assert_eq!(q.ask(('a', 3), same), Err(None));
+        assert_eq!(q.ask(('a', 4), same), Err(Some(('a', 3))));
+        assert_eq!(q.answered(), Some(('c', 2)));
+        assert_eq!(q.answered(), Some(('a', 4)));
         assert_eq!(q.answered(), None);
-        assert_eq!(q.ask(5), Ok(5));
+        assert_eq!(q.ask(('c', 5), same), Ok(('c', 5)));
+        let away = || StatusChange::Availability(Availability::Away, None);
+        let pause = || StatusChange::Availability(Availability::DoNotDisturb, Some(60));
+        let custom = || StatusChange::Custom(None, None);
+        assert!(same_kind(
+            &away(),
+            &StatusChange::Availability(Availability::Default, None)
+        ));
+        assert!(same_kind(&pause(), &pause()));
+        assert!(!same_kind(&away(), &pause()));
+        assert!(!same_kind(&custom(), &custom()));
+        assert!(!same_kind(&custom(), &away()));
+        assert!(!same_kind(&away(), &StatusChange::Chosen(None, None)));
+        assert_eq!(remaining(1_000_000, 2_000_000), 1);
     }
 
     /// Reading the record never forgets it, also past its deadline. It goes once Telemost tells

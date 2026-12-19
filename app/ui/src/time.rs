@@ -342,11 +342,37 @@ fn short_day(lang: Lang, (y, m, d): (i32, i32, i32), this_year: i32) -> String {
 /// a date, not "tomorrow": the text stays as it is after midnight. To the nearest minute: Telemost
 /// counts the time from its own clock.
 pub fn status_until(until: Timestamp) -> String {
+    let (lang, clock24) = format();
+    let (day, last) = status_end(until);
+    status_until_in(lang, clock24, today(), day, last)
+}
+
+/// A date: year, month from 0, day of the month.
+type Ymd = (i32, i32, i32);
+
+/// The day, hour and minute a status ends.
+type End = (Ymd, (u32, u32));
+
+/// The day, hour and minute a status that clears at `until` ends, to the nearest minute, and the day
+/// of the minute before it.
+fn status_end(until: Timestamp) -> (End, Ymd) {
     const MINUTE: Timestamp = 60_000_000;
     let end = (until + MINUTE / 2) / MINUTE * MINUTE;
-    let (lang, clock24) = format();
-    let last = ymd(end.saturating_sub(MINUTE));
-    status_until_in(lang, clock24, today(), (ymd(end), local_hm(end)), last)
+    ((ymd(end), local_hm(end)), ymd(end.saturating_sub(MINUTE)))
+}
+
+/// [`status_until`] in either language and clock: what Mostik anywhere would have said today.
+pub fn status_until_any(until: Timestamp) -> Vec<String> {
+    let (day, last) = status_end(until);
+    status_until_forms(today(), day, last)
+}
+
+/// [`status_until_in`] in either language and clock.
+pub fn status_until_forms(today: Ymd, day: End, last: Ymd) -> Vec<String> {
+    [(Lang::Ru, true), (Lang::Ru, false), (Lang::En, true), (Lang::En, false)]
+        .into_iter()
+        .map(|(lang, clock24)| status_until_in(lang, clock24, today, day, last))
+        .collect()
 }
 
 /// [`status_until`] for the end on a day at an hour and minute, `last` the day of the minute before
