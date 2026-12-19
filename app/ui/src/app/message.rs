@@ -774,8 +774,9 @@ fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoVie
                         }
                     };
                     view! {
+                        // The press keeps the focus and caret where they are: the viewer gives them back.
                         <button class="image" style=format!("width:{w:.0}px;height:{h:.0}px") title=a.name.clone()
-                            on:click=move |_| open(n)>
+                            on:mousedown=|e: ev::MouseEvent| e.prevent_default() on:click=move |_| open(n)>
                             <img node_ref=img src=src alt=a.name.clone() loading="lazy" on:load=check_preview/>
                         </button>
                     }
@@ -786,7 +787,8 @@ fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoVie
                     // Images outside the feed: a link with the name, they open in the viewer.
                     let (n, open) = (next_picture(), open.clone());
                     return view! {
-                        <button class="image-link" on:click=move |_| open(n)>
+                        <button class="image-link" on:mousedown=|e: ev::MouseEvent| e.prevent_default()
+                            on:click=move |_| open(n)>
                             {format!("🖼 {}", a.name)}
                         </button>
                     }.into_any();
