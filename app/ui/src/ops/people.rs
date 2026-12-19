@@ -502,7 +502,12 @@ pub fn refresh_me(c: Ctx) {
 /// Telemost has one duration for availability, the custom status and a notification pause.
 pub enum StatusChange {
     Availability(Availability, Option<u64>),
+    /// A status of the dialog, clearing in so many seconds. During a pause the same status keeps its
+    /// own deadline: the user could not choose another.
     Custom(Option<CustomStatus>, Option<u64>),
+    /// [`Self::Custom`] with a deadline the user chose, with a suggestion, "Recent" or the list: it
+    /// has that one, also during a pause.
+    Chosen(Option<CustomStatus>, Option<u64>),
 }
 
 impl StatusChange {
@@ -519,6 +524,7 @@ impl StatusChange {
         // The status was told during a pause, with no deadline, until the clock clears the pause:
         // also in the second after its end.
         let told_paused = s.paused.is_some();
+        let chosen = matches!(self, Self::Chosen(..));
         match self {
             Self::Availability(availability, seconds) => {
                 // The own deadline first, then a status past it goes whole: the same with the
@@ -528,7 +534,7 @@ impl StatusChange {
                 let until = seconds.map(deadline).or_else(|| status.as_ref()?.until);
                 (availability, status, until)
             }
-            Self::Custom(mut status, seconds) => {
+            Self::Custom(mut status, seconds) | Self::Chosen(mut status, seconds) => {
                 let until = seconds.map(deadline);
                 // A status past its own deadline is gone: one set again has the dialog's deadline.
                 let old = me
@@ -539,6 +545,7 @@ impl StatusChange {
                     st.until = match old {
                         Some(old)
                             if pause.is_some()
+                                && !chosen
                                 && old.emoji == st.emoji
                                 && (old.text == st.text
                                     || sent.is_some_and(|r| r.agrees(old, true) && r.text == st.text)) =>
@@ -780,7 +787,7 @@ fn outgoing(
 ) -> Outgoing {
     // Only the dialog's status gets the end. A pause, away or active send the text as it is: the
     // status's own deadline has not changed, and the pause's end is not the status's.
-    let custom = matches!(change, StatusChange::Custom(..));
+    let custom = matches!(change, StatusChange::Custom(..) | StatusChange::Chosen(..));
     let (availability, mut status, until) = change.resolve(s, now, sent);
     let written = status.as_ref().map(|st| st.text.clone()).unwrap_or_default();
     if custom && let Some(st) = &mut status {
@@ -818,37 +825,73 @@ fn outgoing(
     }
 }
 
-thread_local! {
-    /// The status changes sent and the last of them applied.
-    static SENDS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+/// Status changes go one at a time, in the order asked for: the next one is reckoned and goes once
+/// Telemost has answered the one on its way, from what that left. Of those waiting only the last
+/// asked for goes.
+pub(crate) struct StatusQueue<T> {
+    busy: bool,
+    waiting: Option<T>,
 }
 
-/// A status change goes: its number.
-fn next_send() -> u64 {
-    let (sent, applied) = SENDS.get();
-    SENDS.set((sent + 1, applied));
-    sent + 1
-}
-
-/// Telemost has the change `n`: whether it is applied, not when one sent after it already is.
-/// Telemost takes them in the order sent, and the later one is what it has.
-fn confirmed(n: u64) -> bool {
-    let (sent, applied) = SENDS.get();
-    if n <= applied {
-        return false;
+impl<T> StatusQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            busy: false,
+            waiting: None,
+        }
     }
-    SENDS.set((sent, n));
-    true
+
+    /// `item` is asked for: `Ok` to go now, or, while one is on its way, `Err` with the one waiting it
+    /// takes the place of.
+    pub(crate) fn ask(&mut self, item: T) -> Result<T, Option<T>> {
+        if self.busy {
+            return Err(self.waiting.replace(item));
+        }
+        self.busy = true;
+        Ok(item)
+    }
+
+    /// The one on its way is answered: the next to go, if one waits.
+    pub(crate) fn answered(&mut self) -> Option<T> {
+        let next = self.waiting.take();
+        self.busy = next.is_some();
+        next
+    }
 }
 
-/// [`set_status`] as counted at `now`, then `done` with Telemost's answer: whether the change is
-/// applied (not when one sent after it already is), or the error in the words of the interface.
+/// What is told of a status change: applied, not sent (another took its place), or the error.
+type Done = Box<dyn FnOnce(Result<bool, String>)>;
+
+thread_local! {
+    static STATUS_QUEUE: std::cell::RefCell<StatusQueue<(StatusChange, Done)>> =
+        const { std::cell::RefCell::new(StatusQueue::new()) };
+}
+
+/// [`set_status`] as counted at `now`, then `done` with Telemost's answer: `true` once applied,
+/// `false` when a change asked for later took its place before it went, or the error in the words of
+/// the interface. One waiting for another goes when that is answered.
 pub fn set_status_then(
     c: Ctx,
     change: StatusChange,
     now: Timestamp,
     done: impl FnOnce(Result<bool, String>) + 'static,
 ) {
+    let done: Done = Box::new(done);
+    if !c.live {
+        return send_change(c, change, now, done);
+    }
+    match STATUS_QUEUE.with_borrow_mut(|q| q.ask((change, done))) {
+        Ok((change, done)) => send_change(c, change, now, done),
+        Err(replaced) => {
+            if let Some((_, done)) = replaced {
+                done(Ok(false));
+            }
+        }
+    }
+}
+
+/// Sends `change`, reckoned at `now` from what the snapshot has, then the one waiting.
+fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
     let (me, out) = c.snap.with_untracked(|s| {
         let sent = sent_status();
         (
@@ -856,7 +899,6 @@ pub fn set_status_then(
             outgoing(change, s, now, sent.as_ref(), time::status_until),
         )
     });
-    let n = next_send();
     let Outgoing {
         availability,
         status,
@@ -868,9 +910,6 @@ pub fn set_status_then(
         .clone()
         .map_or((String::new(), String::new()), |s| (s.emoji, s.text));
     let apply = move |c: Ctx| {
-        if !confirmed(n) {
-            return false;
-        }
         // Recorded once Telemost has it.
         if let Some(record) = record {
             keep_sent(record);
@@ -893,46 +932,43 @@ pub fn set_status_then(
         if c.snap.with_untracked(|s| s.paused != pause) {
             c.snap.update(|s| s.paused = pause);
         }
-        true
     };
     if !c.live {
-        return done(Ok(apply(c)));
+        apply(c);
+        return done(Ok(true));
     }
     spawn_local(async move {
-        match bridge::set_status(availability.code(), &emoji, &text, duration).await {
-            Ok(()) => done(Ok(apply(c))),
-            Err(e) => done(Err(format!(
-                "{}: {}",
-                tr().err_status,
-                super::in_own_words(&e.to_string())
-            ))),
+        let result = match bridge::set_status(availability.code(), &emoji, &text, duration).await {
+            Ok(()) => {
+                apply(c);
+                Ok(true)
+            }
+            Err(e) => Err(format!("{}: {}", tr().err_status, super::in_own_words(&e.to_string()))),
+        };
+        done(result);
+        if let Some((change, done)) = STATUS_QUEUE.with_borrow_mut(StatusQueue::answered) {
+            send_change(c, change, now_mcs(), done);
         }
     });
 }
 
 /// A change [`prepare`]d for tests, to be [`confirm`]ed.
 #[cfg(test)]
-pub(crate) struct Pending {
-    n: u64,
-    out: Outgoing,
-}
+pub(crate) struct Pending(Outgoing);
 
 /// [`set_status_then`] up to the request, on `s` at `now`, for tests.
 #[cfg(test)]
 pub(crate) fn prepare(s: &Snapshot, change: StatusChange, now: Timestamp) -> Pending {
     let sent = sent_status();
-    let out = outgoing(change, s, now, sent.as_ref(), |t| format!("до {}", t / 60_000_000));
-    Pending { n: next_send(), out }
+    Pending(outgoing(change, s, now, sent.as_ref(), |t| {
+        format!("до {}", t / 60_000_000)
+    }))
 }
 
 /// Telemost's yes to `p`, for tests: the record kept and the status applied as [`set_status_then`]
-/// does. Whether it is applied.
+/// does.
 #[cfg(test)]
-pub(crate) fn confirm(s: &mut Snapshot, p: Pending) -> bool {
-    if !confirmed(p.n) {
-        return false;
-    }
-    let out = p.out;
+pub(crate) fn confirm(s: &mut Snapshot, Pending(out): Pending) {
     if let Some(record) = out.record {
         keep_sent(record);
     }
@@ -948,7 +984,6 @@ pub(crate) fn confirm(s: &mut Snapshot, p: Pending) -> bool {
     };
     update_presence(s, vec![info], |_| false);
     s.paused = (out.availability == Availability::DoNotDisturb).then_some(Pause { until: out.until });
-    true
 }
 
 /// [`set_status_then`] that Telemost says yes to, on `s` at `now`, for tests. Returns what goes to
@@ -960,8 +995,8 @@ pub(crate) fn send_now(
     now: Timestamp,
 ) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
     let p = prepare(s, change, now);
-    let wire = (p.out.availability, p.out.status.clone(), p.out.until);
-    assert!(confirm(s, p));
+    let wire = (p.0.availability, p.0.status.clone(), p.0.until);
+    confirm(s, p);
     wire
 }
 
@@ -1579,17 +1614,19 @@ mod tests {
         );
     }
 
-    /// Telemost's yes to an older change after a newer one changes nothing: the snapshot and the
-    /// record are of the newer.
+    /// One change at a time: a second waits for the answer to the first, a third takes the second's
+    /// place, and the queue is idle once the last is answered.
     #[test]
-    fn an_older_change_confirmed_late_changes_nothing() {
-        let mut s = fresh();
-        let first = prepare(&s, StatusChange::Custom(Some(lunch("Обед")), None), at(15, 0));
-        let second = prepare(&s, StatusChange::Custom(Some(lunch("Обед")), Some(3600)), at(15, 1));
-        assert!(confirm(&mut s, second));
-        assert!(!confirm(&mut s, first));
-        assert_eq!(me(&mut s).status.as_ref().unwrap().until, Some(at(16, 1)));
-        assert_eq!(sent_status().unwrap().until, Some(at(16, 1)));
+    fn status_changes_go_one_at_a_time_the_last_asked_for() {
+        let mut q = StatusQueue::new();
+        assert_eq!(q.ask(1), Ok(1));
+        assert_eq!(q.ask(2), Err(None));
+        assert_eq!(q.ask(3), Err(Some(2)));
+        assert_eq!(q.answered(), Some(3));
+        assert_eq!(q.ask(4), Err(None));
+        assert_eq!(q.answered(), Some(4));
+        assert_eq!(q.answered(), None);
+        assert_eq!(q.ask(5), Ok(5));
     }
 
     /// Reading the record never forgets it, also past its deadline. It goes once Telemost tells

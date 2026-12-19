@@ -48,7 +48,7 @@ pub use people::{
     opened, refresh_me, refresh_presence, sent_status, set_status, set_status_then, status_ended, watch_new_people,
 };
 #[cfg(test)]
-pub(crate) use people::{restart, send_now};
+pub(crate) use people::{StatusQueue, confirm, prepare, restart, send_now};
 pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,
