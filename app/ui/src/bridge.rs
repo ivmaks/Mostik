@@ -1,6 +1,7 @@
 //! Tauri command calls and event subscriptions. Without Tauri (in a browser) the UI runs on demo data.
 
 pub use mostik_core::event::LiveEvent;
+use mostik_core::scheduled::{ScheduledHint, ScheduledMessage};
 use mostik_core::{ChatId, Message, Timestamp, UnreadBadge, UserId};
 use mostik_ipc::cmd::{self, Command};
 pub use mostik_ipc::cmd::{PluginGive, ReplyRef, SearchFilter, SendOptions};
@@ -630,6 +631,55 @@ pub async fn forward_message(m: &Message, to_chat: &str, text: &str) -> Result<S
         text: text.into(),
     };
     call::<cmd::ForwardMessage>(args).await
+}
+
+/// Whether the organization has scheduled messages, as this connection's page says.
+pub async fn scheduling_enabled() -> Result<bool, String> {
+    call::<cmd::SchedulingEnabled>(()).await
+}
+
+/// Telemost is to send `args.text` to the chat at `args.send_at`, with the reply and options of
+/// the field.
+pub async fn schedule_message(args: cmd::ScheduleArgs) -> Result<ScheduledMessage, String> {
+    call::<cmd::ScheduleMessage>(args).await
+}
+
+pub async fn scheduled_list(chat_id: &ChatId) -> Result<Vec<ScheduledMessage>, String> {
+    call::<cmd::ScheduledList>(chat_args(&chat_id.0)).await
+}
+
+pub async fn scheduled_summary(chat_id: &ChatId) -> Result<ScheduledHint, String> {
+    call::<cmd::ScheduledSummary>(chat_args(&chat_id.0)).await
+}
+
+/// Moves a scheduled message to `send_at`, or gives it a new `text`.
+pub async fn update_scheduled(
+    m: &ScheduledMessage,
+    send_at: Option<Timestamp>,
+    text: Option<String>,
+) -> Result<ScheduledMessage, String> {
+    let args = cmd::UpdateScheduledArgs {
+        chat_id: m.chat_id.clone(),
+        id: m.id.clone(),
+        send_at,
+        text,
+    };
+    call::<cmd::UpdateScheduled>(args).await
+}
+
+fn scheduled_args(m: &ScheduledMessage) -> cmd::ScheduledArgs {
+    cmd::ScheduledArgs {
+        chat_id: m.chat_id.clone(),
+        id: m.id.clone(),
+    }
+}
+
+pub async fn delete_scheduled(m: &ScheduledMessage) -> Result<(), String> {
+    call::<cmd::DeleteScheduled>(scheduled_args(m)).await
+}
+
+pub async fn send_scheduled_now(m: &ScheduledMessage) -> Result<(), String> {
+    call::<cmd::SendScheduledNow>(scheduled_args(m)).await
 }
 
 /// `url` joins a call already going on in the chat instead of starting one.

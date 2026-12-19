@@ -27,6 +27,7 @@ mod plugins;
 mod preferences;
 mod profile;
 mod rail;
+mod scheduled;
 mod sidebar;
 mod state;
 mod text;
@@ -77,8 +78,8 @@ use profile::{ProfilePane, StatusDialog};
 use rail::Rail;
 use sidebar::{Sidebar, chat_drag_to, chat_drop};
 use state::{
-    Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot, pane_layout,
-    set_locale, store_width, stored_width,
+    DraftsTab, Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot,
+    pane_layout, set_locale, store_width, stored_width,
 };
 use topbar::TopBar;
 use views::{DraftsView, ThreadPane, ThreadsView};
@@ -235,6 +236,11 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         plugin_stream: RwSignal::new(Vec::new()),
         plugins_known: RwSignal::new(!live),
         offers: RwSignal::new(vec![]),
+        scheduled: RwSignal::new(Default::default()),
+        schedule_pick: RwSignal::new(None),
+        scheduled_edit: RwSignal::new(None),
+        scheduled_delete: RwSignal::new(None),
+        drafts_tab: RwSignal::new(DraftsTab::Drafts),
     }
 }
 
@@ -554,6 +560,7 @@ pub fn App() -> impl IntoView {
         }
         if c.adding_emoji.get_untracked() {
             c.adding_emoji.set(false);
+        } else if scheduled::close_dialog(c) {
         } else if c.confirm_meeting.with_untracked(Option::is_some) {
             c.confirm_meeting.set(None);
         } else if c.confirm_delete.with_untracked(Option::is_some) {
@@ -705,6 +712,9 @@ pub fn App() -> impl IntoView {
             <DeleteDialog/>
         </Show>
         {move || c.confirm_leave.get().map(|id| view! { <LeaveDialog id=id/> })}
+        {move || c.schedule_pick.get().map(|pick| view! { <scheduled::ScheduleDialog pick=pick/> })}
+        {move || c.scheduled_edit.get().map(|msg| view! { <scheduled::ScheduledTextDialog msg=msg/> })}
+        {move || c.scheduled_delete.get().map(|msg| view! { <scheduled::DeleteScheduledDialog msg=msg/> })}
         {move || c.folder_edit.get().map(|edit| view! { <FolderDialog edit=edit/> })}
         {move || c.adding_emoji.get().then(|| view! { <AddEmojiDialog/> })}
         {move || c.confirm_meeting.get().map(|url| view! { <text::ConfirmMeetingDialog url=url/> })}

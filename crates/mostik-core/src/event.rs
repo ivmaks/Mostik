@@ -185,6 +185,11 @@ pub enum LiveEvent {
     Paused {
         pause: Option<Pause>,
     },
+    /// The messages scheduled in the chat changed, on any device, or one was sent at its time
+    /// (`scheduled_messages_list_changed`): what shows them asks for them again.
+    ScheduledChanged {
+        chat_id: ChatId,
+    },
 }
 
 #[cfg(test)]
@@ -399,6 +404,10 @@ mod tests {
                 ts: None,
             },
             json!({ "type": "pinned", "chat_id": "c1", "ts": null }),
+        );
+        pinned(
+            LiveEvent::ScheduledChanged { chat_id: chat("c1") },
+            json!({ "type": "scheduled_changed", "chat_id": "c1" }),
         );
     }
 }

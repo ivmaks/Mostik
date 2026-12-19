@@ -218,7 +218,11 @@ pub(super) fn Composer(#[prop(optional)] thread: bool) -> impl IntoView {
     });
     move || {
         if may_post.get() {
-            view! { <MessageField thread/> }.into_any()
+            view! {
+                {(!thread).then(|| view! { <super::scheduled::ScheduledPlate/> })}
+                <MessageField thread/>
+            }
+            .into_any()
         } else {
             let text = if thread {
                 tr().read_only_threads
@@ -298,6 +302,9 @@ fn MessageField(thread: bool) -> impl IntoView {
         }
     });
     let running_here = command_running(c.running_commands, field_key);
+    // The chat's field is being scheduled: it goes neither now nor later again until Telemost answers.
+    let scheduling_here = Memo::new(move |_| !thread && ops::scheduled::pending(c, &c.current.get()));
+    let waits = move || running_here.get() || scheduling_here.get();
     let options = Memo::new(move |_| {
         field_key
             .get()
@@ -457,7 +464,7 @@ fn MessageField(thread: bool) -> impl IntoView {
     let submit = move || {
         let typed = draft.get_untracked().trim().to_owned();
         let with_files = ops::has_attachments(c, &c.current.get_untracked(), parent());
-        if (typed.is_empty() && !with_files) || running_here.get_untracked() {
+        if (typed.is_empty() && !with_files) || running_here.get_untracked() || scheduling_here.get_untracked() {
             return;
         }
         // Telemost has no commands: any other `/text` goes as it is, and `//text` as `/text`. A
@@ -783,6 +790,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         </button>
                     </Show>
                     {move || running_here.get().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
+                    {move || scheduling_here.get().then(|| view! { <span class="composer-hint">{tr().scheduling_now}</span> })}
                     // Follows the Enter choice in Preferences at once, not only in a field made after it.
                     <span class="composer-hint">{move || {
                         let enter_sends = c.settings.with(|s| s.enter_sends);
@@ -790,8 +798,12 @@ fn MessageField(thread: bool) -> impl IntoView {
                         if enter_sends { tr().hint_newline(&newline) } else { tr().hint_send(&send) }
                     }}</span>
                     <div class="spacer"></div>
-                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here.get() { "send-group empty" } else { "send-group" }>
+                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || waits() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
+                        // "Send later" for the text of a chat's field.
+                        {move || (!thread && ops::scheduled::offered(c)).then(|| super::scheduled::send_later_button(c, move || {
+                            draft.with(|d| d.trim().is_empty()) || waits()
+                        }))}
                     </div>
                 </div>
             </div>

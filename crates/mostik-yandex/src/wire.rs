@@ -163,7 +163,7 @@ pub fn plain_text(chat_id: &str, payload_id: &str, text: &str) -> Value {
 /// The people mentioned as `@<guid>` in `text` go into `MentionedUserIds` of `plain`, as the web
 /// client sends them: Telemost notifies them, counts the mention and returns their names in
 /// `MentionedUsers`. A list left from an earlier text goes when nobody is mentioned now.
-fn mention(plain: &mut Value, text: &str) {
+pub(crate) fn mention(plain: &mut Value, text: &str) {
     let mentioned = mostik_core::markup::mentioned_ids(text);
     match plain.as_object_mut() {
         Some(o) if mentioned.is_empty() => {

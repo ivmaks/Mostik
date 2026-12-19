@@ -11,6 +11,7 @@ pub mod identity;
 pub mod net;
 pub mod passport;
 pub mod rpc;
+pub mod scheduled;
 pub mod session;
 pub mod web;
 pub mod wire;

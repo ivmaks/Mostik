@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use mostik_core::custom_emoji::EmojiSet;
+use mostik_core::scheduled::{ScheduledHint, ScheduledId, ScheduledMessage};
 use mostik_core::{
     Chat, ChatFolder, ChatId, ChatMember, Message, NotifyLevel, PresenceInfo, Timestamp, UnreadBadge, UserId,
 };
@@ -219,6 +220,69 @@ pub struct ForwardArgs {
     pub to_chat: ChatId,
     pub text: String,
 }
+
+// Scheduled messages ("Send later").
+
+/// A text Telemost is to send at `send_at` (microseconds), as [`SendArgs`] sends one now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleArgs {
+    /// Stable across attempts: a repeat after a lost answer is the same message.
+    pub send: Option<TextSend>,
+    pub chat_id: ChatId,
+    pub text: String,
+    pub send_at: Timestamp,
+    /// What it replies to, a message of the same chat.
+    pub reply: Option<ReplyRef>,
+    #[serde(default)]
+    pub options: SendOptions,
+    /// An earlier attempt with this `send` went without an answer and may have been taken: the
+    /// chat's scheduled messages are looked in before it is asked for again.
+    #[serde(default)]
+    pub maybe_taken: bool,
+}
+
+/// One scheduled message of a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledArgs {
+    pub chat_id: ChatId,
+    pub id: ScheduledId,
+}
+
+/// A scheduled message moved to `send_at` (microseconds), or with a new `text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScheduledArgs {
+    pub chat_id: ChatId,
+    pub id: ScheduledId,
+    pub send_at: Option<Timestamp>,
+    pub text: Option<String>,
+}
+
+/// How scheduling fails when the organization has it off.
+pub const SCHEDULING_OFF: &str = "scheduling messages is off in the organization";
+
+/// How scheduling fails when the text would go as several messages. The UI says it in its own words.
+pub const SCHEDULE_TOO_LONG: &str = "the message is too long to schedule";
+
+/// How scheduling fails when the chat has as many scheduled as Telemost allows; the limit follows
+/// when Telemost named it.
+pub const SCHEDULED_CHAT_FULL: &str = "too many messages scheduled in the chat: ";
+
+/// How scheduling fails when all the user's chats have as many as Telemost allows; the limit
+/// follows when Telemost named it.
+pub const SCHEDULED_USER_FULL: &str = "too many messages scheduled in all chats: ";
+
+/// How scheduling fails when no answer came and the chat's list could not tell whether Telemost
+/// took the message; what went wrong follows. Asking again with `maybe_taken` looks first.
+pub const SCHEDULE_UNCERTAIN: &str = "it is not known whether the message was scheduled: ";
+
+/// How a new text of a scheduled message fails when Telemost answers with the text it had.
+pub const SCHEDULED_TEXT_KEPT: &str = "Telemost kept the text it had";
+
+/// How a change of a scheduled message fails when Telemost has it no more: sent or deleted meanwhile.
+pub const SCHEDULED_GONE: &str = "the scheduled message is no longer there";
 
 // Files.
 
@@ -1017,6 +1081,18 @@ commands! {
     MarkUnread = "mark_unread", UnreadArgs => ();
     PinMessage = "pin_message", PinArgs => ();
     ForwardMessage = "forward_message", ForwardArgs => Sent;
+
+    // Scheduled messages.
+    /// Whether the organization has scheduled messages, as the page of this connection says.
+    SchedulingEnabled = "scheduling_enabled", () => bool;
+    ScheduleMessage = "schedule_message", ScheduleArgs => ScheduledMessage;
+    /// The messages scheduled in a chat, soonest first.
+    ScheduledList = "scheduled_list", ChatArgs => Vec<ScheduledMessage>;
+    /// How many are scheduled in a chat, without the list; whether scheduling is on at all.
+    ScheduledSummary = "scheduled_summary", ChatArgs => ScheduledHint;
+    UpdateScheduled = "update_scheduled", UpdateScheduledArgs => ScheduledMessage;
+    DeleteScheduled = "delete_scheduled", ScheduledArgs => ();
+    SendScheduledNow = "send_scheduled_now", ScheduledArgs => ();
 
     // Files.
     /// Downloads an attachment to "Downloads" and returns its path; how far it has got comes as

@@ -215,6 +215,9 @@ pub struct PageParams {
     pub puid: String,
     pub service_id: Option<String>,
     pub logged_in: bool,
+    /// The organization's flag `enableDelayedMessages`: Telemost schedules messages ("Send
+    /// later"). `None` when the page does not say.
+    pub scheduling: Option<bool>,
 }
 
 /// The raw scalar, including any quotes, up to the next field or end of the object.
@@ -259,6 +262,27 @@ fn parse_page_params(html: &str) -> Result<PageParams, WebError> {
         puid: puid.to_owned(),
         service_id,
         logged_in,
+        scheduling: page_flag(html, "enableDelayedMessages"),
+    })
+}
+
+/// A feature flag of the organization as the web client reads it: of `globalParams.flags`, its
+/// `runtime` over its `experiments` over its `base`, each as `true`/`false` or `"1"`/`"0"`. `None`
+/// when the page has no such object or none of them has the flag.
+fn page_flag(html: &str, key: &str) -> Option<bool> {
+    let layers = ["runtime", "experiments", "base"];
+    let flags = html.match_indices("\"flags\":").find_map(|(at, field)| {
+        let value = serde_json::Deserializer::from_str(&html[at + field.len()..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        layers.iter().any(|l| value.get(l).is_some()).then_some(value)
+    })?;
+    layers.iter().find_map(|layer| match flags.get(layer)?.get(key)? {
+        Value::Bool(on) => Some(*on),
+        Value::String(s) if s == "1" => Some(true),
+        Value::String(s) if s == "0" => Some(false),
+        _ => None,
     })
 }
 
@@ -1651,7 +1675,8 @@ mod tests {
             PageParams {
                 puid: "1130000000001".into(),
                 service_id: Some("abc-1".into()),
-                logged_in: true
+                logged_in: true,
+                scheduling: None,
             }
         );
         let numeric = r#"{"puid":1130000000001,"loggedIn":false}"#;
@@ -1662,6 +1687,43 @@ mod tests {
             parse_page_params("<html></html>"),
             Err(WebError::MissingParam("puid"))
         ));
+    }
+
+    /// The page of 2026-12-19 has `staticFlags` and `flags` of `base`, `experiments` and `runtime`
+    /// in `globalParams`, and further on a `var flags` of the experiments, all as strings: only
+    /// `globalParams.flags` counts, `runtime` over `experiments` over `base`, as in the web client.
+    #[test]
+    fn the_scheduling_flag_comes_from_the_page_flags_by_their_order() {
+        let page = |base: &str, experiments: &str, runtime: &str| {
+            format!(
+                r#"<script>var globalParams = {{"serviceId":27,"puid":"1","loggedIn":true,"staticFlags":{{"base":{{"calls":true}},"experiments":{{"enableDelayedMessages":true}},"runtime":{{}}}},"flags":{{"base":{{"importantMessages":true{base}}},"experiments":{{"enableDeletedUsers":true{experiments}}},"runtime":{{{runtime}}}}},"rawExpsResponse":{{"x":"y"}}}};</script><script>var flags = {{"enableDelayedMessages":"0"}};</script>"#
+            )
+        };
+        let flag =
+            |base, experiments, runtime| parse_page_params(&page(base, experiments, runtime)).unwrap().scheduling;
+        // As the page has it now: on in the experiments.
+        assert_eq!(flag("", r#","enableDelayedMessages":true"#, ""), Some(true));
+        assert_eq!(
+            flag(
+                r#","enableDelayedMessages":true"#,
+                r#","enableDelayedMessages":false"#,
+                ""
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            flag(
+                r#","enableDelayedMessages":false"#,
+                r#","enableDelayedMessages":"0""#,
+                r#""enableDelayedMessages":"1""#
+            ),
+            Some(true)
+        );
+        assert_eq!(flag(r#","enableDelayedMessages":true"#, "", ""), Some(true));
+        // Neither the static flags nor the later `var flags` count.
+        assert_eq!(flag("", r#","enableDelayedMessagesOnboarding":true"#, ""), None);
+        let bare = r#"<script>window.globalParams={"puid":"1","loggedIn":true}</script>"#;
+        assert_eq!(parse_page_params(bare).unwrap().scheduling, None);
     }
 
     #[test]

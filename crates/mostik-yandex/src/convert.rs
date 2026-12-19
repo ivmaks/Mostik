@@ -1078,7 +1078,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
 /// A `StateSync` push: `Data` is base64 JSON `{"type": …, "data": {…}}`, a change of the
 /// user's chats, synced settings or calls. Types seen: `you_added`, `you_removed`,
 /// `chat_info_changed`, `members_changed_v2`, `user_bucket`, `meeting_updated`, `roles_changed`,
-/// `you_added_to_thread`, `you_removed_from_thread`.
+/// `you_added_to_thread`, `you_removed_from_thread`, `scheduled_messages_list_changed`.
 fn state_sync(sync: &Value) -> Option<LiveEvent> {
     let data: Value = serde_json::from_slice(&base64(s(sync, &["Data"])?)?).ok()?;
     let d = &data["data"];
@@ -1121,6 +1121,9 @@ fn state_sync(sync: &Value) -> Option<LiveEvent> {
                 parent,
             })
         }
+        // `{chat_id}`, as the web client reads it: a scheduled message was added, changed, sent or
+        // deleted, here or on another device.
+        crate::scheduled::LIST_CHANGED => Some(LiveEvent::ScheduledChanged { chat_id: chat_id()? }),
         "members_changed_v2" => Some(LiveEvent::ChatChanged {
             chat_id: chat_id()?,
             name: None,
@@ -3244,6 +3247,13 @@ mod tests {
             Some(LiveEvent::ThreadLeft {
                 chat_id: ChatId("0/0/a".into()),
                 parent: 42
+            })
+        );
+        let scheduled = sync_push(json!({"type": "scheduled_messages_list_changed", "data": {"chat_id": "0/0/a"}}));
+        assert_eq!(
+            from_push(&scheduled, Some(&me)),
+            Some(LiveEvent::ScheduledChanged {
+                chat_id: ChatId("0/0/a".into())
             })
         );
         let members = sync_push(json!({"type": "members_changed_v2",

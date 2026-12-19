@@ -21,7 +21,7 @@ use super::feed::{
 };
 use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
-use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
+use super::state::{CtxMenu, CtxTarget, DraftsTab, ViewMode, ctx};
 use super::text::render_text;
 use super::unread::{NewBar, NewMessages};
 
@@ -819,12 +819,6 @@ pub(super) fn ActivityList() -> impl IntoView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum DraftsTab {
-    Drafts,
-    Sent,
-}
-
 /// Followed threads, like Slack's "Threads": the ones with new replies first, then by the last
 /// reply. A click opens the thread in the side pane.
 #[component]
@@ -903,7 +897,7 @@ pub(super) fn ThreadsView() -> impl IntoView {
 #[component]
 pub(super) fn DraftsView() -> impl IntoView {
     let c = ctx();
-    let tab = RwSignal::new(DraftsTab::Drafts);
+    let tab = c.drafts_tab;
     let go = move |id: ChatId| {
         c.view.set(ViewMode::Home);
         ops::open_chat(c, id);
@@ -971,6 +965,12 @@ pub(super) fn DraftsView() -> impl IntoView {
                     <Icon icon=I::Compose size=14/><span>{tr().drafts}</span>
                     {move || { let n = drafts.with(Vec::len); (n > 0).then(|| view! { <span class="tab-count">{n}</span> }) }}
                 </button>
+                <Show when=move || ops::scheduled::offered(c)>
+                    <button class="tab" class:active=move || tab.get() == DraftsTab::Scheduled on:click=move |_| tab.set(DraftsTab::Scheduled)>
+                        <Icon icon=I::Clock size=14/><span>{tr().scheduled_tab}</span>
+                        {move || { let n = c.scheduled.with(|s| s.lists.values().map(Vec::len).sum::<usize>()); (n > 0).then(|| view! { <span class="tab-count">{n}</span> }) }}
+                    </button>
+                </Show>
                 <button class="tab" class:active=move || tab.get() == DraftsTab::Sent on:click=move |_| tab.set(DraftsTab::Sent)>
                     <Icon icon=I::Send size=14/><span>{tr().sent}</span>
                 </button>
@@ -1015,6 +1015,7 @@ pub(super) fn DraftsView() -> impl IntoView {
                         }
                     }).collect_view().into_any()
                 }
+                DraftsTab::Scheduled => view! { <super::scheduled::ScheduledList/> }.into_any(),
                 DraftsTab::Sent => {
                     let list = sent.get();
                     if list.is_empty() {

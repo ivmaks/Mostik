@@ -34,6 +34,7 @@ pub mod plugins;
 pub mod prefs;
 pub mod presence;
 pub mod report;
+pub mod scheduled;
 pub mod service;
 pub mod threads;
 pub mod voice;
@@ -221,6 +222,8 @@ pub struct Live {
     me: UserId,
     user_agent: String,
     service_id: Option<String>,
+    /// The organization's flag for scheduled messages, as the page has it.
+    scheduling: Option<bool>,
     shared: Arc<StdMutex<Shared>>,
 }
 
