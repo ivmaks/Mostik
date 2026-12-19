@@ -449,6 +449,41 @@ fn is_current(n: u64) -> bool {
     DIALOGS.get() == n
 }
 
+/// What the user saved in a status dialog closed before Telemost refused it: the dialog opens again
+/// with it and why, as one still open stays.
+#[derive(Clone, Debug, PartialEq)]
+struct Draft {
+    emoji: String,
+    text: String,
+    clear: Clearing,
+    at: Option<Timestamp>,
+    day: (i32, i32, i32),
+    minutes: u32,
+    by_hand: bool,
+    touched: bool,
+    why: String,
+}
+
+thread_local! {
+    /// The [`Draft`] the next status dialog opens with.
+    static REFUSED: std::cell::RefCell<Option<Draft>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps `draft` for the next status dialog, unless one is open (`open`): then the user is only told
+/// why, returned.
+fn keep_refused(draft: Draft, open: bool) -> Option<String> {
+    if open {
+        return Some(draft.why);
+    }
+    REFUSED.set(Some(draft));
+    None
+}
+
+/// The [`Draft`] kept for this dialog, once.
+fn take_refused() -> Option<Draft> {
+    REFUSED.take()
+}
+
 /// The text `t` to save, without the end `told` that Telemost's text came with, when given: the
 /// deadline changed, and an end Mostik put there elsewhere would say another one. Only at the very
 /// end, and not when nothing would be left of the status.
@@ -504,20 +539,28 @@ pub(super) fn StatusDialog() -> impl IntoView {
         as_told,
     } = opened.unwrap_or_default();
     let own_words = at0.map(time::status_until_any).unwrap_or_default();
-    let told = RwSignal::new(ToldEnd::of(&text0, as_told, &own_words));
     let emoji0 = current.as_ref().map(|s| s.emoji.clone()).unwrap_or_default();
-    let emoji = RwSignal::new(emoji0.clone());
-    let text = RwSignal::new(text0.clone());
+    // A save refused after its dialog closed opens with what the user saved, its text their own.
+    let draft = take_refused();
+    let told = RwSignal::new(match draft {
+        Some(_) => ToldEnd::default(),
+        None => ToldEnd::of(&text0, as_told, &own_words),
+    });
+    let emoji = RwSignal::new(draft.as_ref().map_or_else(|| emoji0.clone(), |d| d.emoji.clone()));
+    let text = RwSignal::new(draft.as_ref().map_or_else(|| text0.clone(), |d| d.text.clone()));
     // Saving it as it is keeps that deadline.
-    let at = RwSignal::new(at0);
-    let clear = RwSignal::new(at0.map_or(Clearing::After(ClearAfter::Never), Clearing::At));
+    let at = RwSignal::new(draft.as_ref().map_or(at0, |d| d.at));
+    let clear = RwSignal::new(match &draft {
+        Some(d) => d.clear,
+        None => at0.map_or(Clearing::After(ClearAfter::Never), Clearing::At),
+    });
     // The user chose the deadline: in the list, or with a suggestion or "Recent" that has one.
-    let touched = RwSignal::new(false);
-    let (day0, minutes0) = default_pick();
+    let touched = RwSignal::new(draft.as_ref().is_some_and(|d| d.touched));
+    let (day0, minutes0) = draft.as_ref().map_or_else(default_pick, |d| (d.day, d.minutes));
     let day = RwSignal::new(day0);
     let minutes = RwSignal::new(minutes0);
     // The user chose the date or the time: "Choose date and time…" keeps them.
-    let by_hand = RwSignal::new(false);
+    let by_hand = RwSignal::new(draft.as_ref().is_some_and(|d| d.by_hand));
     let calendar = RwSignal::new(false);
     // During a pause the list is locked: a suggestion or "Recent" sets only the emoji and the text,
     // and the date and time stay as they are.
@@ -571,7 +614,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
     // The status is on its way: the dialog closes once Telemost has it, and stays with what the user
     // wrote and why if it refuses.
     let sending = RwSignal::new(false);
-    let refused: RwSignal<Option<String>> = RwSignal::new(None);
+    let refused: RwSignal<Option<String>> = RwSignal::new(draft.map(|d| d.why));
     let close = move || c.status_dialog.set(false);
     let recent = recent_statuses();
     let save = {
@@ -622,6 +665,18 @@ pub(super) fn StatusDialog() -> impl IntoView {
                 },
                 until: moment,
             });
+            // Opened again with it if Telemost refuses it after the dialog has closed.
+            let draft = Draft {
+                emoji: e.trim().to_owned(),
+                text: body.to_owned(),
+                clear: when,
+                at: at.get_untracked(),
+                day: day.get_untracked(),
+                minutes: minutes.get_untracked(),
+                by_hand: by_hand.get_untracked(),
+                touched: chosen,
+                why: String::new(),
+            };
             sending.set(true);
             refused.set(None);
             // Into "Recent" once Telemost has it: a status it refused was not set.
@@ -639,7 +694,10 @@ pub(super) fn StatusDialog() -> impl IntoView {
                     Saved::Close | Saved::Stay => {}
                     Saved::Refused(why) => {
                         if let Some(Some(why)) = refused.try_set(Some(why)) {
-                            ops::report(c, why);
+                            match keep_refused(Draft { why, ..draft }, c.status_dialog.get_untracked()) {
+                                Some(why) => ops::report(c, why),
+                                None => c.status_dialog.set(true),
+                            }
                         }
                     }
                 }
@@ -1112,6 +1170,43 @@ mod tests {
         }
     }
 
+    /// The other way round: "В дороге" until 15:30 set elsewhere, a pause until 16:00, then "В дороге"
+    /// with no deadline from "Recent": it stays with none, also once the pause is over at 15:35, and
+    /// keeps its record.
+    #[test]
+    fn a_status_chosen_with_no_deadline_during_a_pause_keeps_none() {
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        *own_status(&mut s) = Some(on_the_road(Some(at(15, 30))));
+        assert!(ops::sent_status().is_none());
+        ops::send_now(
+            &mut s,
+            ops::StatusChange::Availability(Availability::DoNotDisturb, Some(3600)),
+            at(15, 0),
+        );
+        let when = Clearing::After(ClearAfter::Never);
+        let seconds = clearing_seconds(when, None, at(15, 1), |after| after.seconds(at(15, 1))).unwrap();
+        assert_eq!(seconds, None);
+        ops::send_now(
+            &mut s,
+            ops::StatusChange::Chosen(Some(on_the_road(None)), seconds),
+            at(15, 1),
+        );
+        assert_eq!(own(&s).unwrap().until, None);
+        assert_eq!(ops::sent_status().unwrap().until, None);
+        let resumed = ops::send_now(
+            &mut s,
+            ops::StatusChange::Availability(Availability::Default, None),
+            at(15, 35),
+        );
+        assert_eq!(
+            (resumed.1.map(|st| st.text), resumed.2),
+            (Some("В дороге".to_owned()), None)
+        );
+        assert_eq!(own(&s).unwrap().until, None);
+        assert!(ops::sent_status().is_some());
+    }
+
     /// 89 letters "until 15:30" set elsewhere, opened here with no record: only the emoji changed,
     /// it goes with one end, its own, and the record and "Recent" have the text without it. Opened
     /// again and given 17:00, it says 17:00 only.
@@ -1163,10 +1258,71 @@ mod tests {
         assert_eq!(sent.text, format!("{body} (до {})", at(17, 0) / MINUTE));
     }
 
+    /// A status set on 20 Dec until 9:00 next day tells "(до 21 дек. 09:00)". Opened on 21 Dec on
+    /// another computer, that end is the status's own and goes when only the emoji changes; then
+    /// 12:00 for a long text tells colleagues one end, "(до 12:00)".
+    #[test]
+    fn an_end_told_on_an_earlier_day_is_told_anew() {
+        let body = "я".repeat(75);
+        let (set, nine, noon) = (at(14, 0), at(24 + 9, 0), at(24 + 12, 0));
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        *own_status(&mut s) = None;
+        let first = CustomStatus {
+            text: body.clone(),
+            ..on_the_road(None)
+        };
+        let words_on_20 = |t| {
+            if t == nine {
+                "до 21 дек. 09:00".to_owned()
+            } else {
+                format!("{t}")
+            }
+        };
+        let change = ops::StatusChange::Chosen(Some(first), Some((nine - set) / 1_000_000));
+        let (_, sent, _) = ops::send_now_with(&mut s, change, set, words_on_20);
+        assert_eq!(sent.unwrap().text, format!("{body} (до 21 дек. 09:00)"));
+        // 21 Dec, another computer: no record.
+        ops::restart(&mut s);
+        let now = at(24 + 8, 0);
+        let current = own_status(&mut s).clone().unwrap();
+        let opened = ops::opened(&current, None, false, now).unwrap();
+        let forms = time::status_until_forms(((2026, 11, 21), (9, 0)), (2026, 11, 21));
+        assert!(forms.contains(&"до 21 дек. 09:00".to_owned()) && forms.contains(&"до 09:00".to_owned()));
+        let told = ToldEnd::of(&opened.text, opened.as_told, &forms);
+        let text = without_told_end(&opened.text, told.end(), false);
+        assert_eq!(text, body);
+        let words_on_21 = |t| match t {
+            t if t == nine => "до 09:00".to_owned(),
+            t if t == noon => "до 12:00".to_owned(),
+            t => format!("{t}"),
+        };
+        let emoji = CustomStatus {
+            emoji: "🏠".into(),
+            text: text.to_owned(),
+            ..on_the_road(None)
+        };
+        let change = ops::StatusChange::Custom(Some(emoji), Some((nine - now) / 1_000_000));
+        let (_, sent, _) = ops::send_now_with(&mut s, change, now, words_on_21);
+        let sent = sent.unwrap();
+        assert_eq!(sent.text, format!("{body} (до 09:00)"));
+        let current = own_status(&mut s).clone().unwrap();
+        let again = ops::opened(&current, ops::sent_status().as_ref(), false, at(24 + 8, 5)).unwrap();
+        let change = ops::StatusChange::Chosen(
+            Some(CustomStatus {
+                text: again.text,
+                ..sent
+            }),
+            Some((noon - at(24 + 8, 5)) / 1_000_000),
+        );
+        let (_, sent, _) = ops::send_now_with(&mut s, change, at(24 + 8, 5), words_on_21);
+        assert_eq!(sent.unwrap().text, format!("{body} (до 12:00)"));
+    }
+
     /// What Mostik anywhere writes for a status until 15:30 today, 19 Dec 2026.
     fn half_past_three() -> Vec<String> {
         let today = (2026, 11, 19);
-        time::status_until_forms(today, (today, (15, 30)), today)
+        time::status_until_forms((today, (15, 30)), today)
     }
 
     /// Only an end Mostik would write for the status's own deadline goes: "Приём заявок (до 15:30)"
@@ -1175,7 +1331,7 @@ mod tests {
     #[test]
     fn only_an_end_for_the_own_deadline_is_told_anew() {
         let today = (2026, 11, 19);
-        let end_of_day = time::status_until_forms(today, ((2026, 11, 20), (0, 0)), today);
+        let end_of_day = time::status_until_forms(((2026, 11, 20), (0, 0)), today);
         assert!(end_of_day.contains(&"до конца дня".to_owned()));
         let own = ToldEnd::of("Приём заявок (до 15:30)", true, &end_of_day);
         assert_eq!(own.end(), None);
@@ -1260,6 +1416,36 @@ mod tests {
             Saved::Refused("нет".into())
         );
         assert_eq!(recent_statuses()[0].text, "В дороге");
+    }
+
+    /// A save refused after its dialog closed is what the next dialog opens with, once, with why and
+    /// the deadline chosen; while another dialog is open the user is only told why. "Recent" stays as
+    /// it was.
+    #[test]
+    fn a_save_refused_after_the_dialog_closed_opens_it_again() {
+        save_recent(status("В дороге", 0), false);
+        let draft = Draft {
+            emoji: "🏠".into(),
+            text: "Работаю из дома".into(),
+            clear: Clearing::After(ClearAfter::Date),
+            at: None,
+            day: (2026, 11, 21),
+            minutes: 12 * 60,
+            by_hand: true,
+            touched: true,
+            why: String::new(),
+        };
+        let Saved::Refused(why) = saved(Err("нет связи".into()), Some(status("Работаю из дома", 0)), false)
+        else {
+            panic!("not refused");
+        };
+        assert_eq!(recent_statuses()[0].text, "В дороге");
+        let refused = Draft { why, ..draft };
+        assert_eq!(keep_refused(refused.clone(), true), Some("нет связи".into()));
+        assert_eq!(take_refused(), None);
+        assert_eq!(keep_refused(refused.clone(), false), None);
+        assert_eq!(take_refused(), Some(refused));
+        assert_eq!(take_refused(), None);
     }
 
     /// During a pause a suggestion or "Recent" whose date is to be chosen waits for its end, so it

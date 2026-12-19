@@ -266,23 +266,34 @@ fn set_online(s: &mut Snapshot, user: &UserId) -> bool {
 
 /// Applies presence and statuses pushed or set now to the people of the snapshot.
 pub fn apply_presence(c: Ctx, list: Vec<PresenceInfo>) {
-    apply_told(c, list, next_status_rev());
+    apply_told(c, list, next_status_rev(), false);
 }
 
 /// Applies presence and statuses to the people of the snapshot, as told at revision `rev`. We always
 /// count ourselves as online: while Mostik runs, it sends `Heartbeat`. Others are online by their last
-/// heartbeat, pushed or polled: the poll may lag behind the push.
-fn apply_told(c: Ctx, mut list: Vec<PresenceInfo>, rev: u64) {
+/// heartbeat, pushed or polled: the poll may lag behind the push. `here`: the own status this Mostik
+/// has just set, see [`update_presence_as`].
+fn apply_told(c: Ctx, mut list: Vec<PresenceInfo>, rev: u64, here: bool) {
     STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut list, rev));
     let now = js_sys::Date::now();
     LAST_HEARTBEAT.with_borrow_mut(|m| {
         note_polled(m, &list, now);
         let fresh = |user: &UserId| m.get(user).is_some_and(|t| now - t < ONLINE_WINDOW_MS);
-        c.snap.try_maybe_update(|s| (update_presence(s, list, fresh), ()));
+        c.snap
+            .try_maybe_update(|s| (update_presence_as(s, list, fresh, here), ()));
     });
 }
 
+/// [`update_presence_as`] for statuses told by Telemost, for tests.
+#[cfg(test)]
 fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&UserId) -> bool) -> bool {
+    update_presence_as(s, list, fresh, false)
+}
+
+/// Applies `list` to the people of `s`; returns whether anything changed. `here`: the own status in
+/// `list` is the one this Mostik has just set, its own deadline worked out, so a pause does not make
+/// it keep the deadline it had.
+fn update_presence_as(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&UserId) -> bool, here: bool) -> bool {
     let mut changed = set_online(s, &s.me.clone());
     for mut p in list {
         let Some(u) = s.users.iter_mut().find(|u| u.id == p.user) else {
@@ -294,6 +305,7 @@ fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&Us
         // A pause echo carries no separate status timer. Keep the one we know only
         // while the same status is still set, including across presence polls.
         if u.id == s.me
+            && !here
             && p.availability == Availability::DoNotDisturb
             && let (Some(current), Some(incoming)) = (&u.status, &mut p.status)
             && incoming.until.is_none()
@@ -419,7 +431,7 @@ async fn ask_presence(c: Ctx, ids: &[UserId]) -> bool {
         Ok(list) => {
             let refused = refused(ids, &list);
             POLLS.with_borrow_mut(|p| p.failed(&refused));
-            apply_told(c, list, rev);
+            apply_told(c, list, rev, false);
             true
         }
         Err(e) => {
@@ -934,7 +946,7 @@ fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
         if let Some(record) = record {
             keep_sent(record);
         }
-        apply_presence(
+        apply_told(
             c,
             vec![PresenceInfo {
                 user: me.clone(),
@@ -946,6 +958,8 @@ fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
                 heartbeat_unknown: false,
                 status_at: None,
             }],
+            next_status_rev(),
+            true,
         );
         // What Telemost will say in the `status` bucket a moment later.
         let pause = (availability == Availability::DoNotDisturb).then_some(Pause { until });
@@ -979,10 +993,19 @@ pub(crate) struct Pending(Outgoing);
 /// [`set_status_then`] up to the request, on `s` at `now`, for tests.
 #[cfg(test)]
 pub(crate) fn prepare(s: &Snapshot, change: StatusChange, now: Timestamp) -> Pending {
+    prepare_with(s, change, now, |t| format!("до {}", t / 60_000_000))
+}
+
+/// [`prepare`] with `words` telling a deadline as the status's end, for tests.
+#[cfg(test)]
+pub(crate) fn prepare_with(
+    s: &Snapshot,
+    change: StatusChange,
+    now: Timestamp,
+    words: impl Fn(Timestamp) -> String,
+) -> Pending {
     let sent = sent_status();
-    Pending(outgoing(change, s, now, sent.as_ref(), |t| {
-        format!("до {}", t / 60_000_000)
-    }))
+    Pending(outgoing(change, s, now, sent.as_ref(), words))
 }
 
 /// Telemost's yes to `p`, for tests: the record kept and the status applied as [`set_status_then`]
@@ -1002,7 +1025,7 @@ pub(crate) fn confirm(s: &mut Snapshot, Pending(out): Pending) {
         heartbeat_unknown: false,
         status_at: None,
     };
-    update_presence(s, vec![info], |_| false);
+    update_presence_as(s, vec![info], |_| false, true);
     s.paused = (out.availability == Availability::DoNotDisturb).then_some(Pause { until: out.until });
 }
 
@@ -1014,7 +1037,18 @@ pub(crate) fn send_now(
     change: StatusChange,
     now: Timestamp,
 ) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
-    let p = prepare(s, change, now);
+    send_now_with(s, change, now, |t| format!("до {}", t / 60_000_000))
+}
+
+/// [`send_now`] with `words` telling a deadline as the status's end, for tests.
+#[cfg(test)]
+pub(crate) fn send_now_with(
+    s: &mut Snapshot,
+    change: StatusChange,
+    now: Timestamp,
+    words: impl Fn(Timestamp) -> String,
+) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
+    let p = prepare_with(s, change, now, words);
     let wire = (p.0.availability, p.0.status.clone(), p.0.until);
     confirm(s, p);
     wire

@@ -361,18 +361,33 @@ fn status_end(until: Timestamp) -> (End, Ymd) {
     ((ymd(end), local_hm(end)), ymd(end.saturating_sub(MINUTE)))
 }
 
-/// [`status_until`] in either language and clock: what Mostik anywhere would have said today.
+/// [`status_until`] as Mostik anywhere may have said it, in either language and clock, on any day up
+/// to the end ([`status_until_forms`]).
 pub fn status_until_any(until: Timestamp) -> Vec<String> {
     let (day, last) = status_end(until);
-    status_until_forms(today(), day, last)
+    status_until_forms(day, last)
 }
 
-/// [`status_until_in`] in either language and clock.
-pub fn status_until_forms(today: Ymd, day: End, last: Ymd) -> Vec<String> {
-    [(Lang::Ru, true), (Lang::Ru, false), (Lang::En, true), (Lang::En, false)]
+/// [`status_until_in`] for the end `day`, `last` the day of the minute before it, in either language
+/// and clock, seen on any day up to it: on its own day or the day before a midnight ("до 09:00", "до
+/// конца дня"), on another day of its year ("до 21 дек. 09:00", "по 23 дек.") or of the year before
+/// (with the year).
+pub fn status_until_forms(day: End, last: Ymd) -> Vec<String> {
+    let year = day.0.0;
+    let other = [(year, 6, 15), (year, 6, 16)]
         .into_iter()
-        .map(|(lang, clock24)| status_until_in(lang, clock24, today, day, last))
-        .collect()
+        .find(|&d| d != day.0 && d != last)
+        .unwrap_or((year, 6, 17));
+    let mut forms = vec![];
+    for today in [day.0, last, other, (year - 1, 0, 1)] {
+        for (lang, clock24) in [(Lang::Ru, true), (Lang::Ru, false), (Lang::En, true), (Lang::En, false)] {
+            let words = status_until_in(lang, clock24, today, day, last);
+            if !forms.contains(&words) {
+                forms.push(words);
+            }
+        }
+    }
+    forms
 }
 
 /// [`status_until`] for the end on a day at an hour and minute, `last` the day of the minute before
