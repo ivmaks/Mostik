@@ -5,8 +5,8 @@ use leptos::task::spawn_local;
 use mostik_core::*;
 
 use crate::app::{Ctx, Phase};
-use crate::bridge;
 use crate::i18n::tr;
+use crate::{bridge, time};
 
 use super::chats::open_chat;
 use super::{failed, now_mcs};
@@ -296,6 +296,13 @@ fn update_presence(s: &mut Snapshot, list: Vec<PresenceInfo>, fresh: impl Fn(&Us
         {
             incoming.until = current.until;
         }
+        if u.id == s.me && !p.status_unknown {
+            forget_outdated_sent(
+                p.status.as_ref(),
+                p.availability == Availability::DoNotDisturb,
+                p.status_at,
+            );
+        }
         let presence = match p.heartbeat_ago_ms {
             Some(_) if u.id != s.me => {
                 if fresh(&u.id) {
@@ -488,30 +495,56 @@ pub fn refresh_me(c: Ctx) {
 /// Telemost has one duration for availability, the custom status and a notification pause.
 pub enum StatusChange {
     Availability(Availability, Option<u64>),
+    /// A status of the dialog, clearing in so many seconds. During a pause the same status keeps its
+    /// own deadline: the user could not choose another.
     Custom(Option<CustomStatus>, Option<u64>),
+    /// [`Self::Custom`] with a deadline the user chose, with a suggestion, "Recent" or the list: it
+    /// has that one, also during a pause.
+    Chosen(Option<CustomStatus>, Option<u64>),
 }
 
 impl StatusChange {
-    fn resolve(self, s: &Snapshot, now: Timestamp) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
+    /// `sent` is what the dialog set last ([`sent_status`]).
+    fn resolve(
+        self,
+        s: &Snapshot,
+        now: Timestamp,
+        sent: Option<&SentStatus>,
+    ) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
         let me = s.user(&s.me);
         let deadline = |seconds: u64| now + seconds * 1_000_000;
+        let pause = s.paused.filter(|p| p.active_at(now));
+        // The status was told during a pause, with no deadline, until the clock clears the pause:
+        // also in the second after its end.
+        let told_paused = s.paused.is_some();
+        let chosen = matches!(self, Self::Chosen(..));
         match self {
             Self::Availability(availability, seconds) => {
-                let status = me
-                    .and_then(|u| u.status.as_ref())
-                    .filter(|st| st.until.is_none_or(|t| t > now))
-                    .cloned();
+                // The own deadline first, then a status past it goes whole: the same with the
+                // snapshot's deadline or, after a restart during a pause, the recorded one.
+                let status = reconcile(me.and_then(|u| u.status.as_ref()), sent, told_paused, now);
                 // A new pause sets the wire duration but leaves the status timer intact.
                 let until = seconds.map(deadline).or_else(|| status.as_ref()?.until);
                 (availability, status, until)
             }
-            Self::Custom(mut status, seconds) => {
-                let pause = s.paused.filter(|p| p.active_at(now));
+            Self::Custom(mut status, seconds) | Self::Chosen(mut status, seconds) => {
                 let until = seconds.map(deadline);
+                // A status past its own deadline is gone: one set again has the dialog's deadline.
+                let old = me
+                    .and_then(|u| u.status.as_ref())
+                    .filter(|old| own_until(old, sent, told_paused).is_none_or(|t| t > now));
                 if let Some(st) = &mut status {
                     // The pause takes the wire duration. Keep the status timer for an early resume.
-                    st.until = match me.and_then(|u| u.status.as_ref()) {
-                        Some(old) if pause.is_some() && old.emoji == st.emoji && old.text == st.text => old.until,
+                    st.until = match old {
+                        Some(old)
+                            if pause.is_some()
+                                && !chosen
+                                && old.emoji == st.emoji
+                                && (old.text == st.text
+                                    || sent.is_some_and(|r| r.agrees(old, true) && r.text == st.text)) =>
+                        {
+                            own_until(old, sent, true)
+                        }
                         _ => until,
                     };
                 }
@@ -529,19 +562,371 @@ impl StatusChange {
     }
 }
 
-/// Even a fraction of a second left must not turn a timed status into an indefinite one.
+/// The own deadline of the status `st`: the recorded one when the dialog set this very status
+/// ([`SentStatus::agrees`]), else the snapshot's. During a pause Telemost tells only the pause's
+/// duration, so after a restart the snapshot has none.
+fn own_until(st: &CustomStatus, sent: Option<&SentStatus>, paused: bool) -> Option<Timestamp> {
+    match sent.filter(|r| r.agrees(st, paused)) {
+        Some(r) => r.until,
+        None => st.until,
+    }
+}
+
+/// The status `st` Telemost tells at `now` with its own deadline ([`own_until`]), `None` once that
+/// has come.
+fn reconcile(
+    st: Option<&CustomStatus>,
+    sent: Option<&SentStatus>,
+    paused: bool,
+    now: Timestamp,
+) -> Option<CustomStatus> {
+    st.map(|st| CustomStatus {
+        until: own_until(st, sent, paused),
+        ..st.clone()
+    })
+    .filter(|st| st.until.is_none_or(|t| t > now))
+}
+
+/// Whether the record `r` is no longer of the own status Telemost tells, `st` (none if `None`): another
+/// text or emoji; told outside a pause (`paused`), another deadline; or told clearly after Mostik sent
+/// it (`told_at`, Telemost's clock), as when it is set again elsewhere, the same text included. Reading
+/// the record never forgets it: one past its deadline still tells that the status Telemost keeps
+/// during a pause is gone. "In a meeting", which Telemost puts on for a call, leaves it as it is.
+fn outdated(r: &SentStatus, st: Option<&CustomStatus>, paused: bool, told_at: Option<Timestamp>) -> bool {
+    let later = told_at.zip(r.set_at).is_some_and(|(told, set)| told > set + SET_SLACK);
+    st.is_none_or(|st| !st.in_meeting && (later || !r.agrees(st, paused)))
+}
+
+/// How much later than Mostik sent a status Telemost may say it was told: the time of the request and
+/// two clocks a little apart.
+const SET_SLACK: Timestamp = 60_000_000;
+
+/// Telemost told the own status `st` at `told_at`: a record of another one goes, and never comes back.
+fn forget_outdated_sent(st: Option<&CustomStatus>, paused: bool, told_at: Option<Timestamp>) {
+    if sent_status().is_some_and(|r| outdated(&r, st, paused, told_at)) {
+        keep_sent(None);
+    }
+}
+
+/// The pause has ended by itself at `now`. The own status gets its own deadline, the recorded one
+/// after a restart during the pause, and goes if that has come, as resuming would have it.
+pub fn end_pause(s: &mut Snapshot, now: Timestamp) {
+    let sent = sent_status();
+    s.paused = None;
+    let me = s.me.clone();
+    if let Some(u) = s.users.iter_mut().find(|u| u.id == me) {
+        if u.availability == Availability::DoNotDisturb {
+            u.availability = Availability::Default;
+        }
+        // Told during the pause: Telemost had no deadline of the status to tell.
+        u.status = reconcile(u.status.as_ref(), sent.as_ref(), true, now);
+    }
+}
+
+/// The status the dialog set last, as Telemost has it: the text the user wrote, the text sent with
+/// the end saying when it clears, and its own deadline. The dialog opens such a status with the
+/// user's text, and a pause keeps its deadline across a restart. Kept with the account, and in
+/// memory for the session, also if `localStorage` refuses it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SentStatus {
+    pub emoji: String,
+    pub text: String,
+    pub sent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    /// When Mostik sent it (µs): a status Telemost was told clearly later is another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<Timestamp>,
+    /// The text is as Telemost had it, not as the user wrote it: a status set elsewhere, sent on with
+    /// a change of availability or a pause. An end saying when it clears may have come with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+}
+
+const SENT_KEY: &str = "mostik.status.sent";
+
+/// How far Telemost's echo may put the deadline off the one sent: it counts from its own clock.
+const ECHO_SLACK: Timestamp = 5_000_000;
+
+impl SentStatus {
+    /// Whether `st` is this status: the same emoji and text sent, and a deadline that agrees. During
+    /// a pause (`paused`) Telemost tells none; otherwise one set elsewhere with the same text and
+    /// another deadline is another status.
+    pub fn agrees(&self, st: &CustomStatus, paused: bool) -> bool {
+        let deadline = match (st.until, self.until) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.abs_diff(b) <= ECHO_SLACK,
+            (None, Some(_)) => paused,
+            (Some(_), None) => false,
+        };
+        !st.in_meeting && (&self.emoji, &self.sent) == (&st.emoji, &st.text) && deadline
+    }
+}
+
+thread_local! {
+    /// The last record of the session: `None` before any, `Some(None)` after a status taken off.
+    static SENT: std::cell::RefCell<Option<Option<SentStatus>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the dialog set last ([`SentStatus`]).
+pub fn sent_status() -> Option<SentStatus> {
+    SENT.with_borrow(Clone::clone)
+        .unwrap_or_else(|| crate::storage::load(SENT_KEY))
+}
+
+/// The record goes with the account: at a sign-out or when the page leaves it.
+pub fn forget_sent() {
+    SENT.set(Some(None));
+}
+
+/// What the dialog opens the own status with ([`opened`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Opened {
+    pub text: String,
+    pub until: Option<Timestamp>,
+    /// The text is as Telemost has it, not as the user wrote it: with no record of it, here, an end
+    /// saying when it clears may have come from Mostik elsewhere.
+    pub as_told: bool,
+}
+
+/// The text and the own deadline the dialog opens `current` with: for the status it set last, the
+/// text the user wrote and the deadline recorded; for any other, its text as it is and its deadline.
+/// `None` when that deadline has come: the status is gone, even if the snapshot has not heard so.
+pub fn opened(current: &CustomStatus, sent: Option<&SentStatus>, paused: bool, now: Timestamp) -> Option<Opened> {
+    let opened = match sent.filter(|r| r.agrees(current, paused)) {
+        Some(r) => Opened {
+            text: r.text.clone(),
+            until: r.until,
+            as_told: r.told,
+        },
+        None => Opened {
+            text: current.text.clone(),
+            until: current.until,
+            as_told: true,
+        },
+    };
+    if opened.until.is_some_and(|t| t <= now) {
+        return None;
+    }
+    Some(Opened {
+        until: opened.until.filter(|_| !current.in_meeting),
+        ..opened
+    })
+}
+
+/// Records `status` the dialog set, whose text the user wrote as `text`, for tests; a status taken off
+/// leaves no record.
+#[cfg(test)]
+fn remember_sent(status: Option<&CustomStatus>, text: &str) {
+    keep_sent(status.map(|st| SentStatus {
+        emoji: st.emoji.clone(),
+        text: text.to_owned(),
+        sent: st.text.clone(),
+        until: st.until,
+        set_at: None,
+        told: false,
+    }));
+}
+
+/// Keeps `record` ([`SentStatus`]); `None` forgets the one there is.
+fn keep_sent(record: Option<SentStatus>) {
+    match &record {
+        Some(r) => crate::storage::save(SENT_KEY, r),
+        None => crate::storage::remove(SENT_KEY),
+    }
+    SENT.set(Some(record));
+}
+
+/// Even a fraction of a second left must not turn a timed status into an indefinite one, nor a
+/// deadline that came while the change waited.
 fn remaining(until: Timestamp, now: Timestamp) -> u64 {
-    (until - now).div_ceil(1_000_000)
+    until.saturating_sub(now).div_ceil(1_000_000).max(1)
+}
+
+/// How long a status text may be, with the end saying when it clears, as the status field allows.
+pub const STATUS_MAX_CHARS: usize = 100;
+
+/// The text of a status set in the dialog ends with `until`, when its own deadline is: Telemost
+/// shows others only the text. "In a meeting" that Telemost itself puts on stays as it is.
+fn tell_until(st: &mut CustomStatus, until: Option<&str>) {
+    if !st.in_meeting {
+        st.text = time::with_until(&st.text, until, STATUS_MAX_CHARS);
+    }
 }
 
 pub fn set_status(c: Ctx, change: StatusChange) {
-    let now = now_mcs();
-    let (me, (availability, status, until)) = c.snap.with_untracked(|s| (s.me.clone(), change.resolve(s, now)));
-    let duration = until.map(|t| remaining(t, now));
+    set_status_then(c, change, now_mcs(), move |result| {
+        if let Err(e) = result {
+            super::report(c, e);
+        }
+    });
+}
+
+/// What a change sends at `now`, and the record to keep once Telemost has it: `None` leaves the one
+/// there is.
+struct Outgoing {
+    availability: Availability,
+    status: Option<CustomStatus>,
+    until: Option<Timestamp>,
+    record: Option<Option<SentStatus>>,
+}
+
+/// [`StatusChange::resolve`] with `sent` ([`sent_status`]); `words` tells when a status ends.
+fn outgoing(
+    change: StatusChange,
+    s: &Snapshot,
+    now: Timestamp,
+    sent: Option<&SentStatus>,
+    words: impl Fn(Timestamp) -> String,
+) -> Outgoing {
+    // Only the dialog's status gets the end. A pause, away or active send the text as it is: the
+    // status's own deadline has not changed, and the pause's end is not the status's.
+    let custom = matches!(change, StatusChange::Custom(..) | StatusChange::Chosen(..));
+    let (availability, mut status, until) = change.resolve(s, now, sent);
+    let written = status.as_ref().map(|st| st.text.clone()).unwrap_or_default();
+    if custom && let Some(st) = &mut status {
+        let words = st.until.map(&words);
+        tell_until(st, words.as_deref());
+    }
+    // Any change records the status it sends with its own deadline and when: a pause turned on keeps
+    // it across a restart, also for a status set elsewhere, and a record of another status goes. A
+    // status sent on keeps the text the user wrote, and one set elsewhere is recorded as Telemost has
+    // it. Not "In a meeting", which Telemost takes off after the call.
+    let record = match &status {
+        Some(st) if st.in_meeting => None,
+        None => Some(None),
+        Some(st) => Some(Some(match sent.filter(|r| !custom && r.agrees(st, false)) {
+            Some(r) => SentStatus {
+                until: st.until,
+                set_at: Some(now),
+                ..r.clone()
+            },
+            None => SentStatus {
+                emoji: st.emoji.clone(),
+                text: if custom { written } else { st.text.clone() },
+                sent: st.text.clone(),
+                until: st.until,
+                set_at: Some(now),
+                told: !custom,
+            },
+        })),
+    };
+    Outgoing {
+        availability,
+        status,
+        until,
+        record,
+    }
+}
+
+/// Status changes go one at a time, in the order asked for: the next one is reckoned and goes once
+/// Telemost has answered the one before, from what that left. A change waiting last gives its place
+/// only to one of the same kind ([`same_kind`]).
+pub(crate) struct StatusQueue<T> {
+    busy: bool,
+    waiting: std::collections::VecDeque<T>,
+}
+
+impl<T> StatusQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            busy: false,
+            waiting: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// `item` is asked for: `Ok` to go now, or, while one is on its way, `Err` with the one waiting
+    /// last that it takes the place of, if `same` as it.
+    pub(crate) fn ask(&mut self, item: T, same: impl Fn(&T, &T) -> bool) -> Result<T, Option<T>> {
+        if !self.busy {
+            self.busy = true;
+            return Ok(item);
+        }
+        if let Some(last) = self.waiting.back_mut()
+            && same(last, &item)
+        {
+            return Err(Some(std::mem::replace(last, item)));
+        }
+        self.waiting.push_back(item);
+        Err(None)
+    }
+
+    /// The one on its way is answered: the next to go, if one waits.
+    pub(crate) fn answered(&mut self) -> Option<T> {
+        let next = self.waiting.pop_front();
+        self.busy = next.is_some();
+        next
+    }
+}
+
+/// Whether `later` may take the place of `earlier` waiting: availability of availability, a pause
+/// of a pause. A status of the dialog never gives its place, nor takes another's.
+pub(crate) fn same_kind(earlier: &StatusChange, later: &StatusChange) -> bool {
+    let kind = |change: &StatusChange| match change {
+        StatusChange::Availability(Availability::DoNotDisturb, _) => Some(true),
+        StatusChange::Availability(..) => Some(false),
+        StatusChange::Custom(..) | StatusChange::Chosen(..) => None,
+    };
+    kind(earlier).is_some() && kind(earlier) == kind(later)
+}
+
+/// What is told of a status change: applied, not sent (another took its place), or the error.
+type Done = Box<dyn FnOnce(Result<bool, String>)>;
+
+thread_local! {
+    static STATUS_QUEUE: std::cell::RefCell<StatusQueue<(StatusChange, Timestamp, Done)>> =
+        const { std::cell::RefCell::new(StatusQueue::new()) };
+}
+
+/// [`set_status`] as counted at `now`, then `done` with Telemost's answer: `true` once applied,
+/// `false` when a change of the same kind asked for later took its place before it went, or the error
+/// in the words of the interface. One asked for while another is on its way goes after it, its
+/// deadline still counted from `now`.
+pub fn set_status_then(
+    c: Ctx,
+    change: StatusChange,
+    now: Timestamp,
+    done: impl FnOnce(Result<bool, String>) + 'static,
+) {
+    let done: Done = Box::new(done);
+    if !c.live {
+        return send_change(c, change, now, done);
+    }
+    match STATUS_QUEUE.with_borrow_mut(|q| q.ask((change, now, done), |a, b| same_kind(&a.0, &b.0))) {
+        Ok((change, now, done)) => send_change(c, change, now, done),
+        Err(replaced) => {
+            if let Some((_, _, done)) = replaced {
+                done(Ok(false));
+            }
+        }
+    }
+}
+
+/// Sends `change`, reckoned at `now`, when it was asked for, from what the snapshot has; then the one
+/// waiting. The time left is counted when it goes.
+fn send_change(c: Ctx, change: StatusChange, now: Timestamp, done: Done) {
+    let (me, out) = c.snap.with_untracked(|s| {
+        let sent = sent_status();
+        (
+            s.me.clone(),
+            outgoing(change, s, now, sent.as_ref(), time::status_until),
+        )
+    });
+    let Outgoing {
+        availability,
+        status,
+        until,
+        record,
+    } = out;
+    let duration = until.map(|t| remaining(t, now_mcs()));
     let (emoji, text) = status
         .clone()
         .map_or((String::new(), String::new()), |s| (s.emoji, s.text));
     let apply = move |c: Ctx| {
+        // Recorded once Telemost has it.
+        if let Some(record) = record {
+            keep_sent(record);
+        }
         apply_presence(
             c,
             vec![PresenceInfo {
@@ -552,6 +937,7 @@ pub fn set_status(c: Ctx, change: StatusChange) {
                 status: status.clone(),
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: None,
             }],
         );
         // What Telemost will say in the `status` bucket a moment later.
@@ -561,14 +947,84 @@ pub fn set_status(c: Ctx, change: StatusChange) {
         }
     };
     if !c.live {
-        return apply(c);
+        apply(c);
+        return done(Ok(true));
     }
     spawn_local(async move {
-        match bridge::set_status(availability.code(), &emoji, &text, duration).await {
-            Ok(()) => apply(c),
-            Err(e) => failed(c, tr().err_status, e),
+        let result = match bridge::set_status(availability.code(), &emoji, &text, duration).await {
+            Ok(()) => {
+                apply(c);
+                Ok(true)
+            }
+            Err(e) => Err(format!("{}: {}", tr().err_status, super::in_own_words(&e.to_string()))),
+        };
+        done(result);
+        if let Some((change, now, done)) = STATUS_QUEUE.with_borrow_mut(StatusQueue::answered) {
+            send_change(c, change, now, done);
         }
     });
+}
+
+/// A change [`prepare`]d for tests, to be [`confirm`]ed.
+#[cfg(test)]
+pub(crate) struct Pending(Outgoing);
+
+/// [`set_status_then`] up to the request, on `s` at `now`, for tests.
+#[cfg(test)]
+pub(crate) fn prepare(s: &Snapshot, change: StatusChange, now: Timestamp) -> Pending {
+    let sent = sent_status();
+    Pending(outgoing(change, s, now, sent.as_ref(), |t| {
+        format!("до {}", t / 60_000_000)
+    }))
+}
+
+/// Telemost's yes to `p`, for tests: the record kept and the status applied as [`set_status_then`]
+/// does.
+#[cfg(test)]
+pub(crate) fn confirm(s: &mut Snapshot, Pending(out): Pending) {
+    if let Some(record) = out.record {
+        keep_sent(record);
+    }
+    let info = PresenceInfo {
+        user: s.me.clone(),
+        heartbeat_ago_ms: None,
+        heartbeat_at_ms: None,
+        availability: out.availability,
+        status: out.status,
+        status_unknown: false,
+        heartbeat_unknown: false,
+        status_at: None,
+    };
+    update_presence(s, vec![info], |_| false);
+    s.paused = (out.availability == Availability::DoNotDisturb).then_some(Pause { until: out.until });
+}
+
+/// [`set_status_then`] that Telemost says yes to, on `s` at `now`, for tests. Returns what goes to
+/// Telemost.
+#[cfg(test)]
+pub(crate) fn send_now(
+    s: &mut Snapshot,
+    change: StatusChange,
+    now: Timestamp,
+) -> (Availability, Option<CustomStatus>, Option<Timestamp>) {
+    let p = prepare(s, change, now);
+    let wire = (p.0.availability, p.0.status.clone(), p.0.until);
+    confirm(s, p);
+    wire
+}
+
+/// Mostik restarted, for tests: the record is only in `localStorage`, and during a pause Telemost
+/// tells the own status with no deadline.
+#[cfg(test)]
+pub(crate) fn restart(s: &mut Snapshot) {
+    SENT.set(None);
+    let paused = s.paused.is_some();
+    let me = s.me.clone();
+    if let Some(st) = s.users.iter_mut().find(|u| u.id == me).and_then(|u| u.status.as_mut())
+        && paused
+    {
+        st.until = None;
+    }
 }
 
 #[cfg(test)]
@@ -584,17 +1040,17 @@ mod tests {
         let end = now + 3_600_000_000;
         s.paused = Some(Pause { until: Some(end) });
         for (st, seconds) in [(status.clone(), None), (status.clone(), Some(1800)), (None, None)] {
-            let (a, saved, until) = StatusChange::Custom(st.clone(), seconds).resolve(&s, now);
+            let (a, saved, until) = StatusChange::Custom(st.clone(), seconds).resolve(&s, now, None);
             assert_eq!(a, Availability::DoNotDisturb);
             assert_eq!(remaining(until.unwrap(), now), 3600);
             assert_eq!(saved, st);
         }
         s.users.iter_mut().find(|u| u.id == s.me).unwrap().availability = Availability::DoNotDisturb;
-        let (a, _, until) = StatusChange::Custom(status.clone(), Some(1800)).resolve(&s, end);
+        let (a, _, until) = StatusChange::Custom(status.clone(), Some(1800)).resolve(&s, end, None);
         assert_eq!(a, Availability::Default);
         assert_eq!(until, Some(end + 1_800_000_000));
         s.paused = Some(Pause { until: None });
-        assert_eq!(StatusChange::Custom(status, Some(1800)).resolve(&s, now).2, None);
+        assert_eq!(StatusChange::Custom(status, Some(1800)).resolve(&s, now, None).2, None);
     }
 
     #[test]
@@ -623,7 +1079,8 @@ mod tests {
             if edit_emoji {
                 edited.emoji = "🏖".into();
             }
-            let (availability, status, until) = StatusChange::Custom(Some(edited), seconds).resolve(&s, 100_000_000);
+            let (availability, status, until) =
+                StatusChange::Custom(Some(edited), seconds).resolve(&s, 100_000_000, None);
             assert_eq!(availability, Availability::DoNotDisturb);
             assert_eq!(until, Some(1_800_000_000));
             let mut echo = PresenceInfo {
@@ -634,11 +1091,13 @@ mod tests {
                 status,
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: None,
             };
             update_presence(&mut s, vec![echo.clone()], |_| false);
             echo.status.as_mut().unwrap().until = None;
             update_presence(&mut s, vec![echo], |_| false);
-            let (_, saved, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, 300_000_000);
+            let (_, saved, until) =
+                StatusChange::Availability(Availability::Default, None).resolve(&s, 300_000_000, None);
             assert_eq!(saved.unwrap().until, expected);
             assert_eq!(until, expected);
         }
@@ -648,20 +1107,20 @@ mod tests {
     fn changing_availability_sends_only_the_time_left_on_the_status() {
         let mut s = mostik_core::mock::demo(0);
         let status = s.user(&s.me).unwrap().status.clone();
-        let (_, timed, end) = StatusChange::Custom(status, Some(3600)).resolve(&s, 0);
+        let (_, timed, end) = StatusChange::Custom(status, Some(3600)).resolve(&s, 0, None);
         s.users.iter_mut().find(|u| u.id == s.me).unwrap().status = timed;
         for a in [Availability::Away, Availability::Default] {
             let now = 600_000_000;
-            let (_, status, until) = StatusChange::Availability(a, None).resolve(&s, now);
+            let (_, status, until) = StatusChange::Availability(a, None).resolve(&s, now, None);
             assert_eq!(status.unwrap().until, end);
             assert_eq!(remaining(until.unwrap(), now), 3000);
             assert_eq!(remaining(until.unwrap(), end.unwrap() - 1), 1);
             assert_eq!(
-                StatusChange::Availability(a, None).resolve(&s, end.unwrap()),
+                StatusChange::Availability(a, None).resolve(&s, end.unwrap(), None),
                 (a, None, None)
             );
         }
-        let (_, status, until) = StatusChange::Availability(Availability::DoNotDisturb, Some(60)).resolve(&s, 0);
+        let (_, status, until) = StatusChange::Availability(Availability::DoNotDisturb, Some(60)).resolve(&s, 0, None);
         assert_eq!(until, Some(60_000_000));
         assert_eq!(status.unwrap().until, end);
     }
@@ -671,10 +1130,10 @@ mod tests {
         for seconds in [None, Some(4 * 3600), Some(60)] {
             let mut s = mostik_core::mock::demo(0);
             let original = s.user(&s.me).unwrap().status.clone();
-            let (_, status, end) = StatusChange::Custom(original, seconds).resolve(&s, 0);
+            let (_, status, end) = StatusChange::Custom(original, seconds).resolve(&s, 0, None);
             s.users.iter_mut().find(|u| u.id == s.me).unwrap().status = status;
             let (availability, status, until) =
-                StatusChange::Availability(Availability::DoNotDisturb, Some(1800)).resolve(&s, 0);
+                StatusChange::Availability(Availability::DoNotDisturb, Some(1800)).resolve(&s, 0, None);
             assert_eq!(until, Some(1_800_000_000));
             assert_eq!(status.as_ref().unwrap().until, end);
             s.paused = Some(Pause { until });
@@ -686,13 +1145,14 @@ mod tests {
                 status,
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: None,
             };
             update_presence(&mut s, vec![echo.clone()], |_| false);
             echo.status.as_mut().unwrap().until = None;
             update_presence(&mut s, vec![echo.clone()], |_| false);
             let now = 300_000_000;
             for a in [Availability::Default, Availability::Away] {
-                let (_, saved, until) = StatusChange::Availability(a, None).resolve(&s, now);
+                let (_, saved, until) = StatusChange::Availability(a, None).resolve(&s, now, None);
                 if seconds == Some(60) {
                     assert_eq!((saved, until), (None, None));
                 } else {
@@ -703,10 +1163,665 @@ mod tests {
             // Another device changed the status during the pause. Its own timer is unknown.
             echo.status.as_mut().unwrap().text = "Other".into();
             update_presence(&mut s, vec![echo], |_| false);
-            let (_, saved, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, now);
+            let (_, saved, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, now, None);
             assert_eq!(saved.unwrap().text, "Other");
             assert_eq!(until, None);
         }
+    }
+
+    fn me(s: &mut Snapshot) -> &mut User {
+        let id = s.me.clone();
+        s.users.iter_mut().find(|u| u.id == id).unwrap()
+    }
+
+    fn lunch(text: &str) -> CustomStatus {
+        CustomStatus {
+            until: None,
+            emoji: "🍔".into(),
+            text: text.into(),
+            in_meeting: false,
+        }
+    }
+
+    /// Set in the dialog, echoed by Telemost a little off, opened the next day with another clock:
+    /// the dialog has the user's text back, brackets of the user's included, and saving it again
+    /// gives one end. Away sends the text as it is.
+    #[test]
+    fn the_dialog_gets_back_the_text_the_user_wrote() {
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        me(&mut s).availability = Availability::Default;
+        let hour = 3_600_000_000;
+        let (_, status, _) = StatusChange::Custom(Some(lunch("Обед (до 15:30)")), Some(16 * 3600)).resolve(&s, 0, None);
+        let mut st = status.unwrap();
+        tell_until(&mut st, Some("до 20 дек. 09:00"));
+        assert_eq!(st.text, "Обед (до 15:30) (до 20 дек. 09:00)");
+        remember_sent(Some(&st), "Обед (до 15:30)");
+        let sent = sent_status().unwrap();
+        me(&mut s).status = Some(CustomStatus {
+            until: Some(16 * hour + 700_000),
+            ..st.clone()
+        });
+        let (_, resent, _) = StatusChange::Availability(Availability::Away, None).resolve(&s, hour, Some(&sent));
+        assert_eq!(resent.unwrap().text, st.text);
+        let current = me(&mut s).status.clone().unwrap();
+        let Opened { text, until, .. } = opened(&current, Some(&sent), false, 10 * hour).unwrap();
+        assert_eq!((text.as_str(), until), ("Обед (до 15:30)", Some(16 * hour)));
+        let (_, status, _) =
+            StatusChange::Custom(Some(lunch(&text)), Some(6 * 3600)).resolve(&s, 10 * hour, Some(&sent));
+        let mut again = status.unwrap();
+        tell_until(&mut again, Some("until 4:00 PM"));
+        assert_eq!(again.text, "Обед (до 15:30) (until 4:00 PM)");
+        // Another status, set elsewhere, opens as it is.
+        let other = CustomStatus {
+            text: "Обед (до 20 дек. 09:00)".into(),
+            ..current.clone()
+        };
+        assert_eq!(
+            opened(&other, Some(&sent), false, 10 * hour).unwrap().text,
+            "Обед (до 20 дек. 09:00)"
+        );
+        // Taking the status off forgets it.
+        remember_sent(None, "");
+        assert_eq!(sent_status(), None);
+    }
+
+    /// After a restart during a pause the snapshot has no deadline of the status, the record has:
+    /// resuming sends it, and the dialog opens with it.
+    #[test]
+    fn a_pause_after_a_restart_keeps_the_recorded_deadline() {
+        let mut s = mostik_core::mock::demo(0);
+        let (now, own, pause_end) = (100_000_000, 3_000_000_000, 5_000_000_000);
+        s.paused = Some(Pause { until: Some(pause_end) });
+        me(&mut s).availability = Availability::DoNotDisturb;
+        me(&mut s).status = Some(lunch("Обед (до 00:50)"));
+        let sent = SentStatus {
+            emoji: "🍔".into(),
+            text: "Обед".into(),
+            sent: "Обед (до 00:50)".into(),
+            until: Some(own),
+            set_at: None,
+            told: false,
+        };
+        let (a, status, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, now, Some(&sent));
+        assert_eq!(
+            (a, status.unwrap().until, until),
+            (Availability::Default, Some(own), Some(own))
+        );
+        let (_, status, until) = StatusChange::Custom(Some(lunch("Обед")), None).resolve(&s, now, Some(&sent));
+        assert_eq!((status.unwrap().until, until), (Some(own), Some(pause_end)));
+        assert_eq!(
+            opened(me(&mut s).status.as_ref().unwrap(), Some(&sent), true, now).map(|o| (o.text, o.until)),
+            Some(("Обед".into(), Some(own)))
+        );
+        // The same status chosen anew has no record of its own deadline.
+        let (_, status, _) = StatusChange::Custom(Some(lunch("Обед (до 00:50)")), None).resolve(&s, now, None);
+        assert_eq!(status.unwrap().until, None);
+    }
+
+    /// An own deadline that has come during a pause takes the status off: resuming sends none, the
+    /// dialog opens empty, and the status saved again has the dialog's deadline, not the past one.
+    #[test]
+    fn an_own_deadline_gone_during_a_pause_is_none() {
+        let mut s = mostik_core::mock::demo(0);
+        let (own, now, pause_end) = (1_000_000_000, 2_000_000_000, 5_000_000_000);
+        s.paused = Some(Pause { until: Some(pause_end) });
+        me(&mut s).availability = Availability::DoNotDisturb;
+        me(&mut s).status = Some(lunch("Обед (до 00:16)"));
+        let sent = SentStatus {
+            emoji: "🍔".into(),
+            text: "Обед".into(),
+            sent: "Обед (до 00:16)".into(),
+            until: Some(own),
+            set_at: None,
+            told: false,
+        };
+        let (_, status, until) = StatusChange::Custom(Some(lunch("Обед")), None).resolve(&s, now, Some(&sent));
+        assert_eq!((status.unwrap().until, until), (None, Some(pause_end)));
+        let (_, status, until) = StatusChange::Availability(Availability::Default, None).resolve(&s, now, Some(&sent));
+        assert_eq!((status, until), (None, None));
+        assert_eq!(
+            opened(me(&mut s).status.as_ref().unwrap(), Some(&sent), true, now),
+            None
+        );
+        // So is the snapshot's own one that has come.
+        me(&mut s).status.as_mut().unwrap().until = Some(own);
+        let (_, status, _) = StatusChange::Custom(Some(lunch("Обед (до 00:16)")), None).resolve(&s, now, None);
+        assert_eq!(status.unwrap().until, None);
+    }
+
+    /// Resuming from a pause gives the same with and without a restart: before the own deadline
+    /// the status keeps it, after it the status is gone. After a restart Telemost tells the status
+    /// with no deadline during the pause, without one Mostik has kept its timer.
+    #[test]
+    fn resuming_from_a_pause_does_not_depend_on_a_restart() {
+        let (own, pause_end) = (3_000_000_000, 5_000_000_000);
+        let sent = SentStatus {
+            emoji: "🍔".into(),
+            text: "Обед".into(),
+            sent: "Обед (до 00:50)".into(),
+            until: Some(own),
+            set_at: None,
+            told: false,
+        };
+        for restarted in [false, true] {
+            for (now, expected) in [
+                (own - 1_000_000, (Some(Some(own)), Some(own))),
+                (own, (None, None)),
+                (own + 1_000_000, (None, None)),
+            ] {
+                let mut s = mostik_core::mock::demo(0);
+                s.paused = Some(Pause { until: Some(pause_end) });
+                me(&mut s).availability = Availability::DoNotDisturb;
+                me(&mut s).status = Some(CustomStatus {
+                    until: (!restarted).then_some(own),
+                    ..lunch("Обед (до 00:50)")
+                });
+                let (a, status, until) =
+                    StatusChange::Availability(Availability::Default, None).resolve(&s, now, Some(&sent));
+                assert_eq!(a, Availability::Default);
+                assert_eq!(
+                    (status.map(|st| st.until), until),
+                    expected,
+                    "restarted {restarted}, at {now}"
+                );
+                let opened = opened(me(&mut s).status.as_ref().unwrap(), Some(&sent), true, now);
+                assert_eq!(
+                    opened.map(|o| o.until),
+                    expected.0,
+                    "opened, restarted {restarted}, at {now}"
+                );
+            }
+        }
+    }
+
+    /// Outside a pause the record is of the status only with its deadline, give or take Telemost's
+    /// clock: one set elsewhere with the same text and another deadline, or none, opens as it is.
+    #[test]
+    fn a_record_with_another_deadline_is_of_another_status() {
+        let own = 3_600_000_000;
+        let sent = SentStatus {
+            emoji: "🍔".into(),
+            text: "Обед".into(),
+            sent: "Обед (до 01:00)".into(),
+            until: Some(own),
+            set_at: None,
+            told: false,
+        };
+        let at = |until: Option<Timestamp>| CustomStatus {
+            until,
+            ..lunch("Обед (до 01:00)")
+        };
+        let text = |until, paused| opened(&at(until), Some(&sent), paused, 0).unwrap().text;
+        assert_eq!(text(Some(own + ECHO_SLACK), false), "Обед");
+        assert_eq!(text(Some(own - ECHO_SLACK), false), "Обед");
+        assert_eq!(text(Some(own + ECHO_SLACK + 1), false), "Обед (до 01:00)");
+        assert_eq!(text(None, false), "Обед (до 01:00)");
+        assert_eq!(text(None, true), "Обед");
+        // A record with no deadline is of a status with none.
+        let never = SentStatus {
+            until: None,
+            ..sent.clone()
+        };
+        assert!(never.agrees(&at(None), false));
+        assert!(!never.agrees(&at(Some(own)), false));
+        assert!(!never.agrees(&at(Some(own)), true));
+        // Nor is "In a meeting" or another emoji.
+        assert!(!sent.agrees(
+            &CustomStatus {
+                in_meeting: true,
+                ..at(Some(own))
+            },
+            false
+        ));
+        assert!(!sent.agrees(
+            &CustomStatus {
+                emoji: "☕".into(),
+                ..at(Some(own))
+            },
+            false
+        ));
+        // Outside a pause the snapshot's deadline that disagrees is the one resuming keeps.
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        me(&mut s).status = Some(at(Some(2 * own)));
+        let (_, status, _) = StatusChange::Availability(Availability::Away, None).resolve(&s, 0, Some(&sent));
+        assert_eq!(status.unwrap().until, Some(2 * own));
+    }
+
+    /// The record of the session stays in memory, also if `localStorage` refuses it, and goes with
+    /// the account.
+    #[test]
+    fn the_record_is_forgotten_with_the_account() {
+        let st = CustomStatus {
+            until: Some(1),
+            ..lunch("Обед (до 01:00)")
+        };
+        remember_sent(Some(&st), "Обед");
+        crate::storage::remove(SENT_KEY);
+        assert_eq!(sent_status().map(|r| r.text), Some("Обед".into()));
+        remember_sent(Some(&st), "Обед");
+        forget_sent();
+        assert_eq!(sent_status(), None);
+        remember_sent(None, "");
+        assert_eq!(
+            (sent_status(), crate::storage::load::<SentStatus>(SENT_KEY)),
+            (None, None)
+        );
+    }
+
+    const MINUTE: Timestamp = 60_000_000;
+
+    fn at(h: u64, m: u64) -> Timestamp {
+        (h * 60 + m) * MINUTE
+    }
+
+    fn fresh() -> Snapshot {
+        remember_sent(None, "");
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        me(&mut s).availability = Availability::Default;
+        s
+    }
+
+    /// The pause ends by itself: a status whose own deadline came during it goes, one with a later
+    /// deadline keeps it, and "Away" then sends the same; with and without a restart during the pause.
+    #[test]
+    fn a_pause_ending_by_itself_keeps_the_own_deadline() {
+        for restarted in [false, true] {
+            for (minutes, expected) in [(30, None), (120, Some(at(17, 0)))] {
+                let mut s = fresh();
+                send_now(
+                    &mut s,
+                    StatusChange::Custom(Some(lunch("Обед")), Some(minutes * 60)),
+                    at(15, 0),
+                );
+                send_now(
+                    &mut s,
+                    StatusChange::Availability(Availability::DoNotDisturb, Some(3600)),
+                    at(15, 0),
+                );
+                if restarted {
+                    restart(&mut s);
+                }
+                end_pause(&mut s, at(16, 1));
+                let what = format!("restarted {restarted}, {minutes} minutes");
+                assert_eq!(s.paused, None);
+                assert_eq!(me(&mut s).availability, Availability::Default);
+                assert_eq!(
+                    me(&mut s).status.as_ref().map(|st| st.until),
+                    expected.map(Some),
+                    "{what}"
+                );
+                let (_, status, until) =
+                    send_now(&mut s, StatusChange::Availability(Availability::Away, None), at(16, 1));
+                assert_eq!(
+                    (status.map(|st| st.until), until),
+                    (expected.map(Some), expected),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// Turning a pause on records the status it keeps with its own deadline. A record of a status
+    /// gone does not come back for the same text set elsewhere with no deadline, and resuming early
+    /// keeps that status; a status set elsewhere with a deadline keeps it across a restart.
+    #[test]
+    fn a_pause_turned_on_records_the_status_it_keeps() {
+        for restarted in [false, true] {
+            let mut s = fresh();
+            // The end does not fit: the text sent is the text written.
+            let long = "я".repeat(95);
+            send_now(
+                &mut s,
+                StatusChange::Custom(Some(lunch(&long)), Some(30 * 60)),
+                at(15, 0),
+            );
+            assert_eq!(
+                sent_status().map(|r| (r.sent, r.until)),
+                Some((long.clone(), Some(at(15, 30))))
+            );
+            me(&mut s).status = Some(lunch(&long));
+            send_now(
+                &mut s,
+                StatusChange::Availability(Availability::DoNotDisturb, Some(3600)),
+                at(16, 0),
+            );
+            assert_eq!(sent_status().map(|r| r.until), Some(None));
+            if restarted {
+                restart(&mut s);
+            }
+            let (_, status, until) = send_now(
+                &mut s,
+                StatusChange::Availability(Availability::Default, None),
+                at(16, 10),
+            );
+            assert_eq!(
+                (status.map(|st| st.text), until),
+                (Some(long), None),
+                "restarted {restarted}"
+            );
+
+            let mut s = fresh();
+            me(&mut s).status = Some(CustomStatus {
+                until: Some(at(17, 0)),
+                ..lunch("Кофе")
+            });
+            send_now(
+                &mut s,
+                StatusChange::Availability(Availability::DoNotDisturb, Some(3600)),
+                at(15, 0),
+            );
+            if restarted {
+                restart(&mut s);
+            }
+            let (_, status, until) = send_now(
+                &mut s,
+                StatusChange::Availability(Availability::Default, None),
+                at(15, 10),
+            );
+            assert_eq!(
+                (status.map(|st| (st.text, st.until)), until),
+                (Some(("Кофе".into(), Some(at(17, 0)))), Some(at(17, 0))),
+                "restarted {restarted}"
+            );
+        }
+    }
+
+    /// Telemost tells the own status, as a push or a poll would.
+    fn told(s: &mut Snapshot, availability: Availability, status: Option<CustomStatus>) {
+        told_at(s, availability, status, None);
+    }
+
+    /// [`told`], with when Telemost was told it.
+    fn told_at(s: &mut Snapshot, availability: Availability, status: Option<CustomStatus>, at: Option<Timestamp>) {
+        let info = PresenceInfo {
+            user: s.me.clone(),
+            heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
+            availability,
+            status,
+            status_unknown: false,
+            heartbeat_unknown: false,
+            status_at: at,
+        };
+        update_presence(s, vec![info], |_| false);
+    }
+
+    /// Monday: "Дом" until the end of the day, set here. Tuesday: the same set elsewhere and a pause
+    /// turned on there. Mostik here starts and first hears of the status already paused: told a day
+    /// after the record, it is another, and resuming keeps it. Its own echo, a little off, is not.
+    #[test]
+    fn a_status_told_long_after_the_record_is_another() {
+        let day = 24 * 60 * MINUTE;
+        let mut s = fresh();
+        let (_, sent, _) = send_now(
+            &mut s,
+            StatusChange::Custom(Some(lunch("Дом")), Some(9 * 3600)),
+            at(15, 0),
+        );
+        let sent = sent.unwrap();
+        told_at(
+            &mut s,
+            Availability::Default,
+            Some(sent.clone()),
+            Some(at(15, 0) + 2_000_000),
+        );
+        assert!(sent_status().is_some());
+        restart(&mut s);
+        me(&mut s).status = None;
+        let paused = CustomStatus {
+            until: None,
+            ..sent.clone()
+        };
+        told_at(&mut s, Availability::DoNotDisturb, Some(paused), Some(at(10, 0) + day));
+        s.paused = Some(Pause {
+            until: Some(at(11, 0) + day),
+        });
+        assert_eq!(sent_status(), None);
+        let (_, status, until) = send_now(
+            &mut s,
+            StatusChange::Availability(Availability::Default, None),
+            at(10, 30) + day,
+        );
+        assert_eq!(
+            (status.map(|st| (st.text, st.until)), until),
+            (Some((sent.text, None)), None)
+        );
+    }
+
+    /// A status set elsewhere with its end in the text, sent on with "Away", is recorded as Telemost
+    /// has it: the dialog may still take that end off. One of the dialog's keeps the text the user
+    /// wrote, with the time sent anew.
+    #[test]
+    fn a_status_sent_on_keeps_whose_text_it_is() {
+        let mut s = fresh();
+        me(&mut s).status = Some(CustomStatus {
+            until: Some(at(15, 30)),
+            ..lunch("Обед (до 15:30)")
+        });
+        send_now(&mut s, StatusChange::Availability(Availability::Away, None), at(15, 0));
+        let r = sent_status().unwrap();
+        assert!(r.told);
+        assert_eq!((r.text.as_str(), r.until), ("Обед (до 15:30)", Some(at(15, 30))));
+        let current = me(&mut s).status.clone().unwrap();
+        let o = opened(&current, Some(&r), false, at(15, 1)).unwrap();
+        assert_eq!(
+            (o.text.as_str(), o.until, o.as_told),
+            ("Обед (до 15:30)", Some(at(15, 30)), true)
+        );
+
+        let mut s = fresh();
+        send_now(
+            &mut s,
+            StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+            at(15, 0),
+        );
+        let before = sent_status().unwrap();
+        send_now(&mut s, StatusChange::Availability(Availability::Away, None), at(15, 5));
+        let after = sent_status().unwrap();
+        assert_eq!(
+            (after.text.as_str(), after.told, after.until, after.set_at),
+            ("Обед", false, before.until, Some(at(15, 5)))
+        );
+    }
+
+    /// One change at a time, in the order asked for: a waiting one gives its place only to one of
+    /// the same kind asked for right after it; the queue is idle once the last is answered.
+    #[test]
+    fn status_changes_go_one_at_a_time_in_order() {
+        let mut q = StatusQueue::new();
+        let same = |a: &(char, u8), b: &(char, u8)| a.0 == b.0;
+        assert_eq!(q.ask(('a', 1), same), Ok(('a', 1)));
+        assert_eq!(q.ask(('c', 2), same), Err(None));
+        assert_eq!(q.ask(('a', 3), same), Err(None));
+        assert_eq!(q.ask(('a', 4), same), Err(Some(('a', 3))));
+        assert_eq!(q.answered(), Some(('c', 2)));
+        assert_eq!(q.answered(), Some(('a', 4)));
+        assert_eq!(q.answered(), None);
+        assert_eq!(q.ask(('c', 5), same), Ok(('c', 5)));
+        let away = || StatusChange::Availability(Availability::Away, None);
+        let pause = || StatusChange::Availability(Availability::DoNotDisturb, Some(60));
+        let custom = || StatusChange::Custom(None, None);
+        assert!(same_kind(
+            &away(),
+            &StatusChange::Availability(Availability::Default, None)
+        ));
+        assert!(same_kind(&pause(), &pause()));
+        assert!(!same_kind(&away(), &pause()));
+        assert!(!same_kind(&custom(), &custom()));
+        assert!(!same_kind(&custom(), &away()));
+        assert!(!same_kind(&away(), &StatusChange::Chosen(None, None)));
+        assert_eq!(remaining(1_000_000, 2_000_000), 1);
+    }
+
+    /// Reading the record never forgets it, also past its deadline. It goes once Telemost tells
+    /// another status or none, or, outside a pause, another deadline; "In a meeting", a status told
+    /// during a pause with no deadline and one not told at all leave it.
+    #[test]
+    fn a_record_goes_only_with_its_status() {
+        let mut s = fresh();
+        let (_, status, _) = send_now(
+            &mut s,
+            StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+            at(15, 0),
+        );
+        let status = status.unwrap();
+        let record = sent_status();
+        assert!(record.is_some());
+        let mut info = PresenceInfo {
+            user: s.me.clone(),
+            heartbeat_ago_ms: None,
+            heartbeat_at_ms: None,
+            availability: Availability::Default,
+            status: None,
+            status_unknown: true,
+            heartbeat_unknown: false,
+            status_at: None,
+        };
+        update_presence(&mut s, vec![info.clone()], |_| false);
+        let meeting = CustomStatus {
+            in_meeting: true,
+            ..lunch("Встреча")
+        };
+        told(&mut s, Availability::Default, Some(meeting));
+        told(
+            &mut s,
+            Availability::DoNotDisturb,
+            Some(CustomStatus {
+                until: None,
+                ..status.clone()
+            }),
+        );
+        let echo = CustomStatus {
+            until: status.until.map(|t| t + 2_000_000),
+            ..status.clone()
+        };
+        told(&mut s, Availability::Default, Some(echo));
+        assert_eq!(sent_status(), record);
+        assert_eq!((sent_status(), sent_status()), (record.clone(), record.clone()));
+        told(
+            &mut s,
+            Availability::Default,
+            Some(CustomStatus {
+                until: None,
+                ..status.clone()
+            }),
+        );
+        assert_eq!(sent_status(), None);
+
+        for other in [None, Some(lunch("Кофе"))] {
+            let mut s = fresh();
+            send_now(
+                &mut s,
+                StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+                at(15, 0),
+            );
+            info.status_unknown = false;
+            info.status = other;
+            update_presence(&mut s, vec![info.clone()], |_| false);
+            assert_eq!(sent_status(), None);
+        }
+    }
+
+    /// The deadline comes during a pause and the dialog is opened and closed before resuming: the
+    /// record still tells the status is past, so resuming and the pause's own end take it off; with
+    /// and without a restart.
+    #[test]
+    fn opening_the_dialog_after_the_deadline_keeps_it_for_resuming() {
+        for restarted in [false, true] {
+            for ends_by_itself in [false, true] {
+                let mut s = fresh();
+                send_now(
+                    &mut s,
+                    StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+                    at(15, 0),
+                );
+                send_now(
+                    &mut s,
+                    StatusChange::Availability(Availability::DoNotDisturb, Some(3600)),
+                    at(15, 0),
+                );
+                if restarted {
+                    restart(&mut s);
+                }
+                for minute in [31, 32] {
+                    let current = me(&mut s).status.clone().unwrap();
+                    assert_eq!(opened(&current, sent_status().as_ref(), true, at(15, minute)), None);
+                }
+                let what = format!("restarted {restarted}, by itself {ends_by_itself}");
+                if ends_by_itself {
+                    end_pause(&mut s, at(16, 1));
+                    assert_eq!(me(&mut s).status, None, "{what}");
+                } else {
+                    let resumed = send_now(
+                        &mut s,
+                        StatusChange::Availability(Availability::Default, None),
+                        at(15, 35),
+                    );
+                    assert_eq!(resumed, (Availability::Default, None, None), "{what}");
+                }
+            }
+        }
+    }
+
+    /// A status of the dialog until 15:30; at 15:10 the same text with no deadline is set elsewhere,
+    /// then a pause is turned on elsewhere: resuming here keeps that status, with and without a
+    /// restart during the pause.
+    #[test]
+    fn a_status_set_elsewhere_with_another_deadline_drops_the_record() {
+        for restarted in [false, true] {
+            let mut s = fresh();
+            let long = "я".repeat(95);
+            send_now(
+                &mut s,
+                StatusChange::Custom(Some(lunch(&long)), Some(30 * 60)),
+                at(15, 0),
+            );
+            assert!(sent_status().is_some());
+            told(&mut s, Availability::Default, Some(lunch(&long)));
+            assert_eq!(sent_status(), None);
+            told(&mut s, Availability::DoNotDisturb, Some(lunch(&long)));
+            s.paused = Some(Pause { until: Some(at(16, 0)) });
+            if restarted {
+                restart(&mut s);
+            }
+            let (_, status, until) = send_now(
+                &mut s,
+                StatusChange::Availability(Availability::Default, None),
+                at(15, 35),
+            );
+            assert_eq!(
+                (status.map(|st| (st.text, st.until)), until),
+                (Some((long, None)), None),
+                "restarted {restarted}"
+            );
+        }
+    }
+
+    /// A text of 100 with brackets of the user's goes whole without the end, and opens and saves
+    /// again whole: nothing is taken off by its look.
+    #[test]
+    fn a_full_text_with_brackets_of_the_users_stays_whole() {
+        let text = format!("{} (до 15:30)", "я".repeat(89));
+        assert_eq!(text.encode_utf16().count(), STATUS_MAX_CHARS);
+        let mut st = CustomStatus {
+            until: Some(3_600_000_000),
+            ..lunch(&text)
+        };
+        tell_until(&mut st, Some("до 15:30"));
+        assert_eq!(st.text, text);
+        remember_sent(Some(&st), &text);
+        let opened_text = opened(&st, sent_status().as_ref(), false, 0).unwrap().text;
+        assert_eq!(opened_text, text);
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        me(&mut s).status = Some(st);
+        let (_, status, until) =
+            StatusChange::Custom(Some(lunch(&opened_text)), None).resolve(&s, 0, sent_status().as_ref());
+        assert_eq!((status.unwrap().text, until), (text, None));
+        remember_sent(None, "");
     }
 
     #[test]
@@ -716,7 +1831,7 @@ mod tests {
         let me = s.users.iter_mut().find(|u| u.id == s.me).unwrap();
         me.availability = Availability::DoNotDisturb;
         let status = me.status.clone();
-        let (availability, _, until) = StatusChange::Custom(status, None).resolve(&s, 100);
+        let (availability, _, until) = StatusChange::Custom(status, None).resolve(&s, 100, None);
         assert_eq!(availability, Availability::Default);
         assert_eq!(until, None);
     }
@@ -766,6 +1881,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         };
         let pushed = 1_000.0;
         let mut last = std::collections::HashMap::from([(user.clone(), pushed)]);
@@ -884,6 +2000,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: unknown,
+            status_at: None,
         };
         let ids = ["anna", "boris", "vera"].map(|u| UserId(u.into()));
         let list = [told("anna", false), told("boris", true)];
@@ -929,6 +2046,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         }];
         STATUS_AT.with_borrow_mut(|told| drop_stale_statuses(told, &mut late, asked));
         assert!(late[0].status_unknown);
@@ -936,6 +2054,7 @@ mod tests {
         let mut next = [PresenceInfo {
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
             ..late[0].clone()
         }];
         let rev = next_status_rev();
@@ -1000,6 +2119,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         };
         let mut at = std::collections::HashMap::new();
         let mut push = [told(Availability::Busy)];
@@ -1021,6 +2141,7 @@ mod tests {
             user: user.clone(),
             status_unknown: true,
             heartbeat_unknown: false,
+            status_at: None,
             ..told(Availability::Default)
         };
         update_presence(&mut s, vec![p], |_| true);
@@ -1044,6 +2165,7 @@ mod tests {
             status,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         };
         let me = PresenceInfo {
             user: s.me.clone(),
@@ -1053,6 +2175,7 @@ mod tests {
             status: s.user(&s.me).unwrap().status.clone(),
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         };
         assert!(!update_presence(&mut s, vec![poll.clone(), me], |_| true));
         assert!(update_presence(&mut s, vec![poll.clone()], |_| false));

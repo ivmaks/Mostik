@@ -1018,6 +1018,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
             status,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: n(sm, &["ServerMessageInfo", "Timestamp"]),
         }));
     }
     if let Some(r) = cm.get("Reaction") {
@@ -1414,6 +1415,7 @@ pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
                 status,
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: n(m, &["ServerMessageInfo", "Timestamp"]),
             })
         })
         .collect()
@@ -3292,6 +3294,12 @@ mod tests {
             panic!()
         };
         assert_eq!(p.status.unwrap().until, Some(160_000_000));
+        // When it was told goes with it, as with a poll.
+        assert_eq!(p.status_at, Some(100_000_000));
+        assert_eq!(
+            statuses_from_subscribe(&json!({"LastMessages": [&msg]}))[0].status_at,
+            Some(100_000_000)
+        );
         let deadline = |m: &Value| {
             statuses_from_subscribe(&json!({"LastMessages": [m]}))[0]
                 .status

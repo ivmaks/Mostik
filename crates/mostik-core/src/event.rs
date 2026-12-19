@@ -334,6 +334,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         }));
         // A newtype variant carries the tag among the fields of its content.
         assert_eq!(json["type"], "status");
@@ -363,6 +364,7 @@ mod tests {
                 }),
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: None,
             }),
             json!({
                 "type": "status", "user": "u1", "heartbeat_ago_ms": 1000, "availability": "DoNotDisturb",
