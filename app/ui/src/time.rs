@@ -361,18 +361,41 @@ fn status_end(until: Timestamp) -> (End, Ymd) {
     ((ymd(end), local_hm(end)), ymd(end.saturating_sub(MINUTE)))
 }
 
-/// [`status_until`] in either language and clock: what Mostik anywhere would have said today.
+/// [`status_until`] as Mostik anywhere may have said it, in either language and clock, on today or
+/// any day before ([`status_until_forms`]).
 pub fn status_until_any(until: Timestamp) -> Vec<String> {
     let (day, last) = status_end(until);
-    status_until_forms(today(), day, last)
+    status_until_forms(day, last, today())
 }
 
-/// [`status_until_in`] in either language and clock.
-pub fn status_until_forms(today: Ymd, day: End, last: Ymd) -> Vec<String> {
-    [(Lang::Ru, true), (Lang::Ru, false), (Lang::En, true), (Lang::En, false)]
-        .into_iter()
-        .map(|(lang, clock24)| status_until_in(lang, clock24, today, day, last))
-        .collect()
+/// [`status_until_in`] for the end `day`, `last` the day of the minute before it, in either language
+/// and clock, as said on `today` or any day before it: on its own day or the day before a midnight
+/// ("до 09:00", "до конца дня"), on another day of its year ("до 21 дек. 09:00", "по 23 дек.") or of
+/// the year before (with the year). Not what only a day still to come would say: "до конца дня" for
+/// tomorrow's end is the user's.
+pub fn status_until_forms(day: End, last: Ymd, today: Ymd) -> Vec<String> {
+    // A day of each kind up to today: today, the end's day, the last day, others of this year and
+    // one of the year before.
+    let year = today.0;
+    let said_on = [
+        today,
+        day.0,
+        last,
+        (year, 0, 1),
+        (year, 0, 2),
+        (year, 0, 3),
+        (year - 1, 0, 1),
+    ];
+    let mut forms = vec![];
+    for on in said_on.into_iter().filter(|&on| on <= today) {
+        for (lang, clock24) in [(Lang::Ru, true), (Lang::Ru, false), (Lang::En, true), (Lang::En, false)] {
+            let words = status_until_in(lang, clock24, on, day, last);
+            if !forms.contains(&words) {
+                forms.push(words);
+            }
+        }
+    }
+    forms
 }
 
 /// [`status_until`] for the end on a day at an hour and minute, `last` the day of the minute before
