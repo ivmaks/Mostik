@@ -10,7 +10,7 @@ use mostik_core::*;
 
 use crate::bridge::{HistoryPage, Page};
 
-use super::chats::{Reactions, merge_page};
+use super::chats::Reactions;
 use super::nav::Spot;
 use super::threads::Thread;
 use super::unread::Part;
@@ -72,7 +72,7 @@ pub(super) fn covered(asked: Page, page: &HistoryPage) -> Stretch {
 }
 
 /// The replies of a thread with a page of them in, given those there `now`: the page replaces those
-/// in the time it covers, `new`, as [`merge_page`] does for a feed (one it no longer has was
+/// in the time it covers, `new`, as [`apply::merge_page`] does for a feed (one it no longer has was
 /// deleted), and the others stay.
 pub(super) fn merge_replies(
     page: Vec<Message>,
@@ -84,7 +84,7 @@ pub(super) fn merge_replies(
     reacted: &[Reactions],
 ) -> Vec<Message> {
     let (inside, mut out): (Vec<Message>, Vec<Message>) = now.into_iter().partition(|m| new.holds(m.ts));
-    out.extend(merge_page(page, newest, inside, had, deleted, reacted));
+    out.extend(apply::merge_page(page, newest, inside, had, deleted, reacted));
     out
 }
 

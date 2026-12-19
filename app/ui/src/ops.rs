@@ -190,8 +190,8 @@ pub fn play_sound(c: Ctx, id: String) {
 mod tests {
     use super::chats::{older_page_before, page_start};
     use super::links::{link_to, split_message_link, split_reply};
-    use super::snapshot::add_new;
     use super::*;
+    use mostik_core::apply::add_new;
 
     #[test]
     fn oversized_answers_keep_the_method_and_optional_file_name() {
@@ -687,6 +687,44 @@ mod tests {
         // Read to the end: nothing is held apart any more.
         s.read_chat(&general);
         assert_eq!((ch(&s).seen_seq, ch(&s).uncounted.len()), (Some(10), 0));
+    }
+
+    /// Deleting through `snapshot::remove`: an unread message leaves the counts once and its number
+    /// is kept for recounts; a reply's thread forgets what was found there.
+    #[test]
+    fn removing_a_message_keeps_what_the_session_needs() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let numbered = |ts, seq_no, text| Message {
+            seq_no,
+            ..message(ts, text)
+        };
+        let mut s = snapshot(vec![numbered(700, 7, "read")]);
+        s.read_chat(&general);
+        assert!(add_new(&mut s, &numbered(1000, 8, "@all news"), false, None));
+        assert!(add_new(&mut s, &numbered(1100, 9, "more"), false, None));
+        c.snap.set(s);
+        let counts = || c.snap.with_untracked(counters);
+        assert_eq!(counts(), (2, 1));
+        snapshot::remove(c, &general, 1000, None);
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(snapshot::deleted_of(&general), [8]);
+        // The same deletion again, as the push of the user's own: counted once.
+        snapshot::remove(c, &general, 1000, None);
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(snapshot::deleted_of(&general), [8]);
+        // A reply: its thread is checked afresh, and it is no deleted feed message.
+        let thread = (general.clone(), 700);
+        thread_check::set_found(thread.clone(), 1200, 1);
+        let reply = Message {
+            thread_parent: Some(700),
+            ..numbered(1200, 1, "reply")
+        };
+        c.snap.update(|s| s.messages.push(reply));
+        snapshot::remove(c, &general, 1200, Some(700));
+        assert!(!thread_check::is_found(&thread));
+        assert_eq!(snapshot::deleted_of(&general), [8]);
+        assert_eq!(counts(), (1, 0));
     }
 
     /// A read marker that came before its message: the message is not unread when it comes.

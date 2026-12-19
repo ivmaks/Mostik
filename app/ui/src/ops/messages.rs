@@ -1024,7 +1024,7 @@ pub fn mark_unread(c: Ctx, m: &Message) {
     });
 }
 
-/// "Mark unread" number `op` from message `m`: its chat is unread from it on ([`unread_from`]) and
+/// "Mark unread" number `op` from message `m`: its chat is unread from it on ([`apply::unread_from`]) and
 /// kept so, with what it was before.
 pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Message, op: u64) {
     let Some(ch) = s.chat(&m.chat_id) else {
@@ -1042,7 +1042,7 @@ pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Messag
         latest,
     };
     kept.entry(m.chat_id.clone()).or_default().push(mark);
-    unread_from(s, m);
+    apply::unread_from(s, m);
 }
 
 /// The numbers of the loaded feed messages of chat `chat`.
@@ -1089,7 +1089,7 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
         .iter()
         .filter(|m| &m.chat_id == chat && m.thread_parent.is_none() && m.seq_no > mark.latest)
         .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no));
-    let (came, mentions, personal) = unread_counts(s, came);
+    let (came, mentions, personal) = apply::unread_counts(s, came);
     let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) else {
         return false;
     };
@@ -1103,48 +1103,6 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
     (ch.seen_seq, ch.seen_ts) = (mark.seen_seq, mark.seen_ts);
     ch.uncounted = mark.uncounted;
     true
-}
-
-/// Messages, mentions and personal mentions covered by a change of the read position.
-fn unread_counts<'a>(s: &Snapshot, messages: impl Iterator<Item = &'a Message>) -> (u32, u32, BTreeSet<Timestamp>) {
-    let mut unread = 0;
-    let mut mentions = 0;
-    let mut personal = BTreeSet::new();
-    for m in messages {
-        unread += 1;
-        if m.author != s.me && !m.is_ringing() {
-            if m.personal_mention
-                || s.chat(&m.chat_id)
-                    .is_some_and(|ch| ch.personal_mentions.contains(&m.ts))
-            {
-                personal.insert(m.ts);
-            } else if s.mentions_me(&m.text) {
-                mentions += 1;
-            }
-        }
-    }
-    (unread, mentions, personal)
-}
-
-/// The chat of message `m` unread from it on: its read position just before it, as Telemost's
-/// goes, and every loaded message from it on counted.
-pub(super) fn unread_from(s: &mut Snapshot, m: &Message) {
-    let unread = s
-        .messages
-        .iter()
-        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts);
-    let (unread, mentions, personal) = unread_counts(s, unread);
-    if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-        ch.unread = unread.max(1);
-        ch.personal_mentions.retain(|ts| *ts >= m.ts);
-        ch.personal_mentions.extend(personal);
-        ch.mentions = mentions.saturating_add(ch.personal_mentions.len() as u32);
-        if m.seq_no > 0 {
-            (ch.seen_seq, ch.seen_ts) = (Some(m.seq_no - 1), m.ts.saturating_sub(1));
-        }
-        // Every message from it on is counted now.
-        ch.uncounted.clear();
-    }
 }
 
 /// Pins a message in the chat or unpins it (`pin = false`).
@@ -1295,7 +1253,7 @@ mod tests {
         // first one left it, kept unread by it, with 13 counted.
         mark_unread_in(&mut s, &mut kept, &message(1200, 12), 2);
         assert_eq!(state(&s), Some((1, Some(11))));
-        assert!(crate::ops::snapshot::add_new(&mut s, &message(1300, 13), false, None));
+        assert!(apply::add_new(&mut s, &message(1300, 13), false, None));
         assert!(unread_refused(&mut s, &mut kept, &general, 2, &[]));
         assert_eq!((state(&s), ops(&kept)), (Some((3, Some(10))), Some(vec![1])));
         assert!(!own_seen(&mut s, &kept, &general, 13, 1300, &[]));

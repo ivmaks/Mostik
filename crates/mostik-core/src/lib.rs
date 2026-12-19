@@ -5,6 +5,7 @@
 //! (what changed in the chats); the rest of what the backend and the UI send each other is in
 //! `mostik-ipc`.
 
+pub mod apply;
 pub mod custom_emoji;
 pub mod event;
 pub mod feed;

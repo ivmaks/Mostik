@@ -637,7 +637,7 @@ mod tests {
             call.update_meeting(135 * second, Some(128 * second), meeting("room", second, true, 2));
             let end_page = page(vec![(ended, end("room"))], ended, false);
             let message = end_page.messages.into_iter().next().unwrap();
-            let message = super::super::snapshot::with_call_length(message, call.meeting());
+            let message = mostik_core::apply::with_call_length(message, call.meeting());
             assert!(matches!(message.call, Some(CallNote::Ended { seconds: Some(30), .. })));
         }
     }

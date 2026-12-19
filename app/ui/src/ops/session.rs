@@ -14,7 +14,7 @@ use super::call_activity::{check_calls, observe_notes};
 use super::chats::{forget_fresh, jump_to_message, load_latest, open_chat};
 use super::events::{forget_held, receive, replay_held};
 use super::people::refresh_presence;
-use super::snapshot::{keep_known, recount_loaded};
+use super::snapshot::recount_loaded;
 use super::threads::{load_thread, load_threads};
 
 /// Startup retries the password store once after a pause. A click on either login action
@@ -574,7 +574,7 @@ fn merge_fresh(
         .messages
         .into_iter()
         .filter(|m| !deleted.contains(&(m.chat_id.clone(), m.ts)))
-        .map(|m| keep_known(m, &old))
+        .map(|m| apply::keep_known(m, &old))
         .collect();
     // Not those of a chat the user is no longer in (left or removed while offline): search would
     // still find them. An empty chat list is more likely a failure than an account without chats.
