@@ -202,12 +202,14 @@
   font-size: 11px;
   color: rgba(var(--chrome-ink), 0.75);
 }
+/* The drop-downs of the top bar are over the window but under its dialogs (.modal-backdrop):
+   one left open as a dialog comes by itself must not cover it. */
 .search-results {
   position: absolute;
   top: 34px;
   left: 0;
   right: 0;
-  z-index: 15;
+  z-index: 9;
   max-height: 60vh;
   overflow-y: auto;
   padding: 6px 0;
@@ -231,7 +233,7 @@
 .sr-item.selected .sr-sub, .sr-item.selected .sr-chat { color: rgba(255, 255, 255, 0.75); }
 .sr-msg-head { display: flex; align-items: baseline; gap: 2px; }
 .history-wrap { position: relative; }
-.popover.history-menu { top: 32px; left: 0; right: auto; width: 300px; max-height: 420px; overflow-y: auto; z-index: 40; }
+.popover.history-menu { top: 32px; left: 0; right: auto; width: 300px; max-height: 420px; overflow-y: auto; z-index: 9; }
 /* A message reached from search or a link. */
 .msg.highlight { background: rgba(242, 199, 68, 0.18); transition: background 1.5s; }
 .sr-item.msg { flex-direction: column; align-items: flex-start; gap: 0; }

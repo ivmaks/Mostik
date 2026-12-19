@@ -35,6 +35,17 @@ pub fn holds_focus() -> bool {
     top_holder().is_some()
 }
 
+/// Whether a dialog (any of [`Modal`]) or the image viewer is open over the window: what is under
+/// it does not open meanwhile. Not one kept in a `hidden` pane, as the details under a profile.
+pub fn shown() -> bool {
+    let Ok(all) = document().query_selector_all(".modal-backdrop, .viewer") else {
+        return false;
+    };
+    (0..all.length())
+        .filter_map(|i| all.item(i)?.dyn_into::<Element>().ok())
+        .any(|el| el.closest("[hidden]").ok().flatten().is_none())
+}
+
 /// Keeps the focus in `panel` while it is the topmost dialog of its kind, and gives it back after: the dialog
 /// comes by itself, and what the user was typing goes neither to it nor to the field under it. `pressed`: there
 /// was a click in it.
