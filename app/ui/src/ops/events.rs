@@ -12,7 +12,7 @@ use super::chats::{drop_chat, forget_fresh, peer_seen};
 use super::messages::set_pinned;
 use super::people::{apply_presence, heartbeat};
 use super::sidebar::apply_starred;
-use super::snapshot::{remove, sort_sections, upsert, with_call_length};
+use super::snapshot::{remove, sort_sections, upsert_pushed, with_call_length};
 use super::threads::{leave_thread, merge_threads, rejoin_thread};
 
 thread_local! {
@@ -119,6 +119,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
             author,
             mentioned,
             payload_id,
+            changed,
             ..
         } => {
             if !mentioned.is_empty() {
@@ -133,7 +134,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
                 let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
                 super::messages::acknowledge(c, &key, &payload);
             }
-            upsert(c, message, author)
+            upsert_pushed(c, message, author, changed)
         }
         LiveEvent::Deleted {
             chat_id,
@@ -326,6 +327,7 @@ mod tests {
             author: None,
             mentioned: vec![],
             alert: Default::default(),
+            changed: false,
         }
     }
 
@@ -388,6 +390,75 @@ mod tests {
         // Taken once.
         replay_held(c, 2);
         assert_eq!(counts(), Some((2, 10)));
+    }
+
+    /// A message marked important (or not) long after it came is no new one, as an edit: not
+    /// loaded, it is kept without being counted, as a reply it adds none to its thread; loaded,
+    /// it changes in place. Only an edit shows as one.
+    #[test]
+    fn a_message_marked_important_later_is_no_new_one() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let mut s = mostik_core::mock::demo(1_794_300_000_000_000);
+        s.messages.retain(|m| m.chat_id != general);
+        let ch = s.chats.iter_mut().find(|ch| ch.id == general).unwrap();
+        (ch.unread, ch.last_seq, ch.seen_seq) = (1, 9, Some(8));
+        let LiveEvent::Upsert { message: parent, .. } = upsert("general", 900, 9) else {
+            unreachable!()
+        };
+        s.messages.push(*parent);
+        snapshot_in(c, s);
+        let changed = |ts, seq_no, thread_parent, important, edited| {
+            let LiveEvent::Upsert { mut message, .. } = upsert("general", ts, seq_no) else {
+                unreachable!()
+            };
+            (message.thread_parent, message.important, message.edited) = (thread_parent, important, edited);
+            LiveEvent::Upsert {
+                message,
+                payload_id: None,
+                author: None,
+                mentioned: vec![],
+                alert: Default::default(),
+                changed: true,
+            }
+        };
+        let state = || {
+            c.snap.with_untracked(|s| {
+                let ch = s.chat(&general).unwrap();
+                let parent = s.messages.iter().find(|m| m.chat_id == general && m.ts == 900).unwrap();
+                (
+                    ch.unread,
+                    ch.mentions,
+                    parent.thread.as_ref().map_or(0, |t| t.reply_count),
+                )
+            })
+        };
+        let marks = |ts| {
+            c.snap.with_untracked(|s| {
+                s.messages
+                    .iter()
+                    .find(|m| m.chat_id == general && m.ts == ts)
+                    .map(|m| (m.important, m.edited))
+            })
+        };
+        let before = state();
+        // Not loaded: kept as it came, counted for nothing.
+        push(c, changed(1000, 10, None, true, false));
+        push(c, changed(950, 3, Some(900), true, false));
+        assert_eq!(state(), before);
+        assert_eq!(marks(1000), Some((true, false)));
+        assert_eq!(marks(950), Some((true, false)));
+        // Loaded: marked, unmarked; an edited one stays edited.
+        push(c, changed(900, 9, None, true, false));
+        assert_eq!(marks(900), Some((true, false)));
+        push(c, changed(900, 9, None, false, false));
+        assert_eq!(marks(900), Some((false, false)));
+        push(c, changed(900, 9, None, true, true));
+        assert_eq!(marks(900), Some((true, true)));
+        assert_eq!(state(), before);
+        // A new one still counts.
+        push(c, upsert("general", 1100, 11));
+        assert_eq!(state().0, before.0 + 1);
     }
 
     /// A chat the user was added to meanwhile comes with its messages; one left meanwhile goes, with

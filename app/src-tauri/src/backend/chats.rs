@@ -13,7 +13,7 @@ use mostik_ipc::cmd::{
 use mostik_ipc::{ChatDetails, DirectoryHits, FoundMessages};
 use mostik_yandex::clock;
 use mostik_yandex::convert;
-use mostik_yandex::web::WebError;
+use mostik_yandex::web::{WebClient, WebError};
 use mostik_yandex::wire::HistoryRequest;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -84,6 +84,168 @@ pub async fn open_dm(state: tauri::State<'_, AppState>, args: Args<cmd::OpenDm>)
         peer.display_name = mostik_core::UNKNOWN_USER.into();
     }
     Ok(mostik_ipc::DirectChat { chat, peer })
+}
+
+/// How long the chat list waits for Telemost to tell whether the groups it does not tell of are
+/// open: it is asked while the profiles are filled, and the connection is not in place meanwhile.
+const VISIBILITY_TIME: Duration = Duration::from_secs(3);
+
+/// Whether groups are open, as Telemost told it in session `generation` of account `me`: the chat
+/// list may not tell it (see [`convert::visibility`]), and a connection again takes it from here.
+#[derive(Default)]
+pub(super) struct KnownVisibility {
+    generation: u64,
+    me: String,
+    open: BTreeMap<ChatId, bool>,
+}
+
+impl KnownVisibility {
+    /// What is known for session `generation` of account `me`; nothing for another.
+    fn of(&mut self, generation: u64, me: &UserId) -> Option<&mut BTreeMap<ChatId, bool>> {
+        (self.generation == generation && self.me == me.0).then_some(&mut self.open)
+    }
+}
+
+/// A connection of account `me` in session `generation` begins: what is known goes on for the same
+/// session and account and starts afresh for another, unless the session has ended.
+pub(super) fn begin_visibility(state: &AppState, generation: u64, me: &UserId) {
+    if !state.session.is_current(generation) {
+        return;
+    }
+    if let Ok(mut known) = state.visibility.lock()
+        && known.of(generation, me).is_none()
+    {
+        *known = KnownVisibility {
+            generation,
+            me: me.0.clone(),
+            open: BTreeMap::new(),
+        };
+    }
+}
+
+/// Whether group `id` is open, as known in session `generation` of account `me`.
+#[cfg(test)]
+pub(super) fn known_visibility(state: &AppState, generation: u64, me: &UserId, id: &ChatId) -> Option<bool> {
+    let mut known = state.visibility.lock().ok()?;
+    known.of(generation, me)?.get(id).copied()
+}
+
+/// Notes whether groups are open, as Telemost told it in session `generation` of account `me`
+/// (taken before asking): an answer that comes after the session or the account changed is of
+/// no use and changes nothing.
+pub(super) fn remember_visibility(
+    state: &AppState,
+    generation: u64,
+    me: &UserId,
+    told: impl IntoIterator<Item = (ChatId, bool)>,
+) {
+    if !state.session.is_current(generation) {
+        return;
+    }
+    if let Ok(mut known) = state.visibility.lock()
+        && let Some(open) = known.of(generation, me)
+    {
+        open.extend(told);
+    }
+}
+
+/// The start of settling whether the groups of the chat list `data` are open: a connection of
+/// account `me` (when known) in session `generation` notes what the list tells and takes out the
+/// groups it does not tell of (`HistoryData::visibility_unknown`) to ask about
+/// ([`ask_visibility_briefly`]) and give to [`settle_visibility`], but the `service` chats.
+pub(super) fn listed_visibility(
+    state: &AppState,
+    generation: u64,
+    me: Option<&UserId>,
+    data: &mut convert::HistoryData,
+    service: &[ChatId],
+) -> BTreeSet<ChatId> {
+    let mut unknown = std::mem::take(&mut data.visibility_unknown);
+    if let Some(me) = me {
+        begin_visibility(state, generation, me);
+        let told = data
+            .chats
+            .iter()
+            .filter(|ch| !unknown.contains(&ch.id) && !ch.id.is_meeting());
+        let told = told.filter_map(|ch| match ch.kind {
+            ChatKind::Group { public } => Some((ch.id.clone(), public)),
+            _ => None,
+        });
+        remember_visibility(state, generation, me, told.collect::<Vec<_>>());
+    }
+    // A service chat is not shown: not asked about.
+    for id in service {
+        unknown.remove(id);
+    }
+    unknown
+}
+
+/// What Telemost tells of whether the groups `unknown` are open, asked once unless it wants fewer
+/// requests, for [`VISIBILITY_TIME`] at most; nothing when there is nothing to ask.
+pub(super) async fn ask_visibility_briefly(web: &mut WebClient, unknown: &BTreeSet<ChatId>) -> Vec<(ChatId, bool)> {
+    if unknown.is_empty() || WebClient::throttled().is_some() {
+        return vec![];
+    }
+    match tokio::time::timeout(VISIBILITY_TIME, ask_visibility(web, unknown)).await {
+        Ok(Ok(told)) => told,
+        Ok(Err(e)) => {
+            eprintln!("chat visibility: {e}");
+            vec![]
+        }
+        Err(_) => {
+            eprintln!("chat visibility: no answer in {} s", VISIBILITY_TIME.as_secs());
+            vec![]
+        }
+    }
+}
+
+/// Asks Telemost once whether the groups `unknown` are open: what it tells of them. Without a token
+/// (the connection got none yet), it is asked for first.
+async fn ask_visibility(web: &mut WebClient, unknown: &BTreeSet<ChatId>) -> Result<Vec<(ChatId, bool)>, String> {
+    if !web.has_token() {
+        web.fetch_token().await.map_err(|e| e.to_string())?;
+    }
+    let ids: Vec<&str> = unknown.iter().map(|id| id.0.as_str()).collect();
+    let args = json!({ "chat_ids": ids, "dont_fill_chat_members": true });
+    let v = web
+        .rpc_unrepeated("get_chats_info", args)
+        .await
+        .map_err(|e| e.to_string())?;
+    rpc_ok(&v)?;
+    Ok(convert::visibility(&v, unknown))
+}
+
+/// Gives the groups among `chats` whose list did not tell whether they are open (`unknown`) what
+/// Telemost `told` now, or else what is known in session `generation` of account `me`; the rest
+/// stay closed. What it told is noted for later connections.
+pub(super) fn settle_visibility(
+    state: &AppState,
+    generation: u64,
+    me: Option<&UserId>,
+    told: Vec<(ChatId, bool)>,
+    unknown: &BTreeSet<ChatId>,
+    chats: &mut [Chat],
+) {
+    let mut open = BTreeMap::new();
+    if let Some(me) = me {
+        remember_visibility(state, generation, me, told.iter().cloned());
+        if let Ok(mut known) = state.visibility.lock()
+            && let Some(known) = known.of(generation, me)
+        {
+            open.extend(
+                known
+                    .iter()
+                    .filter(|(id, _)| unknown.contains(*id))
+                    .map(|(id, o)| (id.clone(), *o)),
+            );
+        }
+    }
+    open.extend(told);
+    for ch in chats.iter_mut().filter(|ch| unknown.contains(&ch.id)) {
+        if let (Some(open), ChatKind::Group { public }) = (open.get(&ch.id), &mut ch.kind) {
+            *public = *open;
+        }
+    }
 }
 
 /// Group details from `get_chats_info` (`{chat_ids: [...]}`).
@@ -374,6 +536,8 @@ pub async fn create_channel(
         members,
         public,
     } = args;
+    // Of the session asked in: an answer that comes after it ended is not remembered.
+    let generation = state.session.current();
     let live = live(&state).await?;
     let mut all = vec![live.me.0.clone()];
     all.extend(members.into_iter().map(|m| m.0).filter(|m| m != &live.me.0));
@@ -416,7 +580,11 @@ pub async fn create_channel(
         .and_then(Value::as_str)
         .unwrap_or(&description)
         .to_owned();
-    let server_public = info.get("public").and_then(Value::as_bool).unwrap_or(false);
+    let told = convert::info_public(&info);
+    if let Some(open) = told {
+        remember_visibility(&state, generation, &live.me, [(ChatId(id.clone()), open)]);
+    }
+    let server_public = told.unwrap_or(false);
     if public && !server_public {
         eprintln!("channel created, but Telemost did not make it public");
     }
@@ -781,10 +949,11 @@ pub async fn set_starred(
 /// Group from an HTTP RPC response (`get_recommended_chats`, `activate_chat`).
 fn rpc_chat(v: &Value, me: &UserId) -> Option<Chat> {
     let id = v.get("chat_id")?.as_str()?;
-    let public = v.get("public").and_then(Value::as_bool).unwrap_or(false)
-        || v.get("invite_hash")
+    let public = convert::info_public(v).unwrap_or_else(|| {
+        v.get("invite_hash")
             .and_then(Value::as_str)
-            .is_some_and(|h| !h.is_empty());
+            .is_some_and(|h| !h.is_empty())
+    });
     Some(Chat {
         name: v.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
         description: v
@@ -828,12 +997,18 @@ pub async fn join_chat(
     let ChatArgs {
         chat_id: ChatId(chat_id),
     } = args;
+    // Of the session asked in: an answer that comes after it ended is not remembered.
+    let generation = state.session.current();
     let live = live(&state).await?;
     let v = rpc(&live, "activate_chat", json!({ "chat_id": chat_id })).await?;
-    let chat = v
-        .pointer("/data/chat")
+    let info = v.pointer("/data/chat");
+    let chat = info
         .and_then(|c| rpc_chat(c, &live.me))
         .ok_or_else(|| "Telemost did not return the chat".to_owned())?;
+    // Known for the chat lists of later connections, which may not tell it.
+    if let (ChatKind::Group { .. }, Some(open)) = (&chat.kind, info.and_then(convert::info_public)) {
+        remember_visibility(&state, generation, &live.me, [(chat.id.clone(), open)]);
+    }
     note_chat(&live, &chat);
     Ok(chat)
 }
@@ -841,6 +1016,57 @@ pub async fn join_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A group the chat list does not tell of keeps the visibility told last in the same session
+    /// of the same account, by the list or by Telemost; another session or account starts
+    /// afresh, and a late answer of the one before changes nothing of it.
+    #[test]
+    fn visibility_told_before_lasts_the_session_of_the_account() {
+        let state = AppState::default();
+        let (me, other) = (UserId("me".into()), UserId("other".into()));
+        let a = || ChatId("0/0/a".into());
+        // One connection: its chat list, with `IsPublic` of the group or without, what Telemost
+        // tells when asked, and the kind the group gets.
+        let connect = |generation, me: Option<&UserId>, public: Option<bool>, told: Vec<(ChatId, bool)>| {
+            let info = match public {
+                Some(public) => serde_json::json!({"Name": "a", "IsPublic": public}),
+                None => serde_json::json!({"Name": "a"}),
+            };
+            let list = serde_json::json!({"Chats": [{"ChatId": "0/0/a", "ChatInfo": info}]});
+            let mut data = convert::from_history(&list, me);
+            let unknown = listed_visibility(&state, generation, me, &mut data, &[]);
+            assert_eq!(unknown.contains(&a()), public.is_none());
+            settle_visibility(&state, generation, me, told, &unknown, &mut data.chats);
+            data.chats[0].kind == ChatKind::Group { public: true }
+        };
+        let first = state.session.current();
+        assert!(!connect(first, Some(&me), None, vec![]));
+        assert!(connect(first, Some(&me), Some(true), vec![]));
+        assert!(connect(first, Some(&me), None, vec![]));
+        assert!(!connect(first, Some(&me), Some(false), vec![]));
+        assert!(!connect(first, Some(&me), None, vec![]));
+        // Told by Telemost when asked, or when a new chat came.
+        assert!(connect(first, Some(&me), None, vec![(a(), true)]));
+        assert!(connect(first, Some(&me), None, vec![]));
+        remember_visibility(&state, first, &me, [(a(), false)]);
+        assert!(!connect(first, Some(&me), None, vec![]));
+        remember_visibility(&state, first, &me, [(a(), true)]);
+        // Another session starts afresh; a late answer of the one before changes nothing.
+        let second = state.session.renew();
+        assert!(!connect(second, Some(&me), None, vec![]));
+        remember_visibility(&state, second, &me, [(a(), true)]);
+        remember_visibility(&state, first, &me, [(a(), false)]);
+        assert!(connect(second, Some(&me), None, vec![]));
+        // So does another account in the same session; a late answer for the account before
+        // neither changes nor starts afresh what is known of this one.
+        assert!(!connect(second, Some(&other), None, vec![]));
+        remember_visibility(&state, second, &other, [(a(), true)]);
+        remember_visibility(&state, second, &me, [(a(), false)]);
+        assert!(connect(second, Some(&other), None, vec![]));
+        // Without the account known, what Telemost told serves this chat list alone.
+        assert!(connect(second, None, None, vec![(a(), true)]));
+        assert!(!connect(second, None, None, vec![]));
+    }
 
     #[test]
     fn folder_save_reports_retryable_errors_separately_from_refusals() {
@@ -929,6 +1155,117 @@ mod tests {
         assert_eq!(
             messages_filter(&f),
             Some(json!({ "sender": "aaaa0001-0000-4000-8000-000000000001", "is_important": true }))
+        );
+    }
+
+    /// The groups are asked about right after the connection is made, by a web client that has
+    /// no CSRF token yet: it fetches one first, and `get_chats_info` goes out with it, for the
+    /// groups asked about. Run in a process of its own, pointed at a fake Telemost
+    /// (`MOSTIK_STAND`, which only a debug build heeds).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn visibility_is_asked_by_a_client_without_a_token() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        const CHILD: &str = "MOSTIK_VISIBILITY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let jar = mostik_yandex::session::CookieJar::default();
+            let mut web = WebClient::new(jar, "test".into()).unwrap();
+            assert!(!web.has_token());
+            let asked = BTreeSet::from([ChatId("0/0/a".into()), ChatId("0/0/b".into())]);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let told = runtime.block_on(ask_visibility(&mut web, &asked));
+            assert_eq!(told, Ok(vec![(ChatId("0/0/a".into()), true)]));
+            return;
+        }
+        // The fake Telemost: a token at `/csrf-token/`, the answer of `get_chats_info` at `/api/`
+        // to a request with that token. What came: path, token, the groups `get_chats_info` asks
+        // about.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let came = Arc::new(std::sync::Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let log = came.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                let (mut token, mut length) = (String::new(), 0);
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    let (name, value) = header.split_once(':').unwrap_or_default();
+                    match name.to_ascii_lowercase().as_str() {
+                        "x-csrf-token" => token = value.trim().to_owned(),
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8_lossy(&body);
+                let asked = body
+                    .contains("\"get_chats_info\"")
+                    .then(|| {
+                        body.split("\"chat_ids\":")
+                            .nth(1)?
+                            .split_inclusive(']')
+                            .next()
+                            .map(str::to_owned)
+                    })
+                    .flatten();
+                let answer = match path.as_str() {
+                    "/csrf-token/" => json!({ "token": "t1" }),
+                    _ if token == "t1" => json!({ "status": "ok", "data": { "chats": [
+                        { "chat_id": "0/0/a", "public": true },
+                        // Not asked about.
+                        { "chat_id": "0/0/c", "public": true },
+                    ] } }),
+                    _ => json!({ "status": "error", "data": { "code": "csrf_token_invalid" } }),
+                }
+                .to_string();
+                log.lock().unwrap().push((path, token, asked));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::chats::tests::visibility_is_asked_by_a_client_without_a_token",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("MOSTIK_STAND", &base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|l| l.starts_with("test result: ok. 1 passed;")),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            *came.lock().unwrap(),
+            [
+                ("/csrf-token/".to_owned(), String::new(), None),
+                (
+                    "/api/".to_owned(),
+                    "t1".to_owned(),
+                    Some(r#"["0/0/a","0/0/b"]"#.to_owned())
+                ),
+            ]
         );
     }
 }

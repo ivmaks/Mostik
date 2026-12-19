@@ -53,17 +53,31 @@ const NOTICED_LATE_MCS: Timestamp = 3 * 60 * 1_000_000;
 #[derive(Default)]
 pub(super) struct Gap {
     pub generation: u64,
+    /// The account the connection was of (`Shared::me`): what it saw says nothing of another.
+    pub me: Option<UserId>,
     pub since: Timestamp,
     pub last: BTreeMap<String, (Timestamp, u64)>,
+    /// `Shared::received`: what came without a number was seen too.
+    pub received: BTreeMap<String, Timestamp>,
     pub followed: BTreeSet<(String, Timestamp)>,
     pub not_followed: BTreeSet<(String, Timestamp)>,
+}
+
+impl Gap {
+    /// Whether what the connection before saw carries over to a connection of account `me` in
+    /// session `generation`: the same session and the same account, known to be.
+    pub(super) fn carries_to(&self, generation: u64, me: Option<&UserId>) -> bool {
+        self.generation == generation && self.me.is_some() && self.me.as_ref() == me
+    }
 }
 
 /// The messages to notify of after a reconnection: the last message of each chat in the new chat
 /// list (`messages`, one per chat) that the connection before had not seen, sent by someone else
 /// at most a few minutes before the drop was noticed, in a chat still unread (not read
-/// meanwhile on another device). Thread replies and notes about the chat are left out, as in
-/// [`notify`]; whether each notifies is up to it.
+/// meanwhile on another device). "Seen" counts the messages without a number too
+/// (`Gap::received`): one of them changed later (edited, marked important or not) is no news,
+/// while a message sent during the drop is news even if edited since. Thread replies and notes
+/// about the chat are left out, as in [`notify`]; whether each notifies is up to it.
 pub(super) fn missed(
     gap: &Gap,
     chats: &[Chat],
@@ -74,12 +88,12 @@ pub(super) fn missed(
     let unread = |chat: &ChatId| chats.iter().any(|c| &c.id == chat && c.unread > 0);
     let mut out: Vec<(Message, Alert)> = Vec::new();
     for m in messages {
-        let seen = gap.last.get(&m.chat_id.0).map_or(0, |l| l.0);
+        let numbered = gap.last.get(&m.chat_id.0).map_or(0, |l| l.0);
+        let seen = gap.received.get(&m.chat_id.0).copied().unwrap_or(0).max(numbered);
         if m.ts <= seen
             || m.ts.saturating_add(NOTICED_LATE_MCS) < gap.since
             || m.thread_parent.is_some()
             || m.is_note()
-            || m.edited
             || me == Some(&m.author)
             || !unread(&m.chat_id)
         {
@@ -127,27 +141,37 @@ fn mute_allows(sh: &Shared, m: &Message) -> bool {
             .is_none_or(|id| allows(&id) && (m.personal_mention || !sh.muted_threads.contains(&id)))
 }
 
+/// Message `m` came, as a new one or a change: the read marker may go to it. A thread reply lives
+/// in the thread chat: its time and number mean nothing in the parent chat. A ringing call is not
+/// a message in the chat: the read marker cannot point at it.
+pub(super) fn note_last(sh: &mut Shared, m: &Message) {
+    if m.thread_parent.is_none() && !m.is_ringing() {
+        sh.advance_last(m.chat_id.0.clone(), (m.ts, m.seq_no));
+    }
+}
+
+/// Whether message `m` notifies of nothing whatever the preferences and the window: before the
+/// connection is ready, the user's own, the end of a call, a note about the chat, sent silently,
+/// muted or paused. An edit of a message is no news, but [`notify`] is not told of edits: a pushed
+/// change stops at `notify_pushed`, and one found after a reconnection is news by [`missed`].
+fn quiet(sh: &Shared, m: &Message, alert: Alert) -> bool {
+    // Only the start of a call notifies; "the call ended" and changes of the chat are just lines in it.
+    let ended = matches!(m.call, Some(mostik_core::CallNote::Ended { .. }));
+    !sh.ready
+        || sh.me.as_ref() == Some(&m.author)
+        || ended
+        || m.system.is_some()
+        || alert == Alert::Silent
+        || !mute_allows(sh, m)
+        || paused(sh)
+}
+
 /// Notifies of message `m`, unless something says not to; with a sound unless its sender asked for
 /// none (`alert`).
 pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, author: Option<&User>, alert: Alert) {
     let Ok(mut sh) = shared.lock() else { return };
-    // A thread reply lives in the thread chat: its time and number mean nothing in the parent chat.
-    // A ringing call is not a message in the chat: the read marker cannot point at it.
-    if m.thread_parent.is_none() && !m.is_ringing() {
-        sh.advance_last(m.chat_id.0.clone(), (m.ts, m.seq_no));
-    }
-    // Only the start of a call notifies; "the call ended" and changes of the chat are just lines in it.
-    let ended = matches!(m.call, Some(mostik_core::CallNote::Ended { .. }));
-    if !sh.ready
-        || sh.me.as_ref() == Some(&m.author)
-        || m.edited
-        || ended
-        || m.system.is_some()
-        || alert == Alert::Silent
-    {
-        return;
-    }
-    if !mute_allows(&sh, m) || paused(&sh) {
+    note_last(&mut sh, m);
+    if quiet(&sh, m, alert) {
         return;
     }
     let prefs = app
@@ -427,6 +451,8 @@ pub(crate) mod tests {
             generation: 1,
             since,
             last: BTreeMap::from([("a".into(), (since - 5 * MIN, 1)), ("b".into(), (since - MIN, 1))]),
+            // Came without a number: the read marker could not go to them.
+            received: BTreeMap::from([("g".into(), since - 2 * MIN), ("h".into(), since - 9 * MIN)]),
             ..Gap::default()
         };
         let me = UserId("me".into());
@@ -451,10 +477,52 @@ pub(crate) mod tests {
             msg("e", since + MIN, "me"),
             // Sent without any notification.
             msg("f", since + 2 * MIN, "vera"),
+            // Came without a number, so the read marker stayed before it, and was marked important
+            // since: seen all the same, no news.
+            msg("g", since - 2 * MIN, "anna"),
+            // Sent while the connection was down and edited meanwhile (`Version: 2`): news.
+            Message {
+                edited: true,
+                ..msg("h", since + MIN, "anna")
+            },
         ];
+        let chats = [chats.as_slice(), &[chat("g", 1), chat("h", 1)]].concat();
         let alerts = BTreeMap::from([(("f".to_owned(), since + 2 * MIN), Alert::Silent)]);
         let found = missed(&gap, &chats, &messages, &alerts, Some(&me));
-        let found: Vec<_> = found.iter().map(|(m, a)| (m.chat_id.0.as_str(), *a)).collect();
-        assert_eq!(found, [("a", Alert::Default), ("f", Alert::Silent)]);
+        let names: Vec<_> = found.iter().map(|(m, a)| (m.chat_id.0.as_str(), *a)).collect();
+        assert_eq!(
+            names,
+            [("a", Alert::Default), ("h", Alert::Default), ("f", Alert::Silent)]
+        );
+        // What `notify` decides of them before the preferences and the window: the edited one
+        // notifies as the first does, the one sent silently does not.
+        let sh = Shared {
+            ready: true,
+            me: Some(me),
+            ..Shared::default()
+        };
+        let quiet: Vec<_> = found.iter().map(|(m, a)| quiet(&sh, m, *a)).collect();
+        assert_eq!(quiet, [false, false, true]);
+    }
+
+    /// What a connection saw carries over only to the next connection of the same session and
+    /// the same account.
+    #[test]
+    fn a_gap_carries_over_to_the_same_account_only() {
+        let (me, other) = (UserId("me".into()), UserId("other".into()));
+        let gap = Gap {
+            generation: 1,
+            me: Some(me.clone()),
+            ..Gap::default()
+        };
+        assert!(gap.carries_to(1, Some(&me)));
+        assert!(!gap.carries_to(2, Some(&me)));
+        assert!(!gap.carries_to(1, Some(&other)));
+        assert!(!gap.carries_to(1, None));
+        let unknown = Gap {
+            generation: 1,
+            ..Gap::default()
+        };
+        assert!(!unknown.carries_to(1, None));
     }
 }

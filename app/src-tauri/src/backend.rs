@@ -78,6 +78,9 @@ struct Shared {
     paused: Option<mostik_core::Pause>,
     /// The last `(Timestamp, SeqNo)` per chat, for read markers.
     last: BTreeMap<String, (Timestamp, u64)>,
+    /// The time of the latest message per chat received so far, with a number or without (see
+    /// [`notify::missed`]).
+    received: BTreeMap<String, Timestamp>,
     /// The read marker last sent per chat: the same one is not sent again (an own message is
     /// marked both by the send reply and by its echo).
     seen_sent: BTreeMap<String, (Timestamp, u64)>,
@@ -138,6 +141,8 @@ impl Shared {
     /// way while a newer message came does not take it back. A record without a number does not move
     /// it: the marker would pair the time of one message with the number of another.
     fn advance_last(&mut self, chat: String, (ts, seq): (Timestamp, u64)) {
+        let received = self.received.entry(chat.clone()).or_default();
+        *received = (*received).max(ts);
         let entry = self.last.entry(chat).or_default();
         if ts > entry.0 && seq >= entry.1 && seq > 0 {
             *entry = (ts, seq);
@@ -150,6 +155,7 @@ impl Shared {
         *self.departures.entry(id.to_owned()).or_default() += 1;
         self.forget_title(id);
         self.last.remove(id);
+        self.received.remove(id);
         self.muted.remove(id);
         self.pending.remove(id);
     }
@@ -312,6 +318,8 @@ pub struct AppState {
     gap: StdMutex<Option<notify::Gap>>,
     /// The people the snapshots fetched lately (see [`fill_profiles_cached`]).
     profiles: StdMutex<ProfileCache>,
+    /// Whether groups are open, as Telemost told (see [`chats::KnownVisibility`]).
+    visibility: StdMutex<chats::KnownVisibility>,
     /// Installed plugins, their grants and limits (see [`plugins`]).
     pub plugins: plugins::State,
 }
@@ -557,6 +565,19 @@ fn rpc_ok(v: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message without a number does not move the read marker, but counts as received.
+    #[test]
+    fn a_message_without_a_number_is_received_all_the_same() {
+        let mut sh = Shared::default();
+        sh.advance_last("c".into(), (10, 1));
+        sh.advance_last("c".into(), (20, 0));
+        assert_eq!((sh.last["c"], sh.received["c"]), ((10, 1), 20));
+        sh.advance_last("c".into(), (15, 2));
+        assert_eq!((sh.last["c"], sh.received["c"]), ((15, 2), 20));
+        sh.forget_chat("c");
+        assert!(!sh.received.contains_key("c"));
+    }
 
     /// A chat left while it was being fetched does not come back; added again meanwhile, it comes with
     /// its own fetch and the events held for that one.

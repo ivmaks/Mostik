@@ -3,7 +3,7 @@
 //! Parsing tolerates missing fields: the protocol is undocumented.
 //! The `ChatId` patterns were confirmed on a live session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mostik_core::*;
 use serde_json::{Value, json};
@@ -352,6 +352,18 @@ fn waveform(text: &str) -> Vec<u8> {
     bytes.iter().flat_map(|b| [b >> 4, b & 0x0F]).take(MAX_LEVELS).collect()
 }
 
+/// Whether the text of a message was edited, by its `ServerMessageInfo`. As in the web client,
+/// by `Version`, which an edit raises: marking a message important or not sets
+/// `LastEditTimestamp` but leaves `Version` at 1. Without `Version`, by the time of the change.
+fn edited(info: &Value) -> bool {
+    n(info, &["Version"]).map_or_else(|| info.get("LastEditTimestamp").is_some(), |v| v > 1)
+}
+
+/// Whether a message was changed after it was sent: edited, marked important or not.
+fn changed(info: &Value) -> bool {
+    edited(info) || info.get("LastEditTimestamp").is_some()
+}
+
 /// Feed text of a `Plain`. For images and files it is the caption (may be empty).
 fn plain_text(plain: &Value) -> String {
     if let Some(t) = s(plain, &["Text", "MessageText"]) {
@@ -459,7 +471,7 @@ fn parse_server_message(sm: &Value, chat_hint: Option<&str>, me: Option<&UserId>
                 .is_some_and(|users| users.iter().any(|u| s(u, &["Guid"]) == Some(me.0.as_str())))
         }),
         thread_parent: parent,
-        edited: info.get("LastEditTimestamp").is_some(),
+        edited: edited(info),
         important: plain.get("IsImportant").and_then(Value::as_bool).unwrap_or(false),
         reactions: reactions(sm, me),
         thread,
@@ -711,6 +723,9 @@ pub struct HistoryData {
     /// How the senders of these messages wanted the members told of them, by `(chat, time)`; only
     /// the ones other than [`Alert::Default`].
     pub alerts: BTreeMap<(String, Timestamp), Alert>,
+    /// The groups whose `ChatInfo` does not say whether they are open (`IsPublic`): taken for
+    /// closed, they are asked about with `get_chats_info`.
+    pub visibility_unknown: BTreeSet<ChatId>,
 }
 
 /// The times of the records of a `history` page. Deleted messages and service records count
@@ -809,7 +824,11 @@ pub fn from_history(v: &Value, me: Option<&UserId>) -> HistoryData {
         let unread = n(chat, &["LastSeqNo"])
             .unwrap_or(0)
             .saturating_sub(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0));
-        let kind = chat_kind(id, me, info.get("IsPublic").and_then(Value::as_bool).unwrap_or(false));
+        let public = info.get("IsPublic").and_then(Value::as_bool);
+        let kind = chat_kind(id, me, public.unwrap_or(false));
+        if public.is_none() && matches!(kind, ChatKind::Group { .. }) && !chat_id.is_meeting() {
+            out.visibility_unknown.insert(chat_id.clone());
+        }
         let personal_mentions = mention_times(chat);
         out.chats.push(Chat {
             name: s(info, &["Name"]).unwrap_or_default().to_owned(),
@@ -1050,9 +1069,11 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
             ts,
         });
     }
+    let changed = changed(&sm["ServerMessageInfo"]);
     match parse_server_message(sm, None, me) {
         Parsed::Message(message) => Some(LiveEvent::Upsert {
-            payload_id: if me == Some(&message.author) && !message.edited {
+            changed,
+            payload_id: if me == Some(&message.author) && !changed {
                 s(cm, &["Plain", "PayloadId"]).map(str::to_owned)
             } else {
                 None
@@ -1227,11 +1248,7 @@ fn chat_mutings(value: &Value) -> Vec<(ChatId, NotifyLevel)> {
 /// channel just created or one the user was added to, look private.
 pub fn chat_from_info(info: &Value, me: Option<&UserId>) -> Option<Chat> {
     let id = s(info, &["chat_id"])?;
-    let public = ["public", "is_public"]
-        .into_iter()
-        .find_map(|key| info.get(key).and_then(Value::as_bool))
-        .unwrap_or(false);
-    let kind = chat_kind(id, me, public);
+    let kind = chat_kind(id, me, info_public(info).unwrap_or(false));
     // Like the history, direct chats belong to no organization: they show in all of them.
     let organizations = match kind {
         ChatKind::Direct { .. } | ChatKind::Notes => vec![],
@@ -1251,6 +1268,30 @@ pub fn chat_from_info(info: &Value, me: Option<&UserId>) -> Option<Chat> {
         role: info_role(info),
         ..Chat::new(ChatId(id.to_owned()), kind)
     })
+}
+
+/// Whether a `get_chats_info` item is an open chat, if it tells.
+pub fn info_public(info: &Value) -> Option<bool> {
+    ["public", "is_public"]
+        .into_iter()
+        .find_map(|key| info.get(key).and_then(Value::as_bool))
+}
+
+/// Whether the groups `asked` are open, by a `get_chats_info` answer (`{data: {chats: [...]}}`): only
+/// those it tells of. The history may leave `IsPublic` out of the `ChatInfo` of an open channel
+/// (seen 2026-12-16 on one made open after it was created), and it would show with a lock.
+pub fn visibility(answer: &Value, asked: &BTreeSet<ChatId>) -> Vec<(ChatId, bool)> {
+    answer
+        .pointer("/data/chats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|info| {
+            let id = ChatId(s(info, &["chat_id"])?.to_owned());
+            let open = info_public(info)?;
+            asked.contains(&id).then_some((id, open))
+        })
+        .collect()
 }
 
 /// Builds the UI snapshot: "Channels", "Direct messages" and "Meeting chats" sections.
@@ -1916,6 +1957,102 @@ mod tests {
             chat_from_info(&group_call, Some(&me)).unwrap().home_section(),
             "meetings"
         );
+    }
+
+    #[test]
+    fn edited_by_version_not_by_importance() {
+        let me = UserId("me".into());
+        let push = |info: Value| {
+            let m = json!({"ClientMessage": {"Plain": {"ChatId": "c", "Text": {"MessageText": "x"},
+                "IsImportant": true, "PayloadId": "p"}}, "ServerMessageInfo": info});
+            match from_push(&m, Some(&me)) {
+                Some(LiveEvent::Upsert {
+                    message,
+                    changed,
+                    payload_id,
+                    ..
+                }) => (message.edited, changed, payload_id.is_some()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let from = json!({"Guid": "me"});
+        // Sent: neither edited nor changed, the echo carries its payload id.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 1, "From": from})),
+            (false, false, true)
+        );
+        // Marked important (or not): Telemost sets the time of the change, the version stays.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 1, "LastEditTimestamp": 9, "From": from})),
+            (false, true, false)
+        );
+        // The text edited.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 2, "LastEditTimestamp": 9, "From": from})),
+            (true, true, false)
+        );
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 2, "From": from})),
+            (true, true, false)
+        );
+        // Without a version, by the time of the change.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "LastEditTimestamp": 9, "From": from})),
+            (true, true, false)
+        );
+        // The same in the history.
+        let history = json!({"Chats": [{"ChatId": "0/0/c", "ChatInfo": {"Name": "c"}, "Messages": [
+            {"ServerMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/c", "Text": {"MessageText": "a"}, "IsImportant": true}},
+                "ServerMessageInfo": {"Timestamp": 5, "Version": 1, "LastEditTimestamp": 6, "From": {"Guid": "u1"}}}},
+            {"ServerMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/c", "Text": {"MessageText": "b"}}},
+                "ServerMessageInfo": {"Timestamp": 7, "Version": 3, "LastEditTimestamp": 8, "From": {"Guid": "u1"}}}}]}]});
+        let data = from_history(&history, Some(&me));
+        let edited: Vec<(Timestamp, bool)> = data.messages.iter().map(|m| (m.ts, m.edited)).collect();
+        assert_eq!(edited, vec![(5, false), (7, true)]);
+    }
+
+    #[test]
+    fn visibility_of_groups_from_chats_info() {
+        let me = UserId("aa".into());
+        // An open channel without `IsPublic` in the history (as Telemost sent it 2026-12-16).
+        let history = json!({"Chats": [
+            {"ChatId": "0/0/open", "ChatInfo": {"Name": "open", "MemberCount": 15}},
+            {"ChatId": "0/0/closed", "ChatInfo": {"Name": "closed"}},
+            {"ChatId": "0/0/listed", "ChatInfo": {"Name": "listed", "IsPublic": true}},
+            {"ChatId": "0/0/shut", "ChatInfo": {"Name": "shut", "IsPublic": false}},
+            {"ChatId": "0/22/meet", "ChatInfo": {"Name": "meet"}},
+            {"ChatId": "0/58/call", "ChatInfo": {"Name": "call"}},
+            {"ChatId": "1/0/news", "ChatInfo": {"Name": "news"}},
+            {"ChatId": "bb_aa", "ChatInfo": {}}]});
+        let data = from_history(&history, Some(&me));
+        let ids = |list: &[&str]| list.iter().map(|id| ChatId((*id).into())).collect::<Vec<_>>();
+        // Only the groups the list does not tell of; not meetings, channels or direct chats.
+        assert_eq!(
+            data.visibility_unknown,
+            ids(&["0/0/open", "0/0/closed"]).into_iter().collect()
+        );
+        let kind = |id: &str| data.chats.iter().find(|c| c.id.0 == id).unwrap().kind.clone();
+        assert_eq!(kind("0/0/listed"), ChatKind::Group { public: true });
+        assert_eq!(kind("0/0/shut"), ChatKind::Group { public: false });
+        assert_eq!(kind("0/0/open"), ChatKind::Group { public: false });
+
+        let asked = ids(&["0/0/open", "0/0/closed", "0/0/gone"]).into_iter().collect();
+        let told = |answer: Value| visibility(&answer, &asked);
+        let answer = json!({"status": "ok", "data": {"chats": [
+            {"chat_id": "0/0/open", "public": true},
+            {"chat_id": "0/0/closed", "public": false},
+            // Not asked about: left alone.
+            {"chat_id": "0/22/meet", "public": true},
+            {"chat_id": "0/0/listed", "public": false}]}});
+        assert_eq!(
+            told(answer),
+            vec![(ChatId("0/0/open".into()), true), (ChatId("0/0/closed".into()), false)]
+        );
+        // An answer that says nothing of visibility, has no chats or only some, tells only what it says.
+        let partial = json!({"data": {"chats": [{"chat_id": "0/0/open", "name": "open"},
+            {"chat_id": "0/0/closed", "is_public": true}]}});
+        assert_eq!(told(partial), vec![(ChatId("0/0/closed".into()), true)]);
+        assert!(told(json!({"data": {"chats": []}})).is_empty());
     }
 
     #[test]

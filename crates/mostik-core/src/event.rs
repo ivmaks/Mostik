@@ -50,6 +50,10 @@ pub enum LiveEvent {
         /// How the sender wants the members told of it.
         #[serde(default)]
         alert: Alert,
+        /// A message sent before was changed (edited, marked important or not), so it is no new
+        /// one: [`Message::edited`] tells only of an edit of its text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changed: bool,
     },
     /// A message was deleted; `thread_parent` is set for a thread reply.
     Deleted {
@@ -301,13 +305,24 @@ mod tests {
         let message = snapshot.messages[0].clone();
         let author = snapshot.users.first().cloned();
         let json = round_trip(LiveEvent::Upsert {
-            message: Box::new(message),
+            message: Box::new(message.clone()),
             payload_id: Some("payload".into()),
             author,
             mentioned: vec![],
             alert: Alert::Quiet,
+            changed: false,
         });
         assert_eq!(json["type"], "upsert");
+        assert!(json.get("changed").is_none());
+        let json = round_trip(LiveEvent::Upsert {
+            message: Box::new(message),
+            payload_id: None,
+            author: None,
+            mentioned: vec![],
+            alert: Alert::Default,
+            changed: true,
+        });
+        assert_eq!(json["changed"], true);
         round_trip(LiveEvent::Mutings {
             chats: vec![(chat("c1"), NotifyLevel::Mentions)],
         });

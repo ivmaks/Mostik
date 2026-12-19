@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use mostik_core::{ChatKind, Presence, Snapshot, User, UserId};
+use mostik_core::{ChatId, ChatKind, Presence, Snapshot, User, UserId};
 use mostik_ipc::cmd::{self, Out};
 use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::{id_pattern, shape};
@@ -67,7 +67,7 @@ impl Session {
     }
 
     /// Starts a new generation (a sign-in or a sign-out) and returns it.
-    fn renew(&self) -> u64 {
+    pub(super) fn renew(&self) -> u64 {
         let _store = self.lock_store();
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -723,6 +723,9 @@ async fn connect_inner(
         None => vec![],
     };
     probe["service_chats"] = json!(service_chats.len());
+    // The groups the list does not tell whether they are open: asked about below.
+    let service_ids: Vec<ChatId> = service_chats.iter().map(|s| ChatId(s.id.clone())).collect();
+    let unknown = super::chats::listed_visibility(state, generation, known_me.as_ref(), &mut data, &service_ids);
     // The chat with oneself, as in Slack: create it if it does not exist yet (the call is idempotent).
     if let Some(me) = &known_me
         && !data.chats.iter().any(|c| c.id == convert::notes_chat_id(me))
@@ -779,8 +782,22 @@ async fn connect_inner(
             })
         })
         .collect();
-    let filled = fill_profiles_cached(state, generation, &web, &mut snapshot.users).await;
+    // Whether those groups are open is asked meanwhile, not to keep the connection longer.
+    let mut asking = web.clone_light();
+    let (filled, told) = tokio::join!(
+        fill_profiles_cached(state, generation, &web, &mut snapshot.users),
+        super::chats::ask_visibility_briefly(&mut asking, &unknown),
+    );
     probe["profiles_filled"] = json!(filled);
+    probe["visibility"] = json!({ "asked": unknown.len(), "told": told.len() });
+    super::chats::settle_visibility(
+        state,
+        generation,
+        known_me.as_ref(),
+        told,
+        &unknown,
+        &mut snapshot.chats,
+    );
     match web.buckets().await {
         Ok(b) => {
             convert::apply_buckets(&mut snapshot, &b);
@@ -834,7 +851,7 @@ async fn connect_inner(
         // leaves it to the next one. What it knew of the threads carries over too, until the UI
         // fetches their list again.
         if let Ok(gap) = state.gap.lock()
-            && let Some(gap) = gap.as_ref().filter(|g| g.generation == generation)
+            && let Some(gap) = gap.as_ref().filter(|g| g.carries_to(generation, known_me.as_ref()))
         {
             // Not the threads left since this connection came up.
             let followed: Vec<_> = gap.followed.iter().filter(|k| !sh.left.contains(*k)).cloned().collect();
