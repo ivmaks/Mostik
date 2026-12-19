@@ -897,7 +897,9 @@ pub(super) fn ThreadsView() -> impl IntoView {
 #[component]
 pub(super) fn DraftsView() -> impl IntoView {
     let c = ctx();
-    let tab = c.drafts_tab;
+    let chosen = c.drafts_tab;
+    // Scheduling turned off with its tab open: the tab goes, and Drafts shows.
+    let tab = Memo::new(move |_| chosen.get().shown(ops::scheduled::offered(c)));
     let go = move |id: ChatId| {
         c.view.set(ViewMode::Home);
         ops::open_chat(c, id);
@@ -961,17 +963,17 @@ pub(super) fn DraftsView() -> impl IntoView {
         <header class="ch-header">
             <div class="ch-title-row"><div class="ch-title"><span class="ch-kind"><Icon icon=I::Send size=18/></span><span>{tr().drafts_and_sent}</span></div></div>
             <nav class="ch-tabs">
-                <button class="tab" class:active=move || tab.get() == DraftsTab::Drafts on:click=move |_| tab.set(DraftsTab::Drafts)>
+                <button class="tab" class:active=move || tab.get() == DraftsTab::Drafts on:click=move |_| chosen.set(DraftsTab::Drafts)>
                     <Icon icon=I::Compose size=14/><span>{tr().drafts}</span>
                     {move || { let n = drafts.with(Vec::len); (n > 0).then(|| view! { <span class="tab-count">{n}</span> }) }}
                 </button>
                 <Show when=move || ops::scheduled::offered(c)>
-                    <button class="tab" class:active=move || tab.get() == DraftsTab::Scheduled on:click=move |_| tab.set(DraftsTab::Scheduled)>
+                    <button class="tab" class:active=move || tab.get() == DraftsTab::Scheduled on:click=move |_| chosen.set(DraftsTab::Scheduled)>
                         <Icon icon=I::Clock size=14/><span>{tr().scheduled_tab}</span>
                         {move || { let n = c.scheduled.with(|s| s.lists.values().map(Vec::len).sum::<usize>()); (n > 0).then(|| view! { <span class="tab-count">{n}</span> }) }}
                     </button>
                 </Show>
-                <button class="tab" class:active=move || tab.get() == DraftsTab::Sent on:click=move |_| tab.set(DraftsTab::Sent)>
+                <button class="tab" class:active=move || tab.get() == DraftsTab::Sent on:click=move |_| chosen.set(DraftsTab::Sent)>
                     <Icon icon=I::Send size=14/><span>{tr().sent}</span>
                 </button>
             </nav>

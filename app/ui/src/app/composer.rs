@@ -564,7 +564,21 @@ fn MessageField(thread: bool) -> impl IntoView {
     if !thread {
         crate::compose::attach_dropped(c);
     }
+    // While the field is being scheduled, Enter neither sends nor changes it: a line break would
+    // keep the field from emptying once Telemost has taken the message. With the focus on the page
+    // after the menu of "Send later", WebKit would still edit the field where its caret stayed.
+    if !thread {
+        super::scoped_window_listener(ev::keydown, move |e| {
+            let on_page = document().active_element().is_none_or(|a| a.tag_name() == "BODY");
+            if e.key() == "Enter" && on_page && scheduling_here.get_untracked() {
+                e.prevent_default();
+            }
+        });
+    }
     let on_key = move |ev: web_sys::KeyboardEvent| {
+        if ev.key() == "Enter" && scheduling_here.get_untracked() {
+            return ev.prevent_default();
+        }
         let n = suggestions.with_untracked(Vec::len);
         if n > 0 {
             match ev.key().as_str() {
@@ -808,9 +822,11 @@ fn MessageField(thread: bool) -> impl IntoView {
                     <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || waits() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
                         // "Send later" for the text of a chat's field.
-                        {move || (!thread && ops::scheduled::offered(c)).then(|| super::scheduled::send_later_button(c, move || {
-                            draft.with(|d| d.trim().is_empty()) || waits()
-                        }))}
+                        {move || (!thread && ops::scheduled::offered(c)).then(|| super::scheduled::send_later_button(
+                            c,
+                            move || draft.with(|d| d.trim().is_empty()) || waits(),
+                            move || draft.with(|d| d.trim().is_empty()) && !files().is_empty(),
+                        ))}
                     </div>
                 </div>
             </div>
