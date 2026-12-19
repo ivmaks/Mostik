@@ -131,6 +131,10 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
                 apply::with_call_length(*message, meeting)
             });
             if let Some(payload) = payload_id {
+                // A scheduled message of a field's attempt went at its time, or was sent now elsewhere.
+                if message.thread_parent.is_none() {
+                    super::scheduled::settle(c, &message.chat_id, &payload, &message.text);
+                }
                 let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
                 super::messages::acknowledge(c, &key, &payload, message.ts);
             }

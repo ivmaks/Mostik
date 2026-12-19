@@ -160,6 +160,7 @@ pub fn parse_item(item: &Value) -> Option<ScheduledMessage> {
         failed,
         reply: plain.get("ForwardedMessageRefs").is_some(),
         attachments: attachments(plain),
+        payload_id: plain.get("PayloadId").and_then(Value::as_str).map(str::to_owned),
     })
 }
 
@@ -324,6 +325,7 @@ mod tests {
         assert_eq!(m.chat_id, ChatId("0/0/c".into()));
         assert_eq!(m.send_at, 1_766_131_200_000_000);
         assert_eq!(m.text, "hi @u1");
+        assert_eq!(m.payload_id.as_deref(), Some("p"));
         assert!(m.important && m.silent && !m.failed && !m.reply && !m.attachments);
         assert!(parse_item(&item("FAILED", plain.clone())).unwrap().failed);
         // Statuses the web client does not show (sent, being sent) are left out.
