@@ -127,8 +127,9 @@ pub enum LinkAnswer {
     /// No chat the user may see: gone, closed to them, or a link that names another chat.
     Unavailable,
     /// An answer Mostik does not read (an invite to a chat behind a join wall, an error it does not
-    /// know, a chat the user is neither in nor may join): the web client deals with it.
-    Elsewhere,
+    /// know, a chat the user is neither in nor may join): the web client deals with it, unless the
+    /// chat it names, if it names one, is in Mostik's list.
+    Elsewhere { chat_id: Option<ChatId> },
 }
 
 /// The chat a link names ([`LinkAnswer::Found`]): one the user is in (and Mostik did not know
@@ -137,7 +138,8 @@ pub enum LinkAnswer {
 pub struct LinkedChat {
     /// Its name, kind (public or not as Telemost says), members and description.
     pub chat: Chat,
-    /// The user is in it already: it goes into the list as it is.
+    /// The user is in it already (their role, or a direct chat of theirs): it goes into the list
+    /// as it is.
     pub member: bool,
     /// The people of the chat Mostik may not know: the peer of a direct chat the user is in.
     pub users: Vec<User>,

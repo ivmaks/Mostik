@@ -126,8 +126,13 @@ pub fn open_url(c: Ctx, url: String) {
                 }
             }
             Ok(LinkAnswer::Unavailable) => c.notice.set(Some(tr().link_unavailable.into())),
-            // What the web client shows and Mostik does not, such as an invite behind a join wall.
-            Ok(LinkAnswer::Elsewhere) => open_outside(c, url),
+            // What the web client shows and Mostik does not, such as an invite behind a join wall,
+            // unless the chat it names is one Mostik has.
+            Ok(LinkAnswer::Elsewhere { chat_id }) => {
+                if !chat_id.is_some_and(|chat| open_in_app(c, chat, ts, reply)) {
+                    open_outside(c, url);
+                }
+            }
             Err(e) => failed(c, tr().err_open_link, e),
         }
     });

@@ -855,12 +855,17 @@ pub fn info_role(info: &Value) -> Option<MyRole> {
 }
 
 /// Whether a chat that came over HTTP is public (`public`, or `is_public` of older answers): a
-/// channel too, which [`ChatKind::Broadcast`] does not say.
+/// channel too, which [`ChatKind::Broadcast`] does not say. Without either, as the web client
+/// reads it: a chat with an invite hash is.
 pub fn info_public(info: &Value) -> bool {
     ["public", "is_public"]
         .into_iter()
         .find_map(|key| info.get(key).and_then(Value::as_bool))
-        .unwrap_or(false)
+        .unwrap_or_else(|| {
+            info.get("invite_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| !h.is_empty())
+        })
 }
 
 /// Whether the user has the right Telemost names `name` in a chat that came over HTTP, as the web
@@ -876,9 +881,24 @@ pub fn info_has_right(info: &Value, name: &str) -> bool {
         .is_some_and(|rights| rights.iter().any(|r| r == name))
 }
 
-/// The `chat_member` of a chat that came over HTTP: the user's membership, when they are in it.
+/// The `chat_member` of a chat that came over HTTP: the user's relation to it, which the web client
+/// reads before the chat's own `rights` and `role`.
 pub fn info_member(info: &Value) -> Option<&Value> {
     info.get("chat_member").filter(|m| m.is_object())
+}
+
+/// Whether the user is in a group or channel that came over HTTP, by their role as the web client
+/// reads it: that of its `chat_member`, else its own `role`. A subscriber (of a channel), member,
+/// admin or owner is in it; one gone, or without a role, is not.
+pub fn info_in_chat(info: &Value) -> bool {
+    let role = match info_member(info) {
+        Some(member) => member.get("role"),
+        None => info.get("role"),
+    };
+    matches!(
+        role.and_then(Value::as_str),
+        Some("subscriber" | "member" | "admin" | "owner")
+    )
 }
 
 /// A role with its rights by name, its version under `version`.
@@ -1907,6 +1927,28 @@ mod tests {
         assert!(info_has_right(&not_member, "join") && info_member(&not_member).is_none());
         assert!(!info_has_right(&json!({}), "join"));
         assert!(info_public(&json!({"is_public": true})) && !info_public(&json!({})));
+        // Without the flag, as the web client: an invite hash makes it public, the flag wins.
+        assert!(info_public(&json!({"invite_hash": "h"})));
+        assert!(!info_public(&json!({"invite_hash": "h", "public": false})));
+        assert!(!info_public(&json!({"invite_hash": ""})));
+    }
+
+    /// The user is in a chat by their role, the `chat_member`'s first, as the web client reads it.
+    #[test]
+    fn membership_from_chats_info() {
+        for role in ["subscriber", "member", "admin", "owner"] {
+            assert!(info_in_chat(&json!({"role": role})), "{role}");
+            assert!(
+                info_in_chat(&json!({"role": "gone", "chat_member": {"role": role}})),
+                "{role}"
+            );
+        }
+        assert!(!info_in_chat(&json!({"chat_member": {"role": "gone", "rights": []}})));
+        assert!(!info_in_chat(
+            &json!({"role": "member", "chat_member": {"rights": ["read"]}})
+        ));
+        assert!(!info_in_chat(&json!({"rights": ["join", "read"]})));
+        assert!(info_in_chat(&json!({"role": "member", "chat_member": null})));
     }
 
     #[test]
