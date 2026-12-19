@@ -333,7 +333,7 @@ pub(crate) async fn open_call(
                     .and_then(|ring| personal(&ring.meeting_id)),
                 url,
                 jar,
-                owner: live.me.clone(),
+                owner: super::call_owner(&live),
                 rings: false,
             });
         }
@@ -352,7 +352,7 @@ pub(crate) async fn open_call(
             return Ok(call::Prepared {
                 url,
                 jar,
-                owner: live.me.clone(),
+                owner: super::call_owner(&live),
                 personal: None,
                 rings: false,
             });
@@ -373,7 +373,7 @@ pub(crate) async fn open_call(
             personal: personal(id),
             url,
             jar,
-            owner: live.me.clone(),
+            owner: super::call_owner(&live),
             rings: true,
         })
     };

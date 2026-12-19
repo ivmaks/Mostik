@@ -122,6 +122,10 @@ fn store_unavailable(error: String) -> String {
     cmd::SESSION_STORE_UNAVAILABLE.to_owned()
 }
 
+/// The ID of the user when Telemost has not named them (no `whoami`, no GUID in the chat IDs): one
+/// that matches nobody.
+pub(crate) const UNKNOWN_ME: &str = "me";
+
 /// Makes `live` the connection and starts its work: the heartbeat (once per run) and the service
 /// chats, which also catches up on their changes made while offline. `false` when session
 /// `generation` has ended meanwhile.
@@ -149,7 +153,7 @@ async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live)
             super::plugins::keep_chats(app, Some(generation), |c| known.contains(c));
         }
         // A call opened under another account is not this one's to show or invite to.
-        crate::call::note_account(app, &live.me);
+        crate::call::note_account(app, super::call_owner(&live));
         *slot = Some(live.clone());
     }
     super::plugins::note_connected(app);
@@ -744,7 +748,7 @@ async fn connect_inner(
     let alerts = std::mem::take(&mut data.alerts);
     // The snapshot and the connection need an ID even for a user nothing named: one that
     // matches nobody.
-    let me_id = known_me.clone().unwrap_or_else(|| UserId("me".into()));
+    let me_id = known_me.clone().unwrap_or_else(|| UserId(UNKNOWN_ME.into()));
     let me = User {
         presence: Presence::Online,
         avatar: who

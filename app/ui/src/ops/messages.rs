@@ -1,7 +1,7 @@
 //! Actions on messages: sending with mentions and replies, editing, deleting, reactions,
 //! marks, typing, "Mark unread", pins and forwarding.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -20,14 +20,24 @@ thread_local! {
     /// The invitations to a call being sent now, by their id in the queue: the call ending leaves
     /// them to say how they went.
     static STARTED: std::cell::RefCell<HashSet<String>> = Default::default();
-    /// The user's own messages that are invitations to a call, by chat and time: they go in the
-    /// background, and a chat open there stays where it is read.
-    static QUIET: std::cell::RefCell<HashSet<(ChatId, Timestamp)>> = Default::default();
+    /// The user's own messages that are invitations to a call, by chat and time, with the "Invite"
+    /// they are of: they go in the background, and a chat open there stays where it is read.
+    static QUIET: std::cell::RefCell<HashMap<(ChatId, Timestamp), u64>> = Default::default();
+    /// The last "Invite" whose messages have all gone (see [`invitations_over`]).
+    static LAST_OVER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the user's message at `ts` in `chat` is an invitation to a call sent from here.
 pub fn is_invitation(chat: &ChatId, ts: Timestamp) -> bool {
-    QUIET.with_borrow(|q| q.contains(&(chat.clone(), ts)))
+    QUIET.with_borrow(|q| q.contains_key(&(chat.clone(), ts)))
+}
+
+/// "Invite" `batch` has nothing on its way any more. Its messages are forgotten once the next one
+/// is over too: till then the list of an open chat may still be about to show one.
+pub(super) fn invitations_over(batch: u64) {
+    if let Some(before) = LAST_OVER.replace(Some(batch)) {
+        QUIET.with_borrow_mut(|q| q.retain(|_, b| *b != before));
+    }
 }
 
 /// People picked from `@` suggestions or named in an edited message, by the name the text shows:
@@ -251,8 +261,8 @@ pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft
 }
 
 /// Sends the invitation `text` to `chat` through the queue of its field, as if typed there and
-/// sent: shown at once, confirmed by its echo, kept with its payload to retry when it fails. It
-/// goes as it is, one message, with no `@Name` read in it; the caller checks its length. The files
+/// sent: shown at once, confirmed by its echo. One that fails leaves the queue and is said with the
+/// others of its "Invite" (see `fail_text`): it is not retried. It goes as it is, one message, with no `@Name` read in it; the caller checks its length. The files
 /// waiting in that field stay there, and the chat, if open, stays where it is read.
 pub(super) fn send_invitation(c: Ctx, chat: ChatId, text: String, tag: super::calls::InviteTag) {
     let id = format!("up-{:x}", super::random_u64());
@@ -283,8 +293,18 @@ fn invitation(id: String, ts: Timestamp, chat: ChatId, text: String, tag: super:
 /// sent stays, to say whether it went.
 pub(super) fn drop_invitations(c: Ctx) {
     let unstarted = |m: &Outgoing| m.invite.is_some() && !STARTED.with_borrow(|s| s.contains(&m.id));
-    if c.outbox.with_untracked(|o| o.iter().any(unstarted)) {
-        c.outbox.update(|o| o.retain(|m| !unstarted(m)));
+    let dropped: Vec<_> = c.outbox.with_untracked(|o| {
+        o.iter()
+            .filter(|m| unstarted(m))
+            .filter_map(|m| m.invite.clone())
+            .collect()
+    });
+    if dropped.is_empty() {
+        return;
+    }
+    c.outbox.update(|o| o.retain(|m| !unstarted(m)));
+    for tag in &dropped {
+        super::calls::invite_done(tag);
     }
 }
 
@@ -338,20 +358,22 @@ fn start_send(c: Ctx, mut out: Outgoing) {
                 STARTED.with_borrow_mut(|s| s.insert(out.id.clone()));
             }
             let result = send_text(c, &out, send).await;
-            if let Some(tag) = &out.invite {
+            if out.invite.is_some() {
                 STARTED.with_borrow_mut(|s| s.remove(&out.id));
-                super::calls::invite_done(tag);
             }
             // An echo may already have confirmed this part while we waited.
-            if !c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(&key, &payload))) {
-                continue;
-            }
-            match result {
-                Ok(message) => {
-                    acknowledge(c, &key, &payload, message.ts);
-                    upsert(c, message, None);
+            if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(&key, &payload))) {
+                match result {
+                    Ok(message) => {
+                        acknowledge(c, &key, &payload, message.ts);
+                        upsert(c, message, None);
+                    }
+                    Err(why) => fail_text(c, &key, &out, why),
                 }
-                Err(why) => fail_text(c, &key, &out, why),
+            }
+            // After its failure is said: the last one of its "Invite" forgets them all.
+            if let Some(tag) = &out.invite {
+                super::calls::invite_done(tag);
             }
         }
         c.sending.update(|busy| {
@@ -403,11 +425,11 @@ pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str, ts: Timestamp) 
     if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(key, payload))) {
         let invitation = c.outbox.with_untracked(|o| {
             o.iter()
-                .find(|m| m.matches(key, payload) && m.invite.is_some())
-                .map(|m| m.chat.clone())
+                .find(|m| m.matches(key, payload))
+                .and_then(|m| m.invite.as_ref().map(|tag| (m.chat.clone(), tag.batch)))
         });
-        if let Some(chat) = invitation {
-            QUIET.with_borrow_mut(|q| q.insert((chat, ts)));
+        if let Some((chat, batch)) = invitation {
+            QUIET.with_borrow_mut(|q| q.insert((chat, ts), batch));
         }
         let upload_id = c
             .outbox
@@ -1515,7 +1537,7 @@ mod tests {
     }
 
     /// The call over: an invitation being sent stays to say how it went, the others leave. Its echo
-    /// does not take the open chat to the bottom.
+    /// does not take the open chat to the bottom, and is forgotten after its "Invite".
     #[test]
     fn an_invitation_on_its_way_outlasts_its_call() {
         let c = crate::ops::test_ctx();
@@ -1530,6 +1552,11 @@ mod tests {
         assert!(c.outbox.get_untracked().is_empty());
         assert!(is_invitation(&going.chat, 5));
         assert!(!is_invitation(&going.chat, 6));
+        // Its "Invite" over, it is still known while the list may show it; the next one over, not.
+        invitations_over(77);
+        assert!(is_invitation(&going.chat, 5));
+        invitations_over(78);
+        assert!(!is_invitation(&going.chat, 5));
     }
 
     /// Two people of one name picked in two drafts: each text mentions its own, after a failure and

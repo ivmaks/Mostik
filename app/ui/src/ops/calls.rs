@@ -24,6 +24,9 @@ thread_local! {
     static FAILURES: std::cell::RefCell<std::collections::HashMap<u64, Vec<(String, String)>>> =
         Default::default();
     static BATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// What each "Invite" still has on its way: its messages in the queue, and itself while it makes
+    /// the direct chats. When nothing is, what it failed to send is forgotten.
+    static PENDING: std::cell::RefCell<std::collections::HashMap<u64, usize>> = Default::default();
 }
 
 /// What marks a message in the queue as an invitation to a call: to whom, for which call window
@@ -174,7 +177,9 @@ pub fn call_request(c: Ctx, r: bridge::CallRequest) {
         (bridge::CallAction::Invite, ..) if call_now(c) != Some(r.generation) => {
             leptos::logging::warn!("\"Invite\" of a call window no longer open");
         }
-        // Only admins add people, as in the chat details; anyone else invites them by a message.
+        // Only admins add people, as in the chat details; anyone else invites them by a message. So
+        // does an admin with details open: going to the call's chat would close them, and with them
+        // what is being edited there.
         (bridge::CallAction::Invite, Some(id), true) => spawn_local(async move {
             let asked = MOVES.get();
             let details = bridge::chat_details(&id.0).await;
@@ -186,7 +191,7 @@ pub fn call_request(c: Ctx, r: bridge::CallRequest) {
                 c.snap
                     .with_untracked(|s| s.chat(&id).and_then(|ch| ch.role).map(|r| r.admin))
             });
-            if admin == Some(true) {
+            if adds_people(admin, c.details.with_untracked(Option::is_some)) {
                 super::open_chat(c, id);
                 super::nav::open_details(c, DetailsTab::AddPeople);
             } else {
@@ -195,6 +200,12 @@ pub fn call_request(c: Ctx, r: bridge::CallRequest) {
         }),
         (bridge::CallAction::Invite, id, _) => pick_invited(c, r.url, r.generation, id.as_ref(), false),
     }
+}
+
+/// Whether "Invite" in a group call takes an admin, `admin`, to adding people in its chat: not over
+/// details open in the main window, which the way there would close.
+fn adds_people(admin: Option<bool>, details_open: bool) -> bool {
+    admin == Some(true) && !details_open
 }
 
 /// Whether the user is an admin of the chat, by its details, or else by `listed`, the role the
@@ -291,6 +302,7 @@ pub fn invite_to_call(c: Ctx, call: u64, era: u64, url: String, people: Vec<User
     }
     let batch = BATCHES.get() + 1;
     BATCHES.set(batch);
+    PENDING.with_borrow_mut(|p| p.insert(batch, 1));
     spawn_local(async move {
         let ids: Vec<UserId> = people.iter().map(|p| p.id.clone()).collect();
         let open = |p: &UserProfile| {
@@ -317,6 +329,7 @@ pub fn invite_to_call(c: Ctx, call: u64, era: u64, url: String, people: Vec<User
                 name: p.display_name.clone(),
                 batch,
             };
+            PENDING.with_borrow_mut(|p| *p.entry(batch).or_default() += 1);
             super::messages::send_invitation(c, chat, text.clone(), tag);
             Ok(())
         };
@@ -334,6 +347,7 @@ pub fn invite_to_call(c: Ctx, call: u64, era: u64, url: String, people: Vec<User
         for (p, why) in done.failed {
             report(c, tr().call_invite_failed(&note_failure(batch, p.display_name, why)));
         }
+        batch_step_over(batch);
     });
 }
 
@@ -352,9 +366,28 @@ pub(super) fn invite_current(c: Ctx, tag: &InviteTag) -> bool {
     still_in(c, tag.era, &tag.me) && call_now(c) == Some(tag.call)
 }
 
-/// The queue is done with an invitation: sent, failed or dropped.
+/// The queue is done with an invitation: sent, failed (and said) or dropped.
 pub(super) fn invite_done(tag: &InviteTag) {
     INVITING.with_borrow_mut(|set| set.remove(&(tag.call, tag.to.clone())));
+    batch_step_over(tag.batch);
+}
+
+/// One more thing of "Invite" `batch` is over. Once all are, its failures, said by now, are
+/// forgotten, and so are its messages (see [`super::messages::invitations_over`]).
+fn batch_step_over(batch: u64) {
+    let over = PENDING.with_borrow_mut(|p| {
+        let Some(left) = p.get_mut(&batch) else { return false };
+        *left = left.saturating_sub(1);
+        if *left > 0 {
+            return false;
+        }
+        p.remove(&batch);
+        true
+    });
+    if over {
+        FAILURES.with_borrow_mut(|all| all.remove(&batch));
+        super::messages::invitations_over(batch);
+    }
 }
 
 /// The queue could not send an invitation: said with the others of its "Invite" that failed.
@@ -680,6 +713,26 @@ mod tests {
         assert!(shown.contains("IVAN") && shown.contains("OLGA"), "{shown}");
     }
 
+    /// What an "Invite" failed to send is said together until its last message is done with, then
+    /// forgotten; one with nothing on its way any more keeps nothing.
+    #[test]
+    fn the_failures_of_an_invite_are_forgotten_once_it_is_over() {
+        let c = in_call(4);
+        let batch = 90;
+        PENDING.with_borrow_mut(|p| p.insert(batch, 3));
+        batch_step_over(batch);
+        let (a, b) = (tag(c, 4, "ivan", batch), tag(c, 4, "maria", batch));
+        invite_failed(c, &a, "offline".into());
+        invite_done(&a);
+        assert!(FAILURES.with_borrow(|f| f.contains_key(&batch)));
+        invite_failed(c, &b, "forbidden".into());
+        let shown = c.error.get_untracked().unwrap();
+        assert!(shown.contains("IVAN") && shown.contains("MARIA"), "{shown}");
+        invite_done(&b);
+        assert!(!FAILURES.with_borrow(|f| f.contains_key(&batch)));
+        assert!(!PENDING.with_borrow(|p| p.contains_key(&batch)));
+    }
+
     /// Someone being invited is not offered again nor sent a second message until the queue is
     /// done with the first; then they may be invited again.
     #[test]
@@ -744,6 +797,16 @@ mod tests {
         );
         assert_eq!(c.call_invite.get_untracked(), None);
         assert_ne!(MOVES.get(), moves);
+    }
+
+    /// An admin adds people in the call's chat, unless details are open: they would close on the way,
+    /// so the admin too invites by a message. Nobody else adds people.
+    #[test]
+    fn an_admin_adds_people_unless_details_are_open() {
+        assert!(adds_people(Some(true), false));
+        assert!(!adds_people(Some(true), true));
+        assert!(!adds_people(Some(false), false));
+        assert!(!adds_people(None, false));
     }
 
     /// Details that came without a role are no "not an admin": the chat list's role then.

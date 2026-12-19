@@ -61,8 +61,8 @@ struct Active {
     /// leaves it.
     personal: Option<Personal>,
     generation: u64,
-    /// The account it was opened under: only that account's UI is told of it.
-    owner: UserId,
+    /// Whom it is of: only their UI is told of it.
+    owner: Owner,
     handle: imp::Handle,
 }
 
@@ -85,8 +85,28 @@ pub struct CallState {
     ended: StdMutex<Vec<String>>,
     /// How many calls the user has left are being ended for the other side (see [`left`]).
     ending: AtomicUsize,
-    /// The account the connection is of now (see [`note_account`]).
-    account: StdMutex<Option<UserId>>,
+    /// Whom the connection is of now (see [`note_account`]).
+    account: StdMutex<Option<Owner>>,
+}
+
+/// Whom a call is of: the account it opened under, or, for a user Telemost has not named (no GUID
+/// known), the connection it opened over alone, as the next one may be of another such account.
+#[derive(Clone)]
+pub enum Owner {
+    Account(UserId),
+    Connection(std::sync::Weak<dyn std::any::Any + Send + Sync>),
+}
+
+impl Owner {
+    /// Whether a call of this owner is of `now`'s too. A connection is held by its call, so no other
+    /// one takes its place in memory and passes for it.
+    fn is(&self, now: &Owner) -> bool {
+        match (self, now) {
+            (Owner::Account(a), Owner::Account(b)) => a == b,
+            (Owner::Connection(a), Owner::Connection(b)) => std::sync::Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// A call whose window is opening. It is no open call yet, but its window may be there already, with
@@ -474,7 +494,7 @@ pub async fn open(
     app: &AppHandle,
     url: &str,
     info: CallInfo,
-    (jar, owner): (&CookieJar, UserId),
+    (jar, owner): (&CookieJar, Owner),
     session: u64,
 ) -> Result<(), String> {
     let state = app.state::<CallState>();
@@ -499,8 +519,8 @@ pub async fn open(
 pub struct Prepared {
     pub url: String,
     pub jar: CookieJar,
-    /// The account it opens under.
-    pub owner: UserId,
+    /// Whom it is of (see [`Owner`]).
+    pub owner: Owner,
     pub personal: Option<Personal>,
     /// The person was just rung for it: they stop ringing if it does not open.
     pub rings: bool,
@@ -610,7 +630,7 @@ async fn open_locked(
     app: &AppHandle,
     url: &str,
     info: CallInfo,
-    (jar, owner): (&CookieJar, UserId),
+    (jar, owner): (&CookieJar, Owner),
     personal: Option<Personal>,
     (session, cancel): (u64, &watch::Receiver<()>),
 ) -> Result<(), String> {
@@ -882,13 +902,13 @@ pub fn link(app: &AppHandle) -> Option<String> {
     current(app).filter(|(c, _)| ours(&state, &c.owner)).map(|(c, _)| c.url)
 }
 
-/// The connection is of account `me` now (a sign-in, a reconnection that came back as another
-/// account). A call opened under another account is not this one's: its UI hears that there is no
-/// call, and hears of it again when that account comes back.
-pub fn note_account(app: &AppHandle, me: &UserId) {
+/// The connection is of `now` (a sign-in, a reconnection, maybe as another account). A call of
+/// another account, or of an earlier connection of a user Telemost has not named, is not this one's:
+/// its UI hears that there is no call, and hears of it again when that account comes back.
+pub fn note_account(app: &AppHandle, now: Owner) {
     let state = app.state::<CallState>();
     let Ok(mut account) = state.account.lock() else { return };
-    if account.replace(me.clone()).as_ref() == Some(me) {
+    if account.replace(now.clone()).is_some_and(|was| was.is(&now)) {
         return;
     }
     drop(account);
@@ -897,17 +917,12 @@ pub fn note_account(app: &AppHandle, me: &UserId) {
     }
 }
 
-/// Whether a call opened under `owner` is of the account the connection is of now.
-fn ours(state: &CallState, owner: &UserId) -> bool {
+/// Whether a call of `owner` is of whom the connection is of now.
+fn ours(state: &CallState, owner: &Owner) -> bool {
     state
         .account
         .lock()
-        .is_ok_and(|account| of_account(owner, account.as_ref()))
-}
-
-/// Whether a call opened under `owner` is shown while the connection is of `account`.
-fn of_account(owner: &UserId, account: Option<&UserId>) -> bool {
-    account == Some(owner)
+        .is_ok_and(|account| account.as_ref().is_some_and(|now| owner.is(now)))
 }
 
 /// Removes leftovers of earlier runs (profiles of the call browser). Called at startup.
@@ -919,7 +934,7 @@ pub fn cleanup(app: &AppHandle) {
 struct Current {
     info: CallInfo,
     url: String,
-    owner: UserId,
+    owner: Owner,
 }
 
 /// The open call and its window handle; `None` once its window is gone. Forgetting the call is
@@ -4162,7 +4177,7 @@ mod tests {
         let open = |chat| Current {
             info: info(chat),
             url: link(1),
-            owner: UserId("me".into()),
+            owner: Owner::Account(UserId("me".into())),
         };
         let chat = Some("a_b");
         assert!(is_asked_for(&open(chat), &info(chat), None));
@@ -4174,12 +4189,23 @@ mod tests {
 
     /// A call is the account's it was opened under: after a reconnection that came back as another
     /// account, that one's UI neither sees it nor invites to it; back as the first, it is there again.
+    /// A call of a user Telemost has not named is its connection's alone: after any other connection,
+    /// even of a user not named either, it is nobody's.
     #[test]
     fn a_call_is_shown_only_to_the_account_it_was_opened_under() {
-        let (a, b) = (UserId("a".into()), UserId("b".into()));
-        assert!(of_account(&a, Some(&a)));
-        assert!(!of_account(&a, Some(&b)));
-        assert!(!of_account(&a, None));
+        use std::any::Any;
+        use std::sync::Arc;
+        let account = |id: &str| Owner::Account(UserId(id.into()));
+        assert!(account("a").is(&account("a")));
+        assert!(!account("a").is(&account("b")));
+        let (first, next): (Arc<dyn Any + Send + Sync>, Arc<dyn Any + Send + Sync>) = (Arc::new(1), Arc::new(1));
+        let over = |c: &Arc<dyn Any + Send + Sync>| Owner::Connection(Arc::downgrade(c));
+        assert!(over(&first).is(&over(&first)));
+        assert!(!over(&first).is(&over(&next)));
+        let gone = over(&first);
+        drop(first);
+        assert!(!gone.is(&over(&next)));
+        assert!(!over(&next).is(&account("me")) && !account("me").is(&over(&next)));
     }
 
     #[test]
