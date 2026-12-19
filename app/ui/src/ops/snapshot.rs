@@ -11,6 +11,13 @@ use super::threads::{departed, track_thread};
 
 /// Inserts or replaces a message; keeps the thread and unread counters up to date.
 pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
+    upsert_pushed(c, m, author, false);
+}
+
+/// [`upsert`] of a pushed message, `changed` after it was sent (edited, marked important or not):
+/// like an edit, it is no new message, though only an edit shows.
+pub fn upsert_pushed(c: Ctx, m: Message, author: Option<User>, changed: bool) {
+    let change = changed || m.edited;
     // One on its way as the user left the chat.
     if c.snap.with_untracked(|s| departed(s, &m.chat_id)) {
         return;
@@ -30,7 +37,7 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
             s.learn_author(a);
         }
         let known = s.messages.iter().position(|x| x.chat_id == m.chat_id && x.ts == m.ts);
-        if m.edited && m.author != s.me {
+        if change && m.author != s.me {
             if let Some(parent) = m.thread_parent {
                 let seq = known.map_or(m.seq_no, |i| s.messages[i].seq_no.max(m.seq_no));
                 // One seen as it came is not counted, nor is its mention.
@@ -51,7 +58,7 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
             apply::merge_pushed(&mut s.messages[i], &m);
             return;
         }
-        added = apply::add_new(s, &m, viewing, start);
+        added = apply::add_message(s, &m, viewing, start, change);
         shown = added;
     });
     // A change to a message outside the feed: the message itself, or the thread of a parent that
@@ -68,7 +75,7 @@ pub fn upsert(c: Ctx, m: Message, author: Option<User>) {
     }
     if let Some(parent) = m.thread_parent
         && added
-        && !m.edited
+        && !change
     {
         track_thread(c, &m, parent);
     }

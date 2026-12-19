@@ -6,13 +6,19 @@ use crate::model::*;
 
 use super::sort_sections;
 
+/// [`add_message`] of a message new or edited, by its `edited`.
+pub fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Option<Timestamp>) -> bool {
+    add_message(s, m, viewing, start, m.edited)
+}
+
 /// Adds message `m`, not loaded so far, and keeps the counters: an unread message from someone
 /// else in a chat the user is not `viewing`, past the read position ([`past_seen`]), adds to the
-/// chat's unread and mentions, a reply to its thread's replies. Telemost pushes an edit as an
-/// ordinary message, so an edit adds no unread message. A message older than the loaded part of
-/// its chat or thread (which starts at `start` when known) stays out of the feed. Returns whether
-/// the message was added.
-pub fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Option<Timestamp>) -> bool {
+/// chat's unread and mentions, a reply to its thread's replies. Telemost pushes a `change` of a
+/// message sent before (an edit, the important mark set or taken off) as an ordinary message, so a
+/// change adds no unread message. A message older than the loaded part of its chat or thread
+/// (which starts at `start` when known) stays out of the feed. Returns whether the message was
+/// added.
+pub fn add_message(s: &mut Snapshot, m: &Message, viewing: bool, start: Option<Timestamp>, change: bool) -> bool {
     let oldest = s
         .messages
         .iter()
@@ -27,12 +33,10 @@ pub fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Option<Times
     // a message: Telemost counts only the note that the call ended.
     let seen = s.chat(&m.chat_id).and_then(|ch| ch.seen_seq);
     let counts =
-        !mine && !viewing && !m.edited && m.thread_parent.is_none() && !m.is_ringing() && past_seen(seen, m.seq_no);
+        !mine && !viewing && !change && m.thread_parent.is_none() && !m.is_ringing() && past_seen(seen, m.seq_no);
     let mention = counts && (m.personal_mention || s.mentions_me(&m.text));
     if let Some(parent) = m.thread_parent {
-        if !m.edited
-            && let Some(p) = s.messages.iter_mut().find(|x| x.chat_id == m.chat_id && x.ts == parent)
-        {
+        if !change && let Some(p) = s.messages.iter_mut().find(|x| x.chat_id == m.chat_id && x.ts == parent) {
             let t = p.thread.get_or_insert(ThreadSummary {
                 reply_count: 0,
                 last_reply_ts: m.ts,
@@ -50,7 +54,7 @@ pub fn add_new(s: &mut Snapshot, m: &Message, viewing: bool, start: Option<Times
         // Not counted, so no unread one to delete later (see `Snapshot::among_unread`): the user's
         // own moves the read position past it, as Telemost does; one seen as it came in the open
         // chat is noted apart, since unread ones from before may still be above the position.
-        if !m.edited && m.seq_no > 0 {
+        if !change && m.seq_no > 0 {
             if mine {
                 let seen = ch.seen_seq.unwrap_or(0).max(m.seq_no);
                 ch.seen_seq = Some(seen);
@@ -173,6 +177,34 @@ mod tests {
         assert!(!add_new(&mut s, &numbered(50, 4, "anna"), false, None));
         assert!(!add_new(&mut s, &numbered(150, 9, "anna"), false, Some(200)));
         assert_eq!(s.messages.len(), 4);
+    }
+
+    /// A message changed after it was sent (marked important or not), though not shown as edited,
+    /// is no new one, as an edit: not unread, no mention, no reply in its thread, and the user's own
+    /// does not move the read position.
+    #[test]
+    fn a_changed_message_is_no_new_one() {
+        let mut s = read_to(Some(5));
+        let parent = numbered(90, 5, "anna");
+        assert!(add_new(&mut s, &parent, false, None));
+        let mention = Message {
+            personal_mention: true,
+            important: true,
+            ..numbered(100, 6, "anna")
+        };
+        assert!(add_message(&mut s, &mention, false, None, true));
+        assert!(add_message(&mut s, &numbered(110, 7, "me"), false, None, true));
+        let reply = Message {
+            thread_parent: Some(90),
+            ..numbered(120, 1, "anna")
+        };
+        assert!(add_message(&mut s, &reply, false, None, true));
+        assert_eq!(counts(&s), (0, 0, Some(5), vec![]));
+        assert!(s.messages.iter().find(|m| m.ts == 90).unwrap().thread.is_none());
+        // The same message new counts.
+        let mut fresh = read_to(Some(5));
+        assert!(add_message(&mut fresh, &mention, false, None, false));
+        assert_eq!(counts(&fresh), (1, 1, Some(5), vec![]));
     }
 
     /// The user's own message is read and moves the read position past it, with the numbers seen

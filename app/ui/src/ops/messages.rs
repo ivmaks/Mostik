@@ -1083,7 +1083,7 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
     if marks.is_empty() {
         kept.remove(chat);
     }
-    // What came after it, as `add_new` counted it.
+    // What came after it, as `apply::add_message` counted it.
     let came = s
         .messages
         .iter()
