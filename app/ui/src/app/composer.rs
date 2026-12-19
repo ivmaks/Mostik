@@ -564,18 +564,9 @@ fn MessageField(thread: bool) -> impl IntoView {
     if !thread {
         crate::compose::attach_dropped(c);
     }
-    // While the field is being scheduled, Enter neither sends nor changes it: a line break would
-    // keep the field from emptying once Telemost has taken the message. With the focus on the page
-    // after the menu of "Send later", WebKit would still edit the field where its caret stayed.
-    if !thread {
-        super::scoped_window_listener(ev::keydown, move |e| {
-            let on_page = document().active_element().is_none_or(|a| a.tag_name() == "BODY");
-            if e.key() == "Enter" && on_page && scheduling_here.get_untracked() {
-                e.prevent_default();
-            }
-        });
-    }
     let on_key = move |ev: web_sys::KeyboardEvent| {
+        // While the field is being scheduled, Enter neither sends nor changes it: a line break
+        // would keep the field from emptying once Telemost has taken the message.
         if ev.key() == "Enter" && scheduling_here.get_untracked() {
             return ev.prevent_default();
         }
@@ -701,6 +692,8 @@ fn MessageField(thread: bool) -> impl IntoView {
                     <crate::compose::FieldArea
                         field
                         placeholder=Signal::derive(placeholder)
+                        // Enter with the focus elsewhere (the page, a dialog) still edits the field.
+                        no_breaks=scheduling_here
                         on_input=move |text: String| {
                             remember(&text);
                             set_draft.set(text);
