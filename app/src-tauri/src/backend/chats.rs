@@ -103,13 +103,22 @@ async fn chat_version(live: &Live, chat_id: &str) -> Result<u64, String> {
         .ok_or_else(|| "could not get the chat version".to_owned())
 }
 
-/// [`ChatDetails`] from a `get_chats_info` item.
+/// [`ChatDetails`] from a `get_chats_info` item. The user's role is the one it names: in its
+/// `chat_member` first, as the web client reads it, then its own. Rights with no role named say
+/// nothing of it: "", and the UI goes by the chat list.
 fn chat_details_from(info: &Value) -> ChatDetails {
     let text = |k: &str| info.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    fn named(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str).filter(|r| !r.is_empty())
+    }
+    let role = named(info.pointer("/chat_member/role"))
+        .or_else(|| named(info.get("role")))
+        .unwrap_or_default()
+        .to_owned();
     ChatDetails {
         name: text("name"),
         description: text("description"),
-        role: text("role"),
+        role,
         member_count: info.get("members_count").and_then(convert::uint).unwrap_or(0),
     }
 }
@@ -841,6 +850,35 @@ pub async fn join_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The role named in `chat_member`, as the web client reads it, wins over the item's own; an item
+    /// with only a `role` keeps it. Admins were told "only admins add people" when `chat_member` held
+    /// it. Rights with no role named anywhere leave it unknown.
+    #[test]
+    fn chat_details_read_the_role_from_chat_member_first() {
+        let role = |info: Value| chat_details_from(&info).role;
+        let member = |role: &str| json!({"role": role, "rights": ["write"], "version": 1});
+        assert_eq!(role(json!({"name": "T", "chat_member": member("admin")})), "admin");
+        assert_eq!(
+            role(json!({"role": "admin", "chat_member": member("member")})),
+            "member"
+        );
+        assert_eq!(
+            role(json!({"role": "admin", "rights": ["change"], "role_version": 2})),
+            "admin"
+        );
+        assert_eq!(role(json!({"role": "admin"})), "admin");
+        assert_eq!(
+            role(json!({"role": "member", "chat_member": {"role": "admin"}})),
+            "admin"
+        );
+        assert_eq!(role(json!({"name": "T"})), "");
+        assert_eq!(role(json!({"chat_member": {"rights": ["write"]}})), "");
+        assert_eq!(
+            role(json!({"chat_member": {"role": "admin"}, "role": "member", "rights": ["write"]})),
+            "admin"
+        );
+    }
 
     #[test]
     fn folder_save_reports_retryable_errors_separately_from_refusals() {

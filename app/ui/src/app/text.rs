@@ -233,6 +233,35 @@ mod tests {
         assert!(!confirm_meeting_link("Meeting", "https://example.org/j/123"));
     }
 
+    /// What "Invite" in the call window sends shows the meeting as its bare link, which opens the
+    /// call without asking first.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_invitation_to_a_call_shows_its_link() {
+        let who = Mentionable::default();
+        let me = Me { id: "", name: "" };
+        let url = "https://telemost.360.yandex.ru/j/12345678901234";
+        // Plain text looks for the custom emoji of the page.
+        provide_context(crate::ops::test_ctx());
+        for t in [&crate::i18n::RU, &crate::i18n::EN] {
+            let text = t.call_invite_text(url);
+            let links: Vec<(String, String)> = parse_inline(&text, &who)
+                .into_iter()
+                .filter_map(|i| match i {
+                    Inline::Link { text, url } => Some((text, url)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(links, [(url.to_owned(), url.to_owned())], "{text}");
+            let (caption, address) = &links[0];
+            assert!(is_meeting_url(address));
+            assert!(!confirm_meeting_link(caption, address));
+            let html = render_inline(&text, &who, me, true).to_html();
+            assert!(html.contains(&format!("<a href=\"{url}\"")), "{html}");
+            assert!(html.contains("class=\"msg-link\""), "{html}");
+        }
+    }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn renders_destination_and_nested_mention_chips() {

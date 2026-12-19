@@ -36,9 +36,9 @@ pub struct Ctx {
     pub about: RwSignal<bool>,
     /// The "Report a bug" dialog is open.
     pub bug_report: RwSignal<bool>,
-    /// The call link to copy by hand, with what the dialog says over it: the clipboard did not take
-    /// it (#76).
-    pub call_link: RwSignal<Option<(String, &'static str)>>,
+    /// "Invite" in the call window of a call with no group chat the user adds people to: the people
+    /// picked get a direct message with the link.
+    pub call_invite: RwSignal<Option<CallInvite>>,
     /// The target of a captioned meeting link, pending a click on Join.
     pub confirm_meeting: RwSignal<Option<String>>,
     /// New version of Mostik: the "Update" button in the top bar.
@@ -473,6 +473,21 @@ pub(super) fn apply_settings(st: &Settings) {
 /// Enter sends the message (otherwise Ctrl+Enter, Cmd+Enter on macOS), as in "Preferences → Advanced".
 pub fn enter_sends() -> bool {
     use_context::<Ctx>().is_none_or(|c| c.settings.with_untracked(|s| s.enter_sends))
+}
+
+/// What "Invite" in the call window invites to, for the dialog that picks people.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallInvite {
+    /// The link of the call.
+    pub url: String,
+    /// The people not offered: the user, and the person of a call with a person, who is in it.
+    pub exclude: Vec<UserId>,
+    /// The call of a group chat the user is not an admin of: the dialog says why no one is added to it.
+    pub not_admin: bool,
+    /// The call window it is for (`CallInfo::generation`) and the session (`ops::calls::era`): no
+    /// invitation goes once they change.
+    pub call: u64,
+    pub era: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

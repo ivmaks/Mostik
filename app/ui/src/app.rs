@@ -56,14 +56,14 @@ pub(crate) use downloads::progress as download_progress;
 pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
-pub use state::{BootRetry, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
+pub use state::{BootRetry, CallInvite, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
 pub(crate) use typing::note_typer;
 pub(crate) use voice::ended as voice_ended;
 
 use avatar::HoverTip;
 use composer::Composer;
 use dialogs::{
-    AboutDialog, AudienceDialog, BrowseChannelsDialog, BugReportDialog, CallLinkDialog, ChannelDetailsDialog,
+    AboutDialog, AudienceDialog, BrowseChannelsDialog, BugReportDialog, CallInviteDialog, ChannelDetailsDialog,
     CreateChannelDialog, DeleteDialog, FolderDialog, ForwardDialog, LeaveDialog, NewMessageDialog,
 };
 use feed::{ChannelHeader, MessageList, PinsView};
@@ -126,7 +126,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         sb_query: RwSignal::new(String::new()),
         about: RwSignal::new(false),
         bug_report: RwSignal::new(false),
-        call_link: RwSignal::new(None),
+        call_invite: RwSignal::new(None),
         confirm_meeting: RwSignal::new(None),
         update: RwSignal::new(bridge::UpdateStatus::None),
         live,
@@ -542,6 +542,13 @@ pub fn App() -> impl IntoView {
             c.me_menu.set(false);
             return;
         }
+        // Inviting to a call is over everything else, a nested dialog too: it comes from the call
+        // window. This handler is the first of the window's, and the dialogs under it do not hear Esc.
+        if c.call_invite.with_untracked(Option::is_some) {
+            e.stop_immediate_propagation();
+            c.call_invite.set(None);
+            return;
+        }
         // An emoji picker, a nested dialog or the search results close themselves, leaving the
         // dialog or pane under them open.
         if document()
@@ -582,8 +589,6 @@ pub fn App() -> impl IntoView {
             c.about.set(false);
         } else if c.bug_report.get_untracked() {
             c.bug_report.set(false);
-        } else if c.call_link.with_untracked(Option::is_some) {
-            c.call_link.set(None);
         } else if c.date_picker.with_untracked(Option::is_some) {
             c.date_picker.set(None);
         } else if c.panes.with_untracked(|p| matches!(p.last(), Some(Pane::Profile(_)))) {
@@ -678,7 +683,6 @@ pub fn App() -> impl IntoView {
             <AboutDialog/>
         </Show>
         {move || c.bug_report.get().then(|| view! { <BugReportDialog/> })}
-        {move || c.call_link.get().map(|(url, why)| view! { <CallLinkDialog url=url why=why/> })}
         {move || c.date_picker.get().map(|day| view! { <dates::DatePickerDialog initial=day/> })}
         {move || c.creating_channel.get().map(|to| view! { <CreateChannelDialog to=to/> })}
         {move || c.new_message.get().then(|| view! { <NewMessageDialog/> })}
@@ -695,6 +699,8 @@ pub fn App() -> impl IntoView {
                 open.get().then(|| view! { <div hidden=covered><ChannelDetailsDialog/></div> })
             }
         }
+        // Over the details: "Invite" comes from the call window, whatever the main one shows.
+        {move || c.call_invite.get().map(|to| view! { <CallInviteDialog to=to/> })}
         {move || {
             // Recreate the dialog when the language changes, and only then: another preference keeps
             // the focus on its control. The selected section is kept in `pref_tab`.

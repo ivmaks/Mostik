@@ -131,7 +131,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
             });
             if let Some(payload) = payload_id {
                 let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
-                super::messages::acknowledge(c, &key, &payload);
+                super::messages::acknowledge(c, &key, &payload, message.ts);
             }
             upsert(c, message, author)
         }

@@ -16,6 +16,20 @@ use crate::i18n::tr;
 use super::snapshot::{remove, upsert};
 use super::{failed, now_mcs};
 
+thread_local! {
+    /// The invitations to a call being sent now, by their id in the queue: the call ending leaves
+    /// them to say how they went.
+    static STARTED: std::cell::RefCell<HashSet<String>> = Default::default();
+    /// The user's own messages that are invitations to a call, by chat and time: they go in the
+    /// background, and a chat open there stays where it is read.
+    static QUIET: std::cell::RefCell<HashSet<(ChatId, Timestamp)>> = Default::default();
+}
+
+/// Whether the user's message at `ts` in `chat` is an invitation to a call sent from here.
+pub fn is_invitation(chat: &ChatId, ts: Timestamp) -> bool {
+    QUIET.with_borrow(|q| q.contains(&(chat.clone(), ts)))
+}
+
 /// People picked from `@` suggestions or named in an edited message, by the name the text shows:
 /// sending turns `@Name` into their `@<guid>` even when the name is not unique. Each text has its
 /// own: another person of the same name may be in the draft of another chat.
@@ -166,6 +180,10 @@ pub struct Outgoing {
     /// Whom its `@Name` mentions are of.
     #[serde(default, skip_serializing_if = "Picks::is_empty")]
     picked: Picks,
+    /// An invitation to a call ("Invite" in the call window): it goes only while that call and
+    /// session last, and is never kept across restarts.
+    #[serde(skip)]
+    invite: Option<super::calls::InviteTag>,
 }
 
 /// A file of an [`Outgoing`] message.
@@ -227,8 +245,47 @@ pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft
         ts: super::now_mcs(),
         options: draft.options,
         picked: draft.picked,
+        invite: None,
     };
     start_send(c, out);
+}
+
+/// Sends the invitation `text` to `chat` through the queue of its field, as if typed there and
+/// sent: shown at once, confirmed by its echo, kept with its payload to retry when it fails. It
+/// goes as it is, one message, with no `@Name` read in it; the caller checks its length. The files
+/// waiting in that field stay there, and the chat, if open, stays where it is read.
+pub(super) fn send_invitation(c: Ctx, chat: ChatId, text: String, tag: super::calls::InviteTag) {
+    let id = format!("up-{:x}", super::random_u64());
+    start_send(c, invitation(id, super::now_mcs(), chat, text, tag));
+}
+
+/// The queue's record of an invitation: its one part ready as it is.
+fn invitation(id: String, ts: Timestamp, chat: ChatId, text: String, tag: super::calls::InviteTag) -> Outgoing {
+    Outgoing {
+        id,
+        text_part: Some(0),
+        parts: VecDeque::from([text.clone()]),
+        chat,
+        thread: None,
+        text,
+        files: vec![],
+        reply: None,
+        failed: None,
+        attempts: 1,
+        ts,
+        options: bridge::SendOptions::default(),
+        picked: Picks::new(),
+        invite: Some(tag),
+    }
+}
+
+/// Takes out of the queue the invitations that have not begun to go: their call is over. One being
+/// sent stays, to say whether it went.
+pub(super) fn drop_invitations(c: Ctx) {
+    let unstarted = |m: &Outgoing| m.invite.is_some() && !STARTED.with_borrow(|s| s.contains(&m.id));
+    if c.outbox.with_untracked(|o| o.iter().any(unstarted)) {
+        c.outbox.update(|o| o.retain(|m| !unstarted(m)));
+    }
 }
 
 /// Show each text immediately. Only one worker sends text in each chat or thread.
@@ -267,15 +324,31 @@ fn start_send(c: Ctx, mut out: Outgoing) {
     };
     spawn_local(async move {
         while let Some((out, send)) = c.outbox.with_untracked(|o| next_text(o, &key)) {
+            // An invitation to a call over, or from another session, is not sent.
+            if let Some(tag) = &out.invite
+                && !super::calls::invite_current(c, tag)
+            {
+                leptos::logging::log!("an invitation to a call that is over is not sent");
+                c.outbox.update(|o| o.retain(|m| m.id != out.id));
+                super::calls::invite_done(tag);
+                continue;
+            }
             let payload = send.payload(0);
+            if out.invite.is_some() {
+                STARTED.with_borrow_mut(|s| s.insert(out.id.clone()));
+            }
             let result = send_text(c, &out, send).await;
+            if let Some(tag) = &out.invite {
+                STARTED.with_borrow_mut(|s| s.remove(&out.id));
+                super::calls::invite_done(tag);
+            }
             // An echo may already have confirmed this part while we waited.
             if !c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(&key, &payload))) {
                 continue;
             }
             match result {
                 Ok(message) => {
-                    acknowledge(c, &key, &payload);
+                    acknowledge(c, &key, &payload, message.ts);
                     upsert(c, message, None);
                 }
                 Err(why) => fail_text(c, &key, &out, why),
@@ -288,6 +361,13 @@ fn start_send(c: Ctx, mut out: Outgoing) {
 }
 
 fn fail_text(c: Ctx, key: &DraftKey, out: &Outgoing, why: String) {
+    // An invitation that could not go is said with the others of its "Invite" and leaves the queue:
+    // neither the field nor a row keeps it to retry, as its call may be over by then. To invite
+    // again is "Invite" again.
+    if let Some(tag) = &out.invite {
+        c.outbox.update(|o| o.retain(|m| m.id != out.id));
+        return super::calls::invite_failed(c, tag, super::in_own_words(&why));
+    }
     if out.can_restore(&drafts::get(c, key), has_attachments(c, &out.chat, out.thread)) {
         let Some(pending) = c.outbox.try_update(|o| take_pending(o, &out.id)).flatten() else {
             return;
@@ -317,10 +397,18 @@ fn escaped_text(c: Ctx, text: &str) -> String {
     super::plugins::escaped(text, |name| super::plugins::is_command(c, name))
 }
 
-/// The first of the command answer and the author's echo confirms a part. A late echo
-/// after a timeout may also confirm an unchanged retry in the composer.
-pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
+/// The first of the command answer and the author's echo, the message at `ts`, confirms a part. A
+/// late echo after a timeout may also confirm an unchanged retry in the composer.
+pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str, ts: Timestamp) {
     if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(key, payload))) {
+        let invitation = c.outbox.with_untracked(|o| {
+            o.iter()
+                .find(|m| m.matches(key, payload) && m.invite.is_some())
+                .map(|m| m.chat.clone())
+        });
+        if let Some(chat) = invitation {
+            QUIET.with_borrow_mut(|q| q.insert((chat, ts)));
+        }
         let upload_id = c
             .outbox
             .try_update(|o| confirm_pending(o, key, payload, |s| named_text(c, s).0))
@@ -496,10 +584,15 @@ impl Outgoing {
         }
     }
 
+    /// An invitation to a call, sent in the background from "Invite" of the call window.
+    pub fn is_invitation(&self) -> bool {
+        self.invite.is_some()
+    }
+
     pub fn saved_texts(outbox: &[Self]) -> Vec<Self> {
         outbox
             .iter()
-            .filter(|m| m.text_part.is_some() && m.files.is_empty())
+            .filter(|m| m.text_part.is_some() && m.files.is_empty() && m.invite.is_none())
             .cloned()
             .collect()
     }
@@ -1339,7 +1432,104 @@ mod tests {
             ts: 1,
             options: bridge::SendOptions::default(),
             picked: Picks::new(),
+            invite: None,
         }
+    }
+
+    /// An invitation to a call goes as it is, in one part: a link with `@Name` in it is not made a
+    /// mention. It leaves the queue with its call and is never kept for after a restart; the other
+    /// messages stay and are kept.
+    #[test]
+    fn an_invitation_goes_as_it_is_and_leaves_with_its_call() {
+        let c = crate::ops::test_ctx();
+        let tag = super::super::calls::InviteTag {
+            call: 1,
+            era: 0,
+            me: UserId("me".into()),
+            to: UserId("ivan".into()),
+            name: "Ivan".into(),
+            batch: 1,
+        };
+        let text = "Join the call: https://telemost.yandex.ru/j/1?ref=@Ivan".to_owned();
+        let mut invite = invitation("inv".into(), 2, ChatId("me_ivan".into()), text.clone(), tag);
+        invite.prepare_parts(
+            |t| t.replace("@Ivan", "@<guid>"),
+            || mostik_core::mock::demo(0).mention_names(),
+        );
+        assert_eq!(invite.parts, [text]);
+        let plain = Outgoing {
+            text_part: Some(0),
+            ..outgoing()
+        };
+        c.outbox.set(vec![invite.clone(), plain.clone()]);
+        assert_eq!(
+            Outgoing::saved_texts(&c.outbox.get_untracked()),
+            std::slice::from_ref(&plain)
+        );
+        drop_invitations(c);
+        assert_eq!(c.outbox.get_untracked(), [plain]);
+    }
+
+    fn invite_to(to: &str) -> Outgoing {
+        let tag = super::super::calls::InviteTag {
+            call: 1,
+            era: 0,
+            me: UserId("me".into()),
+            to: UserId(to.into()),
+            name: to.to_uppercase(),
+            batch: 77,
+        };
+        let text = "Join the call: https://telemost.yandex.ru/j/1".to_owned();
+        invitation(format!("inv-{to}"), 2, ChatId(format!("me_{to}")), text, tag)
+    }
+
+    /// An invitation the queue could not send leaves it, and is said by name: neither the field of
+    /// its chat nor a row with "Retry" keeps it, so nothing sends it after its call.
+    #[test]
+    fn a_failed_invitation_is_said_and_kept_nowhere() {
+        let c = crate::ops::test_ctx();
+        let invite = invite_to("ivan");
+        let key = invite.key();
+        c.outbox.set(vec![invite.clone()]);
+        fail_text(c, &key, &invite, "chat_write_forbidden".into());
+        assert!(c.outbox.get_untracked().is_empty());
+        assert!(c.drafts.with_untracked(|d| !d.contains_key(&key)));
+        let shown = c.error.get_untracked().unwrap();
+        assert!(shown.contains("IVAN"), "{shown}");
+        // So also when the field of the chat has a text of its own: it stays as it was.
+        let invite = invite_to("maria");
+        let key = invite.key();
+        c.drafts.update(|d| {
+            d.insert(
+                key.clone(),
+                drafts::Draft {
+                    text: "hello".into(),
+                    ..Default::default()
+                },
+            );
+        });
+        c.outbox.set(vec![invite.clone()]);
+        fail_text(c, &key, &invite, "offline".into());
+        assert!(c.outbox.get_untracked().is_empty());
+        assert_eq!(drafts::get(c, &key).text, "hello");
+    }
+
+    /// The call over: an invitation being sent stays to say how it went, the others leave. Its echo
+    /// does not take the open chat to the bottom.
+    #[test]
+    fn an_invitation_on_its_way_outlasts_its_call() {
+        let c = crate::ops::test_ctx();
+        let (going, waiting) = (invite_to("ivan"), invite_to("maria"));
+        c.outbox.set(vec![going.clone(), waiting]);
+        STARTED.with_borrow_mut(|s| s.insert(going.id.clone()));
+        drop_invitations(c);
+        STARTED.with_borrow_mut(|s| s.remove(&going.id));
+        assert_eq!(c.outbox.get_untracked(), std::slice::from_ref(&going));
+        let payload = going.text_send().unwrap().payload(0);
+        acknowledge(c, &going.key(), &payload, 5);
+        assert!(c.outbox.get_untracked().is_empty());
+        assert!(is_invitation(&going.chat, 5));
+        assert!(!is_invitation(&going.chat, 6));
     }
 
     /// Two people of one name picked in two drafts: each text mentions its own, after a failure and

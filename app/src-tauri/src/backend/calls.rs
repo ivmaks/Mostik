@@ -293,6 +293,7 @@ pub(crate) async fn open_call(
     let info = call::CallInfo {
         chat_id: Some(ChatId(chat_id.clone())),
         label,
+        generation: 0,
     };
     // The connection the user asked over: while the call waits for another one to open, they may
     // sign in as someone else.
@@ -332,6 +333,7 @@ pub(crate) async fn open_call(
                     .and_then(|ring| personal(&ring.meeting_id)),
                 url,
                 jar,
+                owner: live.me.clone(),
                 rings: false,
             });
         }
@@ -350,6 +352,7 @@ pub(crate) async fn open_call(
             return Ok(call::Prepared {
                 url,
                 jar,
+                owner: live.me.clone(),
                 personal: None,
                 rings: false,
             });
@@ -370,6 +373,7 @@ pub(crate) async fn open_call(
             personal: personal(id),
             url,
             jar,
+            owner: live.me.clone(),
             rings: true,
         })
     };
@@ -396,7 +400,7 @@ pub fn leave_call(app: AppHandle) -> Out<cmd::LeaveCall> {
 /// The current call, for a UI that has just loaded.
 #[tauri::command]
 pub fn current_call(app: AppHandle) -> Out<cmd::CurrentCall> {
-    call::info(&app)
+    call::shown(&app)
 }
 
 /// "Invite" in the call window with no chat to add people to: the link of the call goes to the
@@ -405,7 +409,7 @@ pub fn current_call(app: AppHandle) -> Out<cmd::CurrentCall> {
 #[tauri::command]
 pub async fn copy_call_link(app: AppHandle, args: Args<cmd::CopyCallLink>) -> Result<Out<cmd::CopyCallLink>, String> {
     if call::link(&app).as_deref() != Some(args.url.as_str()) {
-        return Err("the call of this link is not open".into());
+        return Err(cmd::CALL_NOT_OPEN.into());
     }
     crate::clipboard::write_text(&app, &args.url).await
 }

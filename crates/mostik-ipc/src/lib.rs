@@ -248,6 +248,9 @@ pub struct CallInfo {
     pub chat_id: Option<ChatId>,
     /// `#dev`, a person's name or "Telemost meeting".
     pub label: String,
+    /// Which call window this is: each one opened has a new number.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// A button of the meeting page that Telemost leaves to the messenger around the page
@@ -270,6 +273,9 @@ pub struct CallRequest {
     pub chat_id: Option<ChatId>,
     /// The meeting link, to share where there is no chat to add people to.
     pub url: String,
+    /// The call window it came from ([`CallInfo::generation`]): one closed since asks nothing.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// What the UI shows in the top bar and in Preferences → Updates.
@@ -366,16 +372,18 @@ mod tests {
             CallInfo {
                 chat_id: Some(chat("c1")),
                 label: "#dev".into(),
+                generation: 2,
             },
-            json!({ "chatId": "c1", "label": "#dev" }),
+            json!({ "chatId": "c1", "label": "#dev", "generation": 2 }),
         );
         pinned(
             CallRequest {
                 action: CallAction::Invite,
                 chat_id: None,
                 url: "https://telemost.yandex.ru/j/1".into(),
+                generation: 2,
             },
-            json!({ "action": "invite", "chatId": null, "url": "https://telemost.yandex.ru/j/1" }),
+            json!({ "action": "invite", "chatId": null, "url": "https://telemost.yandex.ru/j/1", "generation": 2 }),
         );
         pinned(
             OpenTarget {
@@ -513,8 +521,9 @@ mod tests {
             CallInfo {
                 chat_id: None,
                 label: "Telemost meeting".into(),
+                generation: 0,
             },
-            json!({ "chatId": null, "label": "Telemost meeting" }),
+            json!({ "chatId": null, "label": "Telemost meeting", "generation": 0 }),
         );
     }
 }

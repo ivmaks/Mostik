@@ -452,7 +452,8 @@ pub(super) fn MessageList() -> impl IntoView {
     // A message the user has just sent takes the list to the bottom, wherever it was scrolled,
     // as in Slack: otherwise it would land below the view. Not a newer page of a stretch of
     // history, nor the latest messages it joins, that end with one of the user's own: the list
-    // would jump from where it is read to their end.
+    // would jump from where it is read to their end. Nor an invitation to a call, which "Invite"
+    // of the call window sends in the background.
     Effect::new(move |seen: Option<(Option<Timestamp>, bool)>| {
         let me = c.snap.with_untracked(|s| s.me.clone());
         let detached = stretch.get();
@@ -460,6 +461,7 @@ pub(super) fn MessageList() -> impl IntoView {
         let newest = last.map(|(ts, _)| ts);
         if let (Some((Some(before), false)), false, Some((ts, true))) = (seen, detached, last)
             && ts > before
+            && !ops::is_invitation(&c.current.get_untracked(), ts)
         {
             stick.set(true);
         }
@@ -471,7 +473,7 @@ pub(super) fn MessageList() -> impl IntoView {
         let id = c.current.get();
         let sending = c.outbox.with(|o| {
             o.iter()
-                .filter(|m| m.chat == id && m.thread.is_none())
+                .filter(|m| m.chat == id && m.thread.is_none() && !m.is_invitation())
                 .map(|m| (m.id.clone(), m.failed.is_some()))
                 .collect::<Vec<_>>()
         });

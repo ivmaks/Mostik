@@ -148,6 +148,8 @@ async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live)
         if let Some(known) = &known {
             super::plugins::keep_chats(app, Some(generation), |c| known.contains(c));
         }
+        // A call opened under another account is not this one's to show or invite to.
+        crate::call::note_account(app, &live.me);
         *slot = Some(live.clone());
     }
     super::plugins::note_connected(app);
