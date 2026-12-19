@@ -409,6 +409,26 @@ pub struct UploadFileArgs {
 
 // People and chats.
 
+/// How a Telemost link names a chat: for `chat_by_link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatLinkArgs {
+    /// Its ID (`/chats/<chat>`).
+    Id(ChatId),
+    /// The invite hash, as in the web client's "Copy message link" (`/join/<hash>`).
+    InviteHash(String),
+    /// The alias of a public chat (`/c/<alias>`).
+    Alias(String),
+}
+
+/// The chat of a link to join, by its invite hash when Telemost gave one: for `join_linked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinLinkedArgs {
+    pub chat_id: ChatId,
+    pub invite_hash: Option<String>,
+}
+
 /// Just a person: for `user_profile` and `open_dm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1051,9 +1071,16 @@ commands! {
     SearchDirectory = "search_directory", DirectorySearchArgs => crate::DirectoryHits;
     CreateChannel = "create_channel", CreateChannelArgs => Chat;
     ChatDetails = "chat_details", ChatArgs => crate::ChatDetails;
+    /// The chat a link names, with what the user may see of it without being in it, for opening
+    /// the link in Mostik.
+    ChatByLink = "chat_by_link", ChatLinkArgs => crate::LinkAnswer;
     ChatMembers = "chat_members", ChatArgs => Vec<ChatMember>;
     LeaveChat = "leave_chat", ChatArgs => ();
     JoinChat = "join_chat", ChatArgs => Chat;
+    /// Joins the chat of a link the user asked to join: by its invite hash (`invite`), as the web
+    /// client does, or else as a public chat (`activate_chat`). Another chat in the answer is an
+    /// error.
+    JoinLinked = "join_linked", JoinLinkedArgs => Chat;
     RecommendedChats = "recommended_chats", () => Vec<Chat>;
     ChangeMembers = "change_members", MembersArgs => ();
     UpdateChat = "update_chat", UpdateChatArgs => crate::ChatDetails;

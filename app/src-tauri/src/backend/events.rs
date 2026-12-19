@@ -200,8 +200,10 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
     match ev {
         LiveEvent::Joined { chat_id } => {
             if sh.ready {
+                // Counted now: a removal in the moment before the fetch makes its answer old.
+                let departures = sh.departures(&chat_id.0);
                 let (app, shared, chat) = (app.clone(), shared.clone(), chat_id.0.clone());
-                tauri::async_runtime::spawn(async move { join_later(app, shared, chat).await });
+                tauri::async_runtime::spawn(async move { join_later(app, shared, chat, departures).await });
             }
             false
         }
@@ -294,16 +296,19 @@ fn newer_reactions(
 
 /// A `StateSync` says the user is in a new chat. When the user created or joined it here, the
 /// command that did it records the chat a moment later: only a chat still unknown is fetched.
-async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String) {
+/// Not one the user has left since the push, `departures` times by then.
+async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String, departures: u64) {
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let departures = {
+    {
         let Ok(mut sh) = shared.lock() else { return };
-        if sh.titles.contains_key(&chat_id) || sh.pending.contains_key(&chat_id) {
+        if sh.titles.contains_key(&chat_id)
+            || sh.pending.contains_key(&chat_id)
+            || sh.departures(&chat_id) != departures
+        {
             return;
         }
         sh.pending.insert(chat_id.clone(), vec![]);
-        sh.departures(&chat_id)
-    };
+    }
     add_chat(app, shared, chat_id, departures).await;
 }
 

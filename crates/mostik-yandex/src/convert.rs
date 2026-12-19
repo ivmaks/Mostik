@@ -45,21 +45,9 @@ pub fn thread_chat_id(chat_id: &str, ts: Timestamp) -> Option<String> {
 
 /// Inverse of [`thread_chat_id`]: `(parent chat, time of the parent message)`.
 fn thread_parent(thread_id: &str) -> Option<(String, Timestamp)> {
-    let (chat, ts) = if let Some(rest) = thread_id.strip_prefix("100/") {
-        let (ns, tail) = rest.split_once('/')?;
-        let (uuid, ts) = tail.rsplit_once('_')?;
-        (format!("0/{ns}/{uuid}"), ts)
-    } else {
-        let (chat, ts) = thread_id.strip_prefix("110/0/")?.rsplit_once('_')?;
-        let chat = ChatId(chat.to_owned());
-        if !chat.is_personal() {
-            return None;
-        }
-        (chat.0, ts)
-    };
+    let (chat, ts) = ChatId(thread_id.to_owned()).thread_of()?;
     // A time the UI could not hold exactly is not a time.
-    let ts = ts.parse().ok().filter(|ts| *ts <= MAX_SAFE_INTEGER)?;
-    Some((chat, ts))
+    (ts <= MAX_SAFE_INTEGER).then_some((chat.0, ts))
 }
 
 /// Chat kind by its ID: `<guid>_<guid>` is direct, `1/…` is a channel, everything else is a group.
@@ -866,6 +854,24 @@ pub fn info_role(info: &Value) -> Option<MyRole> {
         .or_else(|| named_role(info, "role_version"))
 }
 
+/// Whether a chat that came over HTTP is public (`public`, or `is_public` of older answers): a
+/// channel too, which [`ChatKind::Broadcast`] does not say.
+pub fn info_public(info: &Value) -> bool {
+    ["public", "is_public"]
+        .into_iter()
+        .find_map(|key| info.get(key).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Whether the user has the right Telemost names `name` in a chat that came over HTTP, read as
+/// [`info_role`] reads the rights: such as `join`, which [`mostik_core::Right`] has no bit for.
+pub fn info_has_right(info: &Value, name: &str) -> bool {
+    info.get("chat_member")
+        .and_then(|m| m.get("rights")?.as_array())
+        .or_else(|| info.get("rights")?.as_array())
+        .is_some_and(|rights| rights.iter().any(|r| r == name))
+}
+
 /// A role with its rights by name, its version under `version`.
 fn named_role(v: &Value, version: &str) -> Option<MyRole> {
     let names = v.get("rights")?.as_array()?;
@@ -1227,11 +1233,7 @@ fn chat_mutings(value: &Value) -> Vec<(ChatId, NotifyLevel)> {
 /// channel just created or one the user was added to, look private.
 pub fn chat_from_info(info: &Value, me: Option<&UserId>) -> Option<Chat> {
     let id = s(info, &["chat_id"])?;
-    let public = ["public", "is_public"]
-        .into_iter()
-        .find_map(|key| info.get(key).and_then(Value::as_bool))
-        .unwrap_or(false);
-    let kind = chat_kind(id, me, public);
+    let kind = chat_kind(id, me, info_public(info));
     // Like the history, direct chats belong to no organization: they show in all of them.
     let organizations = match kind {
         ChatKind::Direct { .. } | ChatKind::Notes => vec![],
@@ -1879,6 +1881,20 @@ mod tests {
         assert!(named.can(Right::ManageMeetings));
         assert_eq!((named.admin, named.version), (true, 5));
         assert_eq!(role(json!({"chat_member": null})), None);
+    }
+
+    /// A right without a bit, such as `join`, is read from the same place as the role: the
+    /// `chat_member` first. A channel's publicity is in the answer, not in its kind.
+    #[test]
+    fn rights_and_publicity_from_chats_info() {
+        let joinable = json!({"chat_id": "1/0/x", "public": true, "rights": ["join", "read"]});
+        assert!(info_has_right(&joinable, "join") && info_public(&joinable));
+        let member = json!({"rights": ["join"], "chat_member": {"rights": ["read"], "version": 2}});
+        assert!(!info_has_right(&member, "join"));
+        let no_rights = json!({"rights": ["join"], "chat_member": {"version": 2}});
+        assert!(info_has_right(&no_rights, "join"));
+        assert!(!info_has_right(&json!({}), "join"));
+        assert!(info_public(&json!({"is_public": true})) && !info_public(&json!({})));
     }
 
     #[test]

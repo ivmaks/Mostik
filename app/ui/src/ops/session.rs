@@ -391,9 +391,32 @@ fn sign_out_problem(keep: bool) -> Option<String> {
     Some(problem)
 }
 
+thread_local! {
+    /// The session the interface is in: see [`count_sessions`].
+    static SESSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The session the interface is in now ([`count_sessions`]): an answer asked for in one changes
+/// nothing in another.
+pub(super) fn session() -> u64 {
+    SESSIONS.get()
+}
+
+/// Counts the sessions: one ends whenever the interface leaves `Phase::Ready` (signed out, the
+/// session expired, opened anew), and the next begins as it comes back.
+fn count_sessions(phase: RwSignal<Phase>) {
+    let count = ImmediateEffect::new_isomorphic(move || {
+        if phase.with(|p| *p != Phase::Ready) {
+            SESSIONS.set(SESSIONS.get() + 1);
+        }
+    });
+    on_cleanup(move || count.dispose());
+}
+
 /// Subscriptions to backend events.
 pub fn subscribe(c: Ctx) {
-    super::calls::count_moves(c.current, c.view, c.phase);
+    super::calls::count_moves(c.current, c.view, c.phase, c.panes, c.chat_tab);
+    count_sessions(c.phase);
     spawn_local(async move {
         bridge::listen(bridge::EVENT, move |pushed: Pushed| receive(c, pushed)).await;
         bridge::listen(bridge::OPEN_EVENT, move |t: bridge::OpenTarget| {
@@ -453,8 +476,10 @@ pub fn subscribe(c: Ctx) {
         }
         bridge::listen(bridge::SIGNED_OUT_EVENT, move |reason: String| {
             forget_held();
-            // What plugins offered for the chats, and a notice of the session's, go with it.
+            // What plugins offered for the chats, a chat of a link offered to join and a notice of
+            // the session's go with it.
             c.offers.set(vec![]);
+            c.join_link.set(None);
             c.notice.set(None);
             c.phase.set(Phase::Login {
                 reason: Some(session_note(reason)),
@@ -610,6 +635,24 @@ pub fn install_update(c: Ctx) {
 mod tests {
     use super::*;
     use crate::ops::test_ctx;
+
+    /// A session ends as the interface leaves "Ready" and stays the same while it is there.
+    #[test]
+    fn a_session_ends_when_the_interface_leaves_ready() {
+        Owner::new().with(|| {
+            let phase = RwSignal::new(Phase::Ready);
+            count_sessions(phase);
+            let first = session();
+            phase.set(Phase::Ready);
+            assert_eq!(session(), first);
+            phase.set(Phase::Login {
+                reason: None,
+                retry: None,
+            });
+            phase.set(Phase::Ready);
+            assert_ne!(session(), first);
+        });
+    }
 
     #[test]
     fn locked_store_shows_the_sign_out_warning_and_offers_retries() {

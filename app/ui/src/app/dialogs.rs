@@ -1086,6 +1086,44 @@ pub(super) fn LeaveDialog(id: ChatId) -> impl IntoView {
     }
 }
 
+/// The chat of a link the user is not in, as a channel in "Browse channels": its name, members
+/// and description, and "Join", which opens it where the link leads. It stays while joining.
+#[component]
+pub(super) fn JoinLinkDialog(offer: ops::JoinOffer) -> impl IntoView {
+    let c = ctx();
+    let close = move || {
+        if !ops::joining_link() {
+            c.join_link.set(None);
+        }
+    };
+    let busy = RwSignal::new(false);
+    let ch = offer.linked.chat.clone();
+    let name = split_chat_icon(&ch.name).1.to_owned();
+    let join = move |_| {
+        busy.set(true);
+        ops::join_offered(c, offer.clone());
+    };
+    view! {
+        <Modal on_close=Callback::new(move |_| close())>
+            <header><h2 class="truncate" title=name.clone()>{name.clone()}</h2></header>
+            <div class="browse-row">
+                <span class="browse-icon">{kind_icon(&Mark::of(&ch), 16)}</span>
+                <span class="dm-body">
+                    <span class="dm-preview">
+                        {tr().members_count(ch.member_count)}
+                        {ch.description.clone().map(|d| format!(" · {d}"))}
+                    </span>
+                </span>
+            </div>
+            <p>{tr().link_not_joined}</p>
+            <div class="modal-actions">
+                <button class="btn" disabled=move || busy.get() on:click=move |_| close()>{tr().cancel}</button>
+                <button class="btn primary" disabled=move || busy.get() on:click=join>{tr().join_btn}</button>
+            </div>
+        </Modal>
+    }
+}
+
 /// "New section" / "Rename section": the name of an own sidebar section.
 #[component]
 pub(super) fn FolderDialog(edit: FolderEdit) -> impl IntoView {

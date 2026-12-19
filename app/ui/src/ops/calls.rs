@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use mostik_core::*;
 
-use crate::app::{Ctx, DetailsTab, Phase, ViewMode};
+use crate::app::{ChatTab, Ctx, DetailsTab, Pane, Phase, ViewMode};
 use crate::bridge;
 use crate::i18n::tr;
 
@@ -15,18 +15,34 @@ thread_local! {
     static MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The user goes to another chat or view, a call opens or ends, they leave one or sign out: an answer
-/// that "Invite" of the call window waits for is for nobody any more.
+/// The user goes to another chat, view, pane, tab or message, a call opens or ends, they leave one
+/// or sign out: an answer that "Invite" of the call window or a link waits for is for nobody any
+/// more.
 pub(super) fn moved_on() {
     MOVES.set(MOVES.get() + 1);
 }
 
+/// How many times the user has moved on so far: an answer asked for at one count is for nobody
+/// at another.
+pub(super) fn moves() -> u64 {
+    MOVES.get()
+}
+
 /// Counts every change of where the user is, as it is made: a chat left and come back to is two.
-pub(super) fn count_moves(chat: RwSignal<ChatId>, view: RwSignal<ViewMode>, phase: RwSignal<Phase>) {
+/// A thread, profile or details opened in the chat, and its "Files" or "Pinned" tab, count too.
+pub(super) fn count_moves(
+    chat: RwSignal<ChatId>,
+    view: RwSignal<ViewMode>,
+    phase: RwSignal<Phase>,
+    panes: RwSignal<Vec<Pane>>,
+    tab: RwSignal<ChatTab>,
+) {
     let count = ImmediateEffect::new_isomorphic(move || {
         chat.track();
         view.track();
         phase.track();
+        panes.track();
+        tab.track();
         moved_on();
     });
     on_cleanup(move || count.dispose());
@@ -208,7 +224,9 @@ mod tests {
             let chat = RwSignal::new(ChatId("a".into()));
             let view = RwSignal::new(ViewMode::Home);
             let phase = RwSignal::new(Phase::Ready);
-            count_moves(chat, view, phase);
+            let panes = RwSignal::new(vec![]);
+            let tab = RwSignal::new(ChatTab::Messages);
+            count_moves(chat, view, phase, panes, tab);
             assert_eq!(moves(&|| ()), 0);
             let there_and_back = || {
                 chat.set(ChatId("b".into()));
@@ -217,6 +235,9 @@ mod tests {
             assert_eq!(moves(&there_and_back), 2);
             assert_eq!(moves(&|| view.set(ViewMode::Threads)), 1);
             assert_eq!(moves(&|| phase.set(Phase::Loading("signing out"))), 1);
+            // In the same chat: a thread, the "Files" tab.
+            assert_eq!(moves(&|| panes.set(vec![Pane::Thread(5)])), 1);
+            assert_eq!(moves(&|| tab.set(ChatTab::Files)), 1);
         });
     }
 

@@ -119,6 +119,31 @@ pub struct DirectoryHits {
     pub people: Vec<User>,
 }
 
+/// What Telemost says of the chat of a link: for `chat_by_link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkAnswer {
+    /// The chat, as the user may see it without being in it.
+    Found(Box<LinkedChat>),
+    /// No chat the user may see: gone, closed to them, or a link that names another chat.
+    Unavailable,
+    /// An answer Mostik does not read (an invite to a chat behind a join wall, an error it does not
+    /// know): the web client deals with it.
+    Elsewhere,
+}
+
+/// The chat a link names, as the user may see it without being in it ([`LinkAnswer::Found`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedChat {
+    /// Its name, kind (public or not as Telemost says), members and description.
+    pub chat: Chat,
+    /// The user may join it from the link: a public chat they have the `join` right in, or by a
+    /// link with its invite hash, any chat they have that right in.
+    pub joinable: bool,
+    /// The invite hash of the link, Telemost's own for the chat: the chat is joined by it. Only
+    /// for a link by its invite hash.
+    pub invite_hash: Option<String>,
+}
+
 /// A chat's name, description, the user's role in it and its member count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatDetails {

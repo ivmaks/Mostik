@@ -203,10 +203,11 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
 
 /// Opens the history of chat `id` at its feed message `ts`, which the feed does not have, for the
 /// jump `token` ([`begin`]): with one page from the message on, as for a date, instead of every
-/// page back to it. Returns whether the message is there to be shown: not if it is gone, the
-/// page failed or the jump has been dropped.
-pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> bool {
-    matches!(open_from(c, id, ts, token, true).await, Ok(Some(_)))
+/// page back to it. Returns whether the message is there to be shown: `Some(false)` if the feed
+/// has no such message (it is gone, or is a reply in a thread), `None` if the page failed or the
+/// jump has been dropped.
+pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Option<bool> {
+    open_from(c, id, ts, token, true).await.ok().map(|at| at.is_some())
 }
 
 /// [`open_message`] for a place the user left the chat at: a message deleted meanwhile opens at

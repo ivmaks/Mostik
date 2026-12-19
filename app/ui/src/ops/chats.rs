@@ -817,9 +817,24 @@ pub fn navigate(c: Ctx, back: bool) {
 /// highlighting it. A message the feed does not have opens with a page of history from it on, as
 /// a date jumped to does.
 pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Option<Timestamp>) {
+    jump_or(c, chat, ts, thread_parent, || {});
+}
+
+/// [`jump_to_message`], calling `missing` when the chat has no message `ts`: the feed, or the
+/// thread of `thread_parent` (it is gone, or is a reply in a thread not named). The chat is open
+/// then, at its latest messages, or the thread.
+pub(super) fn jump_or(
+    c: Ctx,
+    chat: ChatId,
+    ts: Timestamp,
+    thread_parent: Option<Timestamp>,
+    missing: impl Fn() + Clone + 'static,
+) {
     // A reply is reached through its thread's parent, in the feed.
     let target = thread_parent.unwrap_or(ts);
     super::threads::drop_jump();
+    // Another message, in this chat too: what was on its way to the user is for nobody any more.
+    super::calls::moved_on();
     // On its way, it takes the place of where the user left the chat: that is not gone back to.
     JUMP_TO.with_borrow_mut(|j| *j = Some(chat.clone()));
     let same = c.current.get_untracked() == chat;
@@ -848,6 +863,7 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
         select_chat(c, chat.clone(), true)
     };
     let shown = chat.clone();
+    let not_there = missing.clone();
     let show = move || {
         JUMP_TO.with_borrow_mut(|j| *j = None);
         c.line_awaited.notify();
@@ -860,10 +876,16 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
         };
         // The reply jumped to, not where the thread was left.
         super::nav::forget_thread_spot(&shown, parent);
-        open_thread_at(c, parent, ts, move || {
-            let thread = (shown.clone(), parent);
-            point_at(c, shown, ts, Some(thread));
-        });
+        open_thread_at(
+            c,
+            parent,
+            ts,
+            move || {
+                let thread = (shown.clone(), parent);
+                point_at(c, shown, ts, Some(thread));
+            },
+            not_there,
+        );
     };
     // The bar over the list looks again: nothing was seen while the jump was on its way.
     let given_up = move || {
@@ -888,10 +910,13 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
                 return show();
             }
         }
-        if super::dates::open_message(c, &chat, target, token).await {
-            show();
-        } else {
-            given_up();
+        match super::dates::open_message(c, &chat, target, token).await {
+            Some(true) => show(),
+            Some(false) => {
+                given_up();
+                missing();
+            }
+            None => given_up(),
         }
     });
 }
