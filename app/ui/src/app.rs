@@ -306,6 +306,11 @@ pub fn App() -> impl IntoView {
         ops::call_activity::CHECK_INTERVAL,
     );
     Effect::new(move |_| c.drafts.with(drafts::save));
+    // "Send later" schedules the field of the chat it was opened in: another chat closes it.
+    Effect::new(move |_| {
+        let current = c.current.get();
+        scheduled::left_for(c, &current);
+    });
     // Upload progress alone should not write to local storage.
     let texts = Memo::new(move |_| c.outbox.with(|o| ops::Outgoing::saved_texts(o)));
     Effect::new(move |_| texts.with(|list| drafts::save_outbox(list)));

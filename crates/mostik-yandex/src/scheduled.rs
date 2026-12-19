@@ -197,10 +197,14 @@ pub fn find_sent(reply: &Value, payload_id: &str) -> Sent {
     let Some(items) = reply.pointer("/data/items").and_then(Value::as_array) else {
         return Sent::NotRead;
     };
+    // The item has the payload as it went, or as the chat shows it, or both.
     let found = items.iter().find(|item| {
-        item.pointer("/message_payload/ClientMessage/Plain/PayloadId")
-            .and_then(Value::as_str)
-            == Some(payload_id)
+        [
+            "/message_payload/ClientMessage/Plain/PayloadId",
+            "/client_view/ClientMessage/Plain/PayloadId",
+        ]
+        .iter()
+        .any(|at| item.pointer(at).and_then(Value::as_str) == Some(payload_id))
     });
     match found.map(parse_item) {
         None => Sent::Missing,
@@ -367,6 +371,11 @@ mod tests {
         let reply = json!({"status": "ok", "data": {"items": [other, item("SCHEDULED", plain("p-mine"))]}});
         assert!(matches!(find_sent(&reply, "p-mine"), Sent::Found(m) if m.id == id("\"s1\"")));
         assert_eq!(find_sent(&reply, "p-none"), Sent::Missing);
+        // Only the chat's view has the payload id.
+        let mut viewed = item("SCHEDULED", plain("p-viewed"));
+        viewed.as_object_mut().unwrap().remove("message_payload");
+        let reply = json!({"status": "ok", "data": {"items": [viewed]}});
+        assert!(matches!(find_sent(&reply, "p-viewed"), Sent::Found(_)));
         // No list, or the message in a form not read: not known whether it was taken.
         assert_eq!(find_sent(&json!({"status": "ok", "data": {}}), "p-mine"), Sent::NotRead);
         let mut odd = item("SCHEDULED", plain("p-odd"));

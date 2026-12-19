@@ -462,6 +462,10 @@ fn MessageField(thread: bool) -> impl IntoView {
         });
     };
     let submit = move || {
+        // Enter with the menu of "Send later" open picks nothing and sends nothing: the menu closes.
+        if super::scheduled::menu_open(c) {
+            return c.ctx_menu.set(None);
+        }
         let typed = draft.get_untracked().trim().to_owned();
         let with_files = ops::has_attachments(c, &c.current.get_untracked(), parent());
         if (typed.is_empty() && !with_files) || running_here.get_untracked() || scheduling_here.get_untracked() {

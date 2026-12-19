@@ -654,11 +654,13 @@ pub async fn scheduled_summary(chat_id: &ChatId) -> Result<ScheduledHint, String
 
 /// Moves a scheduled message to `send_at`, or gives it a new `text`.
 pub async fn update_scheduled(
+    owner: &UserId,
     m: &ScheduledMessage,
     send_at: Option<Timestamp>,
     text: Option<String>,
 ) -> Result<ScheduledMessage, String> {
     let args = cmd::UpdateScheduledArgs {
+        owner: owner.clone(),
         chat_id: m.chat_id.clone(),
         id: m.id.clone(),
         send_at,
@@ -667,19 +669,20 @@ pub async fn update_scheduled(
     call::<cmd::UpdateScheduled>(args).await
 }
 
-fn scheduled_args(m: &ScheduledMessage) -> cmd::ScheduledArgs {
+fn scheduled_args(owner: &UserId, m: &ScheduledMessage) -> cmd::ScheduledArgs {
     cmd::ScheduledArgs {
+        owner: owner.clone(),
         chat_id: m.chat_id.clone(),
         id: m.id.clone(),
     }
 }
 
-pub async fn delete_scheduled(m: &ScheduledMessage) -> Result<(), String> {
-    call::<cmd::DeleteScheduled>(scheduled_args(m)).await
+pub async fn delete_scheduled(owner: &UserId, m: &ScheduledMessage) -> Result<(), String> {
+    call::<cmd::DeleteScheduled>(scheduled_args(owner, m)).await
 }
 
-pub async fn send_scheduled_now(m: &ScheduledMessage) -> Result<(), String> {
-    call::<cmd::SendScheduledNow>(scheduled_args(m)).await
+pub async fn send_scheduled_now(owner: &UserId, m: &ScheduledMessage) -> Result<(), String> {
+    call::<cmd::SendScheduledNow>(scheduled_args(owner, m)).await
 }
 
 /// `url` joins a call already going on in the chat instead of starting one.

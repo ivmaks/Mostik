@@ -129,6 +129,17 @@ impl Scheduled {
         self.lists.contains_key(chat) && self.revs.get(chat).is_some_and(|r| r.list > asked)
     }
 
+    /// An action on message `id` starts, unless one is on its way: one change of a message at a
+    /// time, or a later one could be undone by an earlier still going.
+    fn begin(&mut self, id: &ScheduledId) -> bool {
+        self.busy.insert(id.clone())
+    }
+
+    /// The message `id` of `chat`, as the lists have it now.
+    pub fn message(&self, chat: &ChatId, id: &ScheduledId) -> Option<ScheduledMessage> {
+        self.lists.get(chat)?.iter().find(|m| &m.id == id).cloned()
+    }
+
     /// A text editor opens: its number.
     pub fn open_editor(&mut self) -> u64 {
         self.editor += 1;
@@ -482,6 +493,12 @@ fn in_own_words(why: &str) -> String {
         t.schedule_uncertain.to_owned()
     } else if why == cmd::SCHEDULED_TEXT_KEPT {
         t.scheduled_text_kept.to_owned()
+    } else if why == cmd::SCHEDULE_CHANGED {
+        t.schedule_changed.to_owned()
+    } else if why == cmd::SCHEDULE_MAYBE_SENT {
+        t.schedule_maybe_sent.to_owned()
+    } else if why == cmd::SCHEDULE_OTHER_ACCOUNT {
+        t.schedule_other_account.to_owned()
     } else if let Some(n) = why.strip_prefix(cmd::SCHEDULED_CHAT_FULL) {
         t.scheduled_chat_full(limit(n).as_deref())
     } else if let Some(n) = why.strip_prefix(cmd::SCHEDULED_USER_FULL) {
@@ -495,10 +512,12 @@ fn failed(c: Ctx, what: &str, why: &str) {
     if why == cmd::SCHEDULING_OFF {
         c.scheduled.update(Scheduled::turn_off);
     }
-    // A limit, or not knowing, says all by itself.
+    // A limit, or what became of an earlier attempt, says all by itself.
     if why.starts_with(cmd::SCHEDULED_CHAT_FULL)
         || why.starts_with(cmd::SCHEDULED_USER_FULL)
         || why.starts_with(cmd::SCHEDULE_UNCERTAIN)
+        || why == cmd::SCHEDULE_CHANGED
+        || why == cmd::SCHEDULE_MAYBE_SENT
     {
         return report(c, in_own_words(why));
     }
@@ -566,6 +585,7 @@ fn field_args(
         options.important &= s.chat(chat).is_some_and(|ch| ch.can_mark_important());
     });
     let args = cmd::ScheduleArgs {
+        owner: me(c),
         send: draft.schedule_retry.clone(),
         chat_id: chat.clone(),
         text,
@@ -575,7 +595,8 @@ fn field_args(
             quote: r.quote.clone(),
         }),
         options,
-        maybe_taken: draft.schedule_retry.is_some(),
+        // A draft of before the time was kept: as if it had gone by.
+        taken_for: draft.schedule_retry.as_ref().map(|_| draft.schedule_at.unwrap_or(0)),
     };
     Ok(Some((args, draft)))
 }
@@ -616,8 +637,10 @@ pub fn schedule_field(c: Ctx, chat: ChatId, at: Timestamp) {
         })
         .clone();
     let key = DraftKey::Chat(chat.clone());
-    if asked.schedule_retry.as_ref() != Some(&send) {
+    let first_at = asked.schedule_at.map_or(at, |was| was.min(at));
+    if asked.schedule_retry.as_ref() != Some(&send) || asked.schedule_at != Some(first_at) {
         asked.schedule_retry = Some(send);
+        asked.schedule_at = Some(first_at);
         drafts::put(c, &key, asked.clone());
     }
     let session = session(c);
@@ -639,9 +662,36 @@ pub fn schedule_field(c: Ctx, chat: ChatId, at: Timestamp) {
                 apply(c, session, |s| s.apply_item(m));
                 changed(c, chat);
             }
-            Err(why) => failed(c, tr().err_schedule, &why),
+            Err(why) => {
+                // The attempt is not to be found again: the text is a new message to schedule.
+                if why == cmd::SCHEDULE_CHANGED || why == cmd::SCHEDULE_MAYBE_SENT {
+                    forget_attempt(c, &key, &asked);
+                }
+                failed(c, tr().err_schedule, &why);
+            }
         }
     });
+}
+
+/// The field of `key` no longer looks for its earlier attempt, if it still has the text of `asked`.
+fn forget_attempt(c: Ctx, key: &DraftKey, asked: &Draft) {
+    let now = drafts::get(c, key);
+    if now.text == asked.text && now.schedule_retry.is_some() {
+        drafts::put(
+            c,
+            key,
+            Draft {
+                schedule_retry: None,
+                schedule_at: None,
+                ..now
+            },
+        );
+    }
+}
+
+/// The account the page is of, as the scheduling commands check it.
+fn me(c: Ctx) -> UserId {
+    c.snap.with_untracked(|s| s.me.clone())
 }
 
 /// What an action on scheduled message `m` does.
@@ -652,18 +702,16 @@ enum Change {
 }
 
 fn act(c: Ctx, m: ScheduledMessage, change: Change) {
-    if !on(c) || c.scheduled.with_untracked(|s| s.busy.contains(&m.id)) {
+    if !on(c) || !c.scheduled.try_update(|s| s.begin(&m.id)).unwrap_or(false) {
         return;
     }
-    let session = c.scheduled.with_untracked(|s| s.session);
-    c.scheduled.update(|s| {
-        s.busy.insert(m.id.clone());
-    });
+    let session = session(c);
+    let owner = me(c);
     spawn_local(async move {
         let (what, result) = match change {
             Change::Move(at) => (
                 tr().err_reschedule,
-                bridge::update_scheduled(&m, Some(at), None).await.map(|moved| {
+                bridge::update_scheduled(&owner, &m, Some(at), None).await.map(|moved| {
                     c.notice
                         .set(Some(tr().will_be_sent(&crate::time::when_ahead(moved.send_at))));
                     apply(c, session, |s| s.apply_item(moved));
@@ -671,13 +719,13 @@ fn act(c: Ctx, m: ScheduledMessage, change: Change) {
             ),
             Change::SendNow => (
                 tr().err_send_now,
-                bridge::send_scheduled_now(&m).await.map(|()| {
+                bridge::send_scheduled_now(&owner, &m).await.map(|()| {
                     apply(c, session, |s| s.apply_gone(&m.chat_id, &m.id));
                 }),
             ),
             Change::Delete => (
                 tr().err_delete_scheduled,
-                bridge::delete_scheduled(&m).await.map(|()| {
+                bridge::delete_scheduled(&owner, &m).await.map(|()| {
                     apply(c, session, |s| s.apply_gone(&m.chat_id, &m.id));
                 }),
             ),
@@ -724,10 +772,14 @@ pub async fn change_text(c: Ctx, m: ScheduledMessage, edited: String) -> Result<
     if text == m.text {
         return Ok(());
     }
-    let session = c.scheduled.with_untracked(|s| s.session);
-    let changed = bridge::update_scheduled(&m, None, Some(text))
-        .await
-        .map_err(|why| in_own_words(&why))?;
+    // One change of a message at a time: an earlier save still going could write its text over this one.
+    if !c.scheduled.try_update(|s| s.begin(&m.id)).unwrap_or(false) {
+        return Err(tr().scheduled_busy.to_owned());
+    }
+    let session = session(c);
+    let result = bridge::update_scheduled(&me(c), &m, None, Some(text)).await;
+    apply(c, session, |s| s.busy.remove(&m.id));
+    let changed = result.map_err(|why| in_own_words(&why))?;
     apply(c, session, |s| s.apply_item(changed));
     Ok(())
 }
@@ -999,10 +1051,9 @@ mod tests {
         drafts::put(c, &key, typed.clone());
         assert_eq!(field_args(c, &chat, NOW - 1, NOW), Err(tr().time_past.to_owned()));
         let (args, asked) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
-        assert_eq!(
-            (args.text.as_str(), args.send, args.maybe_taken),
-            ("later", None, false)
-        );
+        assert_eq!((args.text.as_str(), args.send, args.taken_for), ("later", None, None));
+        // It goes as the account of the page.
+        assert_eq!(args.owner, c.snap.with_untracked(|s| s.me.clone()));
         assert_eq!((&asked, drafts::get(c, &key)), (&typed, typed.clone()));
         let attempt = TextSend {
             id: "up-1".into(),
@@ -1013,14 +1064,33 @@ mod tests {
             &key,
             Draft {
                 schedule_retry: Some(attempt.clone()),
+                schedule_at: Some(NOW + 30_000_000),
+                ..typed.clone()
+            },
+        );
+        // The attempt is looked for with the time it was for.
+        let (args, asked) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
+        assert_eq!(
+            (args.send, args.taken_for),
+            (Some(attempt.clone()), Some(NOW + 30_000_000))
+        );
+        // Found changed, or not found after its time: the next one is a new message.
+        forget_attempt(c, &key, &asked);
+        assert_eq!(drafts::get(c, &key), typed);
+        // A draft kept without the time: as if it had gone by.
+        drafts::put(
+            c,
+            &key,
+            Draft {
+                schedule_retry: Some(attempt.clone()),
                 ..typed
             },
         );
         let (args, _) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
-        assert_eq!((args.send, args.maybe_taken), (Some(attempt), true));
+        assert_eq!((args.send, args.taken_for), (Some(attempt), Some(0)));
         drafts::set_text(c, &key, "later, changed", None);
         let (args, _) = field_args(c, &chat, NOW + 60_000_000, NOW).unwrap().unwrap();
-        assert_eq!((args.send, args.maybe_taken), (None, false));
+        assert_eq!((args.send, args.taken_for), (None, None));
         drafts::drop_draft(c, &key);
         assert_eq!(field_args(c, &chat, NOW + 60_000_000, NOW), Ok(None));
     }
@@ -1062,6 +1132,29 @@ mod tests {
         s.apply_list(&chat("a"), newer_list, vec![message("a", "a1", 10)]);
         assert!(!s.apply_hint(&chat("a"), old_hint, hint(0)));
         assert_eq!((texts(&s), s.hints[&chat("a")].count), (vec!["a1".to_owned()], 1));
+    }
+
+    /// One change of a message at a time: a second waits for the first to end.
+    #[test]
+    fn a_message_changes_one_change_at_a_time() {
+        let mut s = Scheduled::default();
+        let (a, b) = (ScheduledId("\"a\"".into()), ScheduledId("\"b\"".into()));
+        assert!(s.begin(&a));
+        assert!(!s.begin(&a));
+        assert!(s.begin(&b));
+        s.busy.remove(&a);
+        assert!(s.begin(&a));
+    }
+
+    /// A row finds its message by chat and id, whatever else the lists have.
+    #[test]
+    fn a_row_finds_its_own_message() {
+        let mut s = Scheduled::default();
+        let asked = s.ask();
+        s.apply_list(&chat("a"), asked, vec![message("a", "a1", 30), message("a", "a2", 10)]);
+        let id = ScheduledId("\"a1\"".into());
+        assert_eq!(s.message(&chat("a"), &id).map(|m| m.send_at), Some(30));
+        assert_eq!(s.message(&chat("b"), &id), None);
     }
 
     /// An answer for an editor closed and opened again does not close the new one.

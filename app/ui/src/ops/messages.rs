@@ -494,6 +494,7 @@ impl Outgoing {
             caret: None,
             picked: self.picked,
             schedule_retry: None,
+            schedule_at: None,
         }
     }
 

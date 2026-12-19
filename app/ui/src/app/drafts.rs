@@ -71,6 +71,10 @@ pub struct Draft {
     /// looked for before it is scheduled again, until the user edits the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_retry: Option<TextSend>,
+    /// The earliest time an attempt with [`Self::schedule_retry`] was for: once it has gone by, an
+    /// attempt not in the list may have been sent already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_at: Option<Timestamp>,
 }
 
 /// The original wire text of each unconfirmed part, including mention ids and code fences.
@@ -90,6 +94,7 @@ impl Draft {
     fn edited(&mut self) {
         self.retry = None;
         self.schedule_retry = None;
+        self.schedule_at = None;
         self.options.follows = false;
     }
 

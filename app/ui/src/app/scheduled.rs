@@ -5,7 +5,7 @@
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use mostik_core::scheduled::{self as sched, Day, ScheduledMessage};
+use mostik_core::scheduled::{self as sched, Day, ScheduledId, ScheduledMessage};
 use mostik_core::*;
 
 use crate::i18n::tr;
@@ -106,6 +106,29 @@ pub(super) fn close_dialog(c: Ctx) -> bool {
     true
 }
 
+/// Another chat is open: the menu and the dialog of "Send later" opened for a chat's field close,
+/// unless it is `current`.
+pub(super) fn left_for(c: Ctx, current: &ChatId) {
+    let elsewhere = |chat: &ChatId| chat != current;
+    if c.ctx_menu.with_untracked(|m| {
+        m.as_ref()
+            .is_some_and(|m| matches!(&m.target, CtxTarget::SendLater(chat) if elsewhere(chat)))
+    }) {
+        close_menus(c);
+    }
+    if c.schedule_pick
+        .with_untracked(|p| matches!(p, Some(SchedulePick::Field(chat)) if elsewhere(chat)))
+    {
+        c.schedule_pick.set(None);
+    }
+}
+
+/// Whether the menu of "Send later" is open: Enter does not send then.
+pub(super) fn menu_open(c: Ctx) -> bool {
+    c.ctx_menu
+        .with_untracked(|m| m.as_ref().is_some_and(|m| matches!(m.target, CtxTarget::SendLater(_))))
+}
+
 /// Opens "Scheduled" in "Drafts & sent".
 fn open_scheduled(c: Ctx) {
     c.drafts_tab.set(DraftsTab::Scheduled);
@@ -170,9 +193,9 @@ pub(super) fn ScheduledList() -> impl IntoView {
         c.view.set(ViewMode::Home);
         ops::open_chat(c, id);
     };
+    let empty = Memo::new(move |_| list.with(Vec::is_empty));
     move || {
-        let list = list.get();
-        if list.is_empty() {
+        if empty.get() {
             if loading.get() {
                 return view! { {problems} <div class="empty-state"><p>{tr().scheduled_loading}</p></div> }.into_any();
             }
@@ -186,71 +209,78 @@ pub(super) fn ScheduledList() -> impl IntoView {
             }
             .into_any();
         }
-        let rows = list
-            .into_iter()
-            .map(|m| {
-                let (title, face, kind) = c.snap.with(|s| match s.chat(&m.chat_id) {
-                    Some(ch) => (display_title(s, ch), chat_face(s, ch), Some(Mark::of(ch))),
-                    None => (m.chat_id.0.clone(), None, None),
-                });
-                let text = c.snap.with(|s| s.plain(&m.text));
-                let text = match (text.trim().is_empty(), m.attachments) {
-                    (true, true) => tr().with_attachments.to_owned(),
-                    _ => text,
-                };
-                let fixed = m.attachments;
-                let busy = {
-                    let id = m.id.clone();
-                    move || c.scheduled.with(|s| s.busy.contains(&id))
-                };
-                let chat = m.chat_id.clone();
-                let (edit, moved, now, gone) = (m.clone(), m.clone(), m.clone(), m.clone());
-                view! {
-                    <div class="draft-row scheduled-row" class:failed=m.failed on:click=move |_| go(chat.clone())>
-                        <span>{match (face, kind) {
-                            (Some(u), _) => view! { <Avatar user=u size=36/> }.into_any(),
-                            (None, Some(kind)) => view! { <span class="draft-kind">{kind_icon(&kind, 18)}</span> }.into_any(),
-                            (None, None) => view! { <span class="draft-kind"><Icon icon=I::Clock size=18/></span> }.into_any(),
-                        }}</span>
-                        <span class="dm-body">
-                            <span class="dm-top">
-                                <span class="dm-name">{title}</span>
-                                <span class="dm-time"><Icon icon=I::Clock size=12/>{time::when_ahead(m.send_at)}</span>
-                                {m.important.then(|| view! { <span class="scheduled-mark" title=tr().send_important><Icon icon=I::Bookmark size=12/></span> })}
-                                {m.silent.then(|| view! { <span class="scheduled-mark" title=tr().send_silent><Icon icon=I::BellOff size=12/></span> })}
-                            </span>
-                            <span class="dm-preview">{text}</span>
-                        </span>
-                        {m.failed.then(|| view! { <span class="out-status failed">{tr().not_sent_in_time}</span> })}
-                        <span class="scheduled-actions">
-                            <button class="icon-btn" title=if fixed { tr().text_fixed } else { tr().edit_text }
-                                disabled={ let busy = busy.clone(); move || fixed || busy() } on:click=move |e| {
-                                e.stop_propagation();
-                                c.scheduled_edit.set(Some(edit.clone()));
-                            }><Icon icon=I::Pencil size=16/></button>
-                            <button class="icon-btn" title=tr().reschedule disabled=busy.clone() on:click=move |e| {
-                                e.stop_propagation();
-                                c.schedule_pick.set(Some(SchedulePick::Move(moved.clone())));
-                            }><Icon icon=I::Clock size=16/></button>
-                            <button class="icon-btn" title=tr().send_now disabled=busy.clone() on:click=move |e| {
-                                e.stop_propagation();
-                                later::send_now(c, now.clone());
-                            }><Icon icon=I::Send size=16/></button>
-                            <button class="icon-btn" title=tr().delete disabled=busy on:click=move |e| {
-                                e.stop_propagation();
-                                c.scheduled_delete.set(Some(gone.clone()));
-                            }><Icon icon=I::Trash size=16/></button>
-                        </span>
-                    </div>
-                }
-            })
-            .collect_view();
+        // Keyed by chat and id: a row stays with its message when others come or go before it,
+        // and its buttons act on it only.
+        let keys = move || list.get().into_iter().map(|m| (m.chat_id, m.id)).collect::<Vec<_>>();
+        let row = move |(chat, id): (ChatId, ScheduledId)| {
+            let m = Memo::new(move |_| c.scheduled.with(|s| s.message(&chat, &id)));
+            move || m.get().map(|m| scheduled_row(c, m, go))
+        };
+        let rows = view! { <For each=keys key=|k| k.clone() children=row/> };
         view! {
             {problems}
             {rows}
             <p class="scheduled-where">{tr().scheduled_where}</p>
         }
         .into_any()
+    }
+}
+
+/// A row of "Scheduled": message `m`, with its actions.
+fn scheduled_row(c: Ctx, m: ScheduledMessage, go: impl Fn(ChatId) + Copy + Send + Sync + 'static) -> impl IntoView {
+    let (title, face, kind) = c.snap.with(|s| match s.chat(&m.chat_id) {
+        Some(ch) => (display_title(s, ch), chat_face(s, ch), Some(Mark::of(ch))),
+        None => (m.chat_id.0.clone(), None, None),
+    });
+    let text = c.snap.with(|s| s.plain(&m.text));
+    let text = match (text.trim().is_empty(), m.attachments) {
+        (true, true) => tr().with_attachments.to_owned(),
+        _ => text,
+    };
+    let fixed = m.attachments;
+    let busy = {
+        let id = m.id.clone();
+        move || c.scheduled.with(|s| s.busy.contains(&id))
+    };
+    let chat = m.chat_id.clone();
+    let (edit, moved, now, gone) = (m.clone(), m.clone(), m.clone(), m.clone());
+    view! {
+        <div class="draft-row scheduled-row" class:failed=m.failed on:click=move |_| go(chat.clone())>
+            <span>{match (face, kind) {
+                (Some(u), _) => view! { <Avatar user=u size=36/> }.into_any(),
+                (None, Some(kind)) => view! { <span class="draft-kind">{kind_icon(&kind, 18)}</span> }.into_any(),
+                (None, None) => view! { <span class="draft-kind"><Icon icon=I::Clock size=18/></span> }.into_any(),
+            }}</span>
+            <span class="dm-body">
+                <span class="dm-top">
+                    <span class="dm-name">{title}</span>
+                    <span class="dm-time"><Icon icon=I::Clock size=12/>{time::when_ahead(m.send_at)}</span>
+                    {m.important.then(|| view! { <span class="scheduled-mark" title=tr().send_important><Icon icon=I::Bookmark size=12/></span> })}
+                    {m.silent.then(|| view! { <span class="scheduled-mark" title=tr().send_silent><Icon icon=I::BellOff size=12/></span> })}
+                </span>
+                <span class="dm-preview">{text}</span>
+            </span>
+            {m.failed.then(|| view! { <span class="out-status failed">{tr().not_sent_in_time}</span> })}
+            <span class="scheduled-actions">
+                <button class="icon-btn" title=if fixed { tr().text_fixed } else { tr().edit_text }
+                    disabled={ let busy = busy.clone(); move || fixed || busy() } on:click=move |e| {
+                    e.stop_propagation();
+                    c.scheduled_edit.set(Some(edit.clone()));
+                }><Icon icon=I::Pencil size=16/></button>
+                <button class="icon-btn" title=tr().reschedule disabled=busy.clone() on:click=move |e| {
+                    e.stop_propagation();
+                    c.schedule_pick.set(Some(SchedulePick::Move(moved.clone())));
+                }><Icon icon=I::Clock size=16/></button>
+                <button class="icon-btn" title=tr().send_now disabled=busy.clone() on:click=move |e| {
+                    e.stop_propagation();
+                    later::send_now(c, now.clone());
+                }><Icon icon=I::Send size=16/></button>
+                <button class="icon-btn" title=tr().delete disabled=busy on:click=move |e| {
+                    e.stop_propagation();
+                    c.scheduled_delete.set(Some(gone.clone()));
+                }><Icon icon=I::Trash size=16/></button>
+            </span>
+        </div>
     }
 }
 
@@ -486,6 +516,24 @@ mod tests {
     use super::*;
     use crate::app::drafts::{self, Draft, DraftKey};
     use crate::ops::ReplyTarget;
+
+    /// The menu and the dialog of "Send later" belong to the chat they were opened in: another
+    /// chat open closes them; the same one leaves them.
+    #[test]
+    fn send_later_closes_when_another_chat_opens() {
+        let c = crate::ops::test_ctx();
+        let (here, there) = (ChatId("0/0/here".into()), ChatId("0/0/there".into()));
+        c.ctx_menu.set(Some(CtxMenu {
+            x: 0.0,
+            y: 0.0,
+            target: CtxTarget::SendLater(here.clone()),
+        }));
+        c.schedule_pick.set(Some(SchedulePick::Field(here.clone())));
+        left_for(c, &here);
+        assert!(menu_open(c) && c.schedule_pick.with_untracked(Option::is_some));
+        left_for(c, &there);
+        assert!(!menu_open(c) && c.schedule_pick.with_untracked(Option::is_none));
+    }
 
     /// Turning the month lets the day of the month left go; a day of the month shown stays.
     #[test]

@@ -227,6 +227,8 @@ pub struct ForwardArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleArgs {
+    /// The account the UI schedules as: nothing goes when the connection is of another.
+    pub owner: UserId,
     /// Stable across attempts: a repeat after a lost answer is the same message.
     pub send: Option<TextSend>,
     pub chat_id: ChatId,
@@ -236,16 +238,19 @@ pub struct ScheduleArgs {
     pub reply: Option<ReplyRef>,
     #[serde(default)]
     pub options: SendOptions,
-    /// An earlier attempt with this `send` went without an answer and may have been taken: the
-    /// chat's scheduled messages are looked in before it is asked for again.
+    /// An earlier attempt with this `send`, for this time, may have been taken: the chat's
+    /// scheduled messages are looked in before it is asked for again. Not found there and that
+    /// time gone by, it may have been sent already, and it is not asked for again.
     #[serde(default)]
-    pub maybe_taken: bool,
+    pub taken_for: Option<Timestamp>,
 }
 
 /// One scheduled message of a chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledArgs {
+    /// The account the UI acts as (see [`ScheduleArgs::owner`]).
+    pub owner: UserId,
     pub chat_id: ChatId,
     pub id: ScheduledId,
 }
@@ -254,6 +259,8 @@ pub struct ScheduledArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateScheduledArgs {
+    /// The account the UI acts as (see [`ScheduleArgs::owner`]).
+    pub owner: UserId,
     pub chat_id: ChatId,
     pub id: ScheduledId,
     pub send_at: Option<Timestamp>,
@@ -277,6 +284,16 @@ pub const SCHEDULED_USER_FULL: &str = "too many messages scheduled in all chats:
 /// How scheduling fails when no answer came and the chat's list could not tell whether Telemost
 /// took the message; what went wrong follows. Asking again with `maybe_taken` looks first.
 pub const SCHEDULE_UNCERTAIN: &str = "it is not known whether the message was scheduled: ";
+
+/// How scheduling fails when an earlier attempt is not in the chat's list and its time has gone by:
+/// Telemost may have sent it already.
+pub const SCHEDULE_MAYBE_SENT: &str = "the message may have been sent already";
+
+/// How scheduling fails when an earlier attempt was found with another text: it was changed since.
+pub const SCHEDULE_CHANGED: &str = "the scheduled message was changed";
+
+/// How a scheduling command fails when the connection is of another account than the UI's.
+pub const SCHEDULE_OTHER_ACCOUNT: &str = "the connection is of another account";
 
 /// How a new text of a scheduled message fails when Telemost answers with the text it had.
 pub const SCHEDULED_TEXT_KEPT: &str = "Telemost kept the text it had";

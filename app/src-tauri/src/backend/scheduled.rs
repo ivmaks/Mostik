@@ -2,7 +2,7 @@
 //! closed too. The requests are in `mostik_yandex::scheduled`.
 
 use mostik_core::scheduled::{ScheduledHint, ScheduledId, ScheduledMessage};
-use mostik_core::{ChatId, Timestamp};
+use mostik_core::{ChatId, Timestamp, UserId};
 use mostik_ipc::cmd::{self, Args, ChatArgs, Out, ScheduleArgs, ScheduledArgs, UpdateScheduledArgs};
 use mostik_yandex::scheduled::{self as sched, Full, Sent};
 use mostik_yandex::wire::{self, request_id};
@@ -92,6 +92,40 @@ fn text_taken(changed: &ScheduledMessage, wanted: &str) -> bool {
     changed.text.trim() == wanted.trim()
 }
 
+/// Refuses a command the UI gave as `owner` when the connection is of another account: one
+/// restored for someone else before the UI has heard of it.
+fn same_account(me: &UserId, owner: &UserId) -> Result<(), String> {
+    if me == owner {
+        Ok(())
+    } else {
+        Err(cmd::SCHEDULE_OTHER_ACCOUNT.to_owned())
+    }
+}
+
+/// What an earlier attempt, looked for in the chat's list, means for the one asked for again.
+#[derive(Debug, PartialEq)]
+enum Earlier {
+    /// Found with the text asked for: it is the one.
+    Found(ScheduledMessage),
+    /// Found with another text: it was changed since, and is not this text.
+    Changed,
+    /// Not there, and the time it was for has gone by: it may have been sent.
+    MaybeSent,
+    /// Not there: it was never taken.
+    Missing,
+}
+
+/// `found` is the attempt as the list has it; `text` the text asked for, `first_at` the time the
+/// attempt was for.
+fn earlier(found: Option<ScheduledMessage>, text: &str, first_at: Timestamp, now: Timestamp) -> Earlier {
+    match found {
+        Some(m) if text_taken(&m, text) => Earlier::Found(m),
+        Some(_) => Earlier::Changed,
+        None if first_at <= now => Earlier::MaybeSent,
+        None => Earlier::Missing,
+    }
+}
+
 /// Refuses a change while the organization has scheduling off.
 fn on(live: &Live) -> Result<(), String> {
     if enabled(live) {
@@ -127,23 +161,27 @@ fn by_id(id: &ScheduledId) -> Result<Value, String> {
 /// Nothing tells that a create is the same as one before, so it is never repeated blindly: when
 /// it is not known whether Telemost took it (no answer, a server failing on its way, an answer not
 /// read) the chat's list is looked in for the message's payload id, and so it is before an attempt
-/// the UI marks `maybe_taken`. One found goes at the time asked for now. When the list cannot tell
-/// either, the failure says so ([`cmd::SCHEDULE_UNCERTAIN`]).
+/// the UI marks `taken_for`. One found goes at the time asked for now, if it still has this text
+/// ([`cmd::SCHEDULE_CHANGED`] otherwise); one not found whose time has gone by may have been sent,
+/// and is not asked for again ([`cmd::SCHEDULE_MAYBE_SENT`]). When the list cannot tell, the
+/// failure says so ([`cmd::SCHEDULE_UNCERTAIN`]).
 #[tauri::command]
 pub async fn schedule_message(
     state: tauri::State<'_, AppState>,
     args: Args<cmd::ScheduleMessage>,
 ) -> Result<Out<cmd::ScheduleMessage>, String> {
     let ScheduleArgs {
+        owner,
         send,
         chat_id: ChatId(chat_id),
         text,
         send_at,
         reply,
         options,
-        maybe_taken,
+        taken_for,
     } = args;
     let live = live(&state).await?;
+    same_account(&live.me, &owner)?;
     on(&live)?;
     let parts = split_text(&live, &text);
     let [part] = parts.as_slice() else {
@@ -151,8 +189,14 @@ pub async fn schedule_message(
     };
     let payload_id = send.as_ref().map_or_else(request_id, |send| send.payload(0));
     let uncertain = |e: &dyn std::fmt::Display| format!("{}{e}", cmd::SCHEDULE_UNCERTAIN);
-    if maybe_taken && let Some(m) = taken(&live, &chat_id, &payload_id).await.map_err(|e| uncertain(&e))? {
-        return at_time(&live, m, send_at).await;
+    if let Some(first_at) = taken_for {
+        let found = taken(&live, &chat_id, &payload_id).await.map_err(|e| uncertain(&e))?;
+        match earlier(found, part, first_at, mostik_yandex::clock::now_mcs()) {
+            Earlier::Found(m) => return at_time(&live, m, send_at).await,
+            Earlier::Changed => return Err(cmd::SCHEDULE_CHANGED.to_owned()),
+            Earlier::MaybeSent => return Err(cmd::SCHEDULE_MAYBE_SENT.to_owned()),
+            Earlier::Missing => {}
+        }
     }
     let (notify, important) = sending_options(options, true);
     let msg = match &reply {
@@ -173,8 +217,11 @@ pub async fn schedule_message(
     };
     // Telemost may have taken it all the same; a list without it says it did not.
     match taken(&live, &chat_id, &payload_id).await {
-        Ok(Some(m)) => Ok(m),
-        Ok(None) => Err(why),
+        Ok(found) => match earlier(found, part, send_at, 0) {
+            Earlier::Found(m) => Ok(m),
+            Earlier::Changed => Err(cmd::SCHEDULE_CHANGED.to_owned()),
+            Earlier::MaybeSent | Earlier::Missing => Err(why),
+        },
         Err(_) => Err(uncertain(&why)),
     }
 }
@@ -221,12 +268,14 @@ pub async fn update_scheduled(
     args: Args<cmd::UpdateScheduled>,
 ) -> Result<Out<cmd::UpdateScheduled>, String> {
     let UpdateScheduledArgs {
+        owner,
         chat_id: ChatId(chat_id),
         id,
         send_at,
         text,
     } = args;
     let live = live(&state).await?;
+    same_account(&live.me, &owner)?;
     on(&live)?;
     let gone = || cmd::SCHEDULED_GONE.to_owned();
     let wanted = text.clone();
@@ -259,8 +308,9 @@ pub async fn delete_scheduled(
     state: tauri::State<'_, AppState>,
     args: Args<cmd::DeleteScheduled>,
 ) -> Result<Out<cmd::DeleteScheduled>, String> {
-    let ScheduledArgs { id, .. } = args;
+    let ScheduledArgs { owner, id, .. } = args;
     let live = live(&state).await?;
+    same_account(&live.me, &owner)?;
     on(&live)?;
     call(&live, sched::DELETE, by_id(&id)?).await.map(|_| ())
 }
@@ -270,8 +320,9 @@ pub async fn send_scheduled_now(
     state: tauri::State<'_, AppState>,
     args: Args<cmd::SendScheduledNow>,
 ) -> Result<Out<cmd::SendScheduledNow>, String> {
-    let ScheduledArgs { id, .. } = args;
+    let ScheduledArgs { owner, id, .. } = args;
     let live = live(&state).await?;
+    same_account(&live.me, &owner)?;
     on(&live)?;
     call(&live, sched::SEND_NOW, by_id(&id)?).await.map(|_| ())
 }
@@ -320,6 +371,24 @@ mod tests {
         assert_eq!(moved(&m, 1_000_999), None);
         let params = moved(&m, 2_000_000).unwrap().unwrap();
         assert_eq!(params["send_at"], json!(2_000));
+    }
+
+    /// An attempt found counts only with the text asked for; one not found, its time gone by, may
+    /// have been sent and is not asked for again.
+    #[test]
+    fn an_earlier_attempt_counts_with_its_text_and_not_after_its_time() {
+        let m = message(1_000, "hi");
+        assert_eq!(earlier(Some(m.clone()), "hi", 1_000_000, 5), Earlier::Found(m.clone()));
+        assert_eq!(earlier(Some(m), "hello", 1_000_000, 5), Earlier::Changed);
+        assert_eq!(earlier(None, "hi", 1_000_000, 999_999), Earlier::Missing);
+        assert_eq!(earlier(None, "hi", 1_000_000, 1_000_000), Earlier::MaybeSent);
+    }
+
+    #[test]
+    fn nothing_goes_as_another_account() {
+        let (me, other) = (UserId("me".into()), UserId("other".into()));
+        assert_eq!(same_account(&me, &me), Ok(()));
+        assert_eq!(same_account(&me, &other), Err(cmd::SCHEDULE_OTHER_ACCOUNT.to_owned()));
     }
 
     #[test]
