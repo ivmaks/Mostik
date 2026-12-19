@@ -15,8 +15,9 @@ use crate::icons::{I, Icon};
 use crate::{bridge, time};
 
 use super::avatar::{Avatar, face};
+use super::drafts::DraftKey;
 use super::scoped_window_listener;
-use super::state::ctx;
+use super::state::{Ctx, ctx};
 
 /// A picture the viewer pages through, with who sent it and when, for its header.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,19 +94,151 @@ fn clamp_pan(pan: (f64, f64), shown: (f64, f64), area: (f64, f64)) -> (f64, f64)
     (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
 }
 
+/// What lies over the viewer and may take the focus from it: a ringing call and the questions of
+/// agents, the download cards, the hint cards.
+const OVER_VIEWER: &str = ".ring-backdrop, .downloads, .hint-cards";
+
+/// What had the focus as the viewer opened, and where its caret or selection was.
+struct Before {
+    el: web_sys::HtmlElement,
+    /// The draft of the message field it was: the same field shows another chat's or thread's
+    /// draft once the user went there under the viewer, and Enter would send that one.
+    draft: Option<DraftKey>,
+    at: Caret,
+    /// The selection was made backwards: Shift and the arrows go on from its start.
+    backward: bool,
+}
+
+/// Where the caret or the selection was in what had the focus.
+enum Caret {
+    None,
+    /// A message field, by its text: its content is built anew when emoji come, and a range in it
+    /// would then point elsewhere.
+    Editor(String, (Option<u32>, Option<u32>)),
+    /// A text input or text area.
+    Text(Option<u32>, Option<u32>),
+}
+
+/// The draft of the message field `el`, if it is one.
+fn draft_of(c: Ctx, el: &web_sys::Element) -> Option<DraftKey> {
+    let inside = |sel: &str| el.closest(sel).ok().flatten().is_some();
+    if inside(".inline-edit") {
+        c.editing
+            .with_untracked(|m| m.as_ref().map(|m| DraftKey::Edit(m.chat_id.clone(), m.ts)))
+    } else if inside(".composer-wrap.in-thread") {
+        c.thread
+            .get_untracked()
+            .map(|parent| DraftKey::Thread(c.current.get_untracked(), parent))
+    } else if inside(".composer-wrap") {
+        Some(DraftKey::Chat(c.current.get_untracked()))
+    } else {
+        None
+    }
+}
+
+/// Whether the selection of the page runs backwards: its anchor is the end of its range.
+fn selection_backward() -> bool {
+    let Some(sel) = window().get_selection().ok().flatten().filter(|s| s.range_count() > 0) else {
+        return false;
+    };
+    let Ok(range) = sel.get_range_at(0) else { return false };
+    !range.collapsed()
+        && sel.anchor_node() == range.end_container().ok()
+        && sel.anchor_offset() == range.end_offset().unwrap_or(0)
+}
+
+impl Before {
+    fn now(c: Ctx) -> Option<Self> {
+        use wasm_bindgen::JsCast;
+        let el = document().active_element()?.dyn_into::<web_sys::HtmlElement>().ok()?;
+        let mut backward = false;
+        let at = if el.is_content_editable() {
+            backward = selection_backward();
+            Caret::Editor(crate::editor::value(&el), crate::editor::selection(&el))
+        } else if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            backward = input.selection_direction().ok().flatten().as_deref() == Some("backward");
+            // Not every input has one: a slider or a box throws.
+            Caret::Text(
+                input.selection_start().ok().flatten(),
+                input.selection_end().ok().flatten(),
+            )
+        } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+            backward = area.selection_direction().ok().flatten().as_deref() == Some("backward");
+            Caret::Text(
+                area.selection_start().ok().flatten(),
+                area.selection_end().ok().flatten(),
+            )
+        } else {
+            Caret::None
+        };
+        let draft = draft_of(c, &el);
+        Some(Self {
+            el,
+            draft,
+            at,
+            backward,
+        })
+    }
+
+    /// Back where it was, unless that is gone, is now another draft's field, or a dialog opened
+    /// meanwhile lies over it: a field under Preferences would take Enter again. A dialog hidden
+    /// under another pane (the details under a profile) lies over nothing.
+    fn give_back(self, c: Ctx) {
+        use wasm_bindgen::JsCast;
+        let Self {
+            el,
+            draft,
+            at,
+            backward,
+        } = self;
+        let covered = document()
+            .query_selector_all(".modal-backdrop")
+            .ok()
+            .is_some_and(|all| {
+                (0..all.length())
+                    .filter_map(|i| all.item(i))
+                    .filter_map(|b| b.dyn_into::<web_sys::Element>().ok())
+                    .any(|b| !b.contains(Some(&el)) && b.closest("[hidden]").ok().flatten().is_none())
+            });
+        if !el.is_connected() || covered || draft_of(c, &el) != draft {
+            return;
+        }
+        let _ = el.focus();
+        let direction = if backward { "backward" } else { "forward" };
+        match at {
+            Caret::Editor(text, (Some(start), end)) if crate::editor::value(&el) == text => {
+                crate::editor::set_selection(&el, start, end.unwrap_or(start));
+                if backward
+                    && let Ok(Some(sel)) = window().get_selection()
+                    && let Ok(range) = sel.get_range_at(0)
+                    && let (Ok(start), Ok(end)) = (range.start_container(), range.end_container())
+                {
+                    let (from, to) = (range.end_offset().unwrap_or(0), range.start_offset().unwrap_or(0));
+                    let _ = sel.set_base_and_extent(&end, from, &start, to);
+                }
+            }
+            Caret::Text(Some(start), Some(end)) => {
+                if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+                    let _ = input.set_selection_range_with_direction(start, end, direction);
+                } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+                    let _ = area.set_selection_range_with_direction(start, end, direction);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[component]
 pub(crate) fn Viewer() -> impl IntoView {
     let c = ctx();
     let root = NodeRef::<html::Div>::new();
     let stage = NodeRef::<html::Div>::new();
-    // Where the focus was: it goes back there when the viewer closes.
-    let before = leptos::__reexports::send_wrapper::SendWrapper::new(document().active_element());
+    // Where the focus was, with the caret: it goes back there when the viewer closes.
+    let before = leptos::__reexports::send_wrapper::SendWrapper::new(Before::now(c));
     on_cleanup(move || {
-        if let Some(el) = before.take()
-            && el.is_connected()
-            && let Ok(el) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el)
-        {
-            let _ = el.focus();
+        if let Some(before) = before.take() {
+            before.give_back(c);
         }
     });
     let zoom = RwSignal::new(1.0_f64);
@@ -144,7 +277,28 @@ pub(crate) fn Viewer() -> impl IntoView {
             measure();
         }
         if let Some(el) = root.get() {
-            let _ = el.focus();
+            crate::modal::take_focus(&el);
+        }
+    });
+    // The focus stays in the viewer: what is typed goes neither to the message field under it nor to
+    // a dialog under it. What lies over it takes the focus as before.
+    let open = move || c.lightbox.try_with_untracked(Option::is_some).unwrap_or(false);
+    scoped_window_listener(ev::focusin, move |e| {
+        // Closing, the viewer gives the focus back before this listener goes.
+        let Some(el) = root.try_get_untracked().flatten().filter(|_| open()) else {
+            return;
+        };
+        let elsewhere = e
+            .target()
+            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+            .is_none_or(|t| !el.contains(Some(&t)) && t.closest(OVER_VIEWER).ok().flatten().is_none());
+        if elsewhere {
+            // Apart from this event: it comes of the focus moving.
+            queue_microtask(move || {
+                if open() && el.is_connected() {
+                    crate::modal::take_focus(&el);
+                }
+            });
         }
     });
     scoped_window_listener(ev::resize, move |_| measure());
@@ -197,19 +351,21 @@ pub(crate) fn Viewer() -> impl IntoView {
 
     // Over the whole window, not on the viewer: a clicked arrow or zoom button that disappears or is
     // switched off at an end takes the focus with it, and the keys must still work. The zoom slider
-    // keeps its own arrows.
+    // keeps its own arrows; a field of a dialog over the viewer, all its keys.
     scoped_window_listener(ev::keydown, move |e| {
-        if e.ctrl_key() || e.meta_key() || e.alt_key() || e.default_prevented() {
+        if e.ctrl_key() || e.meta_key() || e.alt_key() || e.default_prevented() || crate::modal::holds_focus() {
             return;
         }
-        let in_field = e
+        let target = e
             .target()
-            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
-            .is_some_and(|el| {
-                matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA")
-                    || el.closest("[contenteditable]").ok().flatten().is_some()
-            });
-        if in_field {
+            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok());
+        let slider = target.as_ref().is_some_and(|t| t.class_list().contains("viewer-zoom"));
+        let arrow = matches!(e.key().as_str(), "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown");
+        let in_field = target.is_some_and(|el| {
+            matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA")
+                || el.closest("[contenteditable]").ok().flatten().is_some()
+        });
+        if (in_field && !slider) || (slider && arrow) {
             return;
         }
         match e.key().as_str() {

@@ -168,7 +168,10 @@ fn FileRow(row: Row) -> impl IntoView {
     let sub = format!("{} · {author} · {}", human_size(file.size), time::short_date(ts));
     view! {
         <div class="files-row">
-            <button class="files-open" title=if image { tr().open_btn } else { tr().download } on:click=open>
+            // The press on a picture keeps the focus and caret where they are (in the search): the viewer
+            // gives them back. Another file is only downloaded, and the field it was in gives up the focus.
+            <button class="files-open" title=if image { tr().open_btn } else { tr().download }
+                on:mousedown=move |e: leptos::ev::MouseEvent| if image { e.prevent_default() } on:click=open>
                 {icon}
                 <span class="dm-body">
                     <span class="dm-name">{file.name.clone()}</span>

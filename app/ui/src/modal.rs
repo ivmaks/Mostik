@@ -30,6 +30,15 @@ fn top_holder() -> Option<HtmlElement> {
     all.item(last)?.dyn_into().ok()
 }
 
+/// Puts the focus on `el`, and the caret out of the field it was in: with it left there, what is typed goes
+/// there whatever has the focus.
+pub fn take_focus(el: &HtmlElement) {
+    if let Ok(Some(selection)) = window().get_selection() {
+        let _ = selection.remove_all_ranges();
+    }
+    let _ = el.focus();
+}
+
 /// Whether a dialog holds the focus (see [`Modal`]): no key is for what is under it.
 pub fn holds_focus() -> bool {
     top_holder().is_some()
@@ -50,11 +59,7 @@ fn hold_focus(panel: NodeRef<html::Div>, pressed: Arc<AtomicBool>) {
     }
     Effect::new(move |_| {
         if let Some(el) = panel.get() {
-            // The caret too: with it left in a field, what is typed goes there whatever has the focus.
-            if let Ok(Some(selection)) = window().get_selection() {
-                let _ = selection.remove_all_ranges();
-            }
-            let _ = el.focus();
+            take_focus(&el);
         }
     });
     scoped_window_listener(ev::focusin, move |e| {
@@ -70,12 +75,7 @@ fn hold_focus(panel: NodeRef<html::Div>, pressed: Arc<AtomicBool>) {
         let inside = |t: &Element| mine.contains(Some(t)) || t.closest(".ring-modal").ok().flatten().is_some();
         if !target.is_some_and(|t| inside(&t)) {
             // Apart from this event: it comes of the focus moving.
-            queue_microtask(move || {
-                if let Ok(Some(selection)) = window().get_selection() {
-                    let _ = selection.remove_all_ranges();
-                }
-                let _ = el.focus();
-            });
+            queue_microtask(move || take_focus(&el));
         }
     });
     // Esc is for nothing under it, whatever listens there.
