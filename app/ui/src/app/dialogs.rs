@@ -1230,7 +1230,8 @@ pub(super) fn FolderDialog(edit: FolderEdit) -> impl IntoView {
                         None => view! { <Icon icon=I::Smile size=18/> }.into_any(),
                     }}
                 </button>
-                <input class="text-input bare" node_ref=field maxlength="80" placeholder=tr().section_name_ph
+                // Telemost refuses a longer name: 400 "invalid bucket_value format".
+                <input class="text-input bare" node_ref=field maxlength="18" placeholder=tr().section_name_ph
                     prop:value=move || name.get()
                     on:input=move |e| name.set(event_target_value(&e))
                     on:keydown=move |e: ev::KeyboardEvent| {
