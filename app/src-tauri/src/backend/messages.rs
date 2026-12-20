@@ -1,6 +1,7 @@
 //! History pages and what is done to messages: sending, editing, deleting, reactions, read
 //! markers, pins and forwarding.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use mostik_ipc::cmd::{
 use mostik_ipc::{Audience, HistoryPage, Reacted, Seen, Sent, SentText, Unsent};
 use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::id_pattern;
+use mostik_yandex::web::WebClient;
 use mostik_yandex::wire::{self, HistoryRequest, request_id};
 use mostik_yandex::xiva_client::XivaError;
 use serde_json::{Value, json};
@@ -34,7 +36,7 @@ pub(super) const HISTORY_TIMEOUT_S: u64 = 12;
 
 /// History page: the latest messages before `before` (exclusive), or with `after` the first ones
 /// after it. The page comes back at once; directory profiles of its new authors follow as
-/// [`LiveEvent::Users`].
+/// [`LiveEvent::Users`], those of a spare page come with it.
 #[tauri::command]
 pub async fn history(
     app: AppHandle,
@@ -47,7 +49,12 @@ pub async fn history(
         after,
         thread,
         limit,
+        spare,
     } = args;
+    // What can wait waits while Telemost wants fewer requests, whoever it refused.
+    if spare && let Some(left) = WebClient::throttled() {
+        return Err(held_back(left));
+    }
     let session = state.session.current();
     let live = live(&state).await?;
     let target = target_chat(&chat_id, thread)?;
@@ -60,7 +67,11 @@ pub async fn history(
     // A smaller page when asked, never a larger one.
     let limit = limit.map_or(page, |l| l.clamp(1, page));
     let started = std::time::Instant::now();
-    let (live, body) = history_page(&state, live, &target, limit, span).await?;
+    let (live, body) = if spare {
+        spare_page(&state, live, &target, limit, span, session).await?
+    } else {
+        history_page(&state, live, &target, limit, span).await?
+    };
     if thread.is_some() {
         check_thread_page(&body, &target)?;
     }
@@ -83,28 +94,37 @@ pub async fn history(
         data.messages.retain(|m| m.thread_parent == thread);
     }
     let mut users = data.users;
-    users.extend(unnamed_mentions(&data.messages, &users));
+    if spare {
+        authors_only(&mut users, &data.messages);
+    } else {
+        users.extend(unnamed_mentions(&data.messages, &users));
+    }
+    let mut unknown = Vec::new();
     if let Ok(mut sh) = live.shared.lock() {
         if span == Span::Before(None) && thread.is_none() {
             for (chat, at) in data.last {
                 sh.advance_last(chat, at);
             }
         }
-        // Someone already known by name needs no directory request; a stand-in name is not known.
-        users.retain(|u| !sh.names.contains_key(&u.id.0));
-        // Recorded right away, so the next page does not ask the directory for the same people.
-        sh.learn_names(&users);
+        unknown = page_people(&mut users, &sh.names);
+        // Recorded right away, so the next page does not ask the directory for the same people. Not
+        // from a spare page: the UI may not take it, and the people would come with no page after.
+        if !spare {
+            sh.learn_names(&unknown);
+        }
     }
     eprintln!(
         "history {}: {} of {limit} records, {} messages, {} new authors, {} ms",
         id_pattern(&chat_id),
         raw,
         data.messages.len(),
-        users.len(),
+        unknown.len(),
         started.elapsed().as_millis()
     );
-    if !users.is_empty() {
-        let mut profiles = users.clone();
+    if spare {
+        fill_spare(&state, &live, session, &unknown, &mut users).await;
+    } else if !unknown.is_empty() {
+        let mut profiles = unknown;
         let live = live.clone();
         tauri::async_runtime::spawn(async move {
             fill_profiles(&live.web, &mut profiles).await;
@@ -113,9 +133,13 @@ pub async fn history(
             emit_live(&app, sh.connection, LiveEvent::Users { users: profiles });
         });
     }
-    prefetch_previews(live.clone(), &data.messages);
-    note_files(&state, &live.me, &data.messages);
-    note_calls(&state, session, &live.me, &data.messages, false);
+    // Only the authors of a spare page are looked at: its messages are not shown, their previews and
+    // files are of no use.
+    if !spare {
+        prefetch_previews(live.clone(), &data.messages);
+        note_files(&state, &live, &data.messages);
+        note_calls(&state, session, &live.me, &data.messages, false);
+    }
     let peer_seen = match thread {
         None => data.chats.first().map_or(0, |c| c.peer_seen_ts),
         Some(_) => 0,
@@ -130,6 +154,87 @@ pub async fn history(
         peer_seen,
         replies,
     })
+}
+
+/// Of the people of a spare page, only who wrote its `messages`: the others are left to the pages
+/// that show them, with their directory records.
+fn authors_only(users: &mut Vec<mostik_core::User>, messages: &[Message]) {
+    users.retain(|u| messages.iter().any(|m| m.author == u.id));
+}
+
+/// The error of a spare page not asked for: Telemost wants fewer requests for `left` yet.
+fn held_back(left: Duration) -> String {
+    format!("{}{}", cmd::HELD_BACK, left.as_secs().max(1))
+}
+
+/// A spare page ([`HistoryArgs::spare`]): asked once over connection `live`, sent only while Telemost
+/// wants no fewer requests and session `session` goes on. Not asked again after a failure, nor over
+/// another connection: a request it would cost goes beyond what the UI counted.
+async fn spare_page(
+    state: &AppState,
+    live: Arc<Live>,
+    target: &str,
+    limit: u32,
+    span: Span,
+    session: u64,
+) -> Result<(Arc<Live>, Value), String> {
+    let goes = || WebClient::throttled().is_none() && state.session.is_current(session);
+    let body = match live
+        .xiva
+        .call_while("history", &span.request(target, limit), HISTORY_TIMEOUT_S, goes)
+        .await
+    {
+        Ok(body) => body,
+        Err(XivaError::Withdrawn) => {
+            return Err(WebClient::throttled().map_or_else(|| cmd::CONNECTION_CLOSED.to_owned(), held_back));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if !state.session.is_current(session) {
+        return Err(cmd::CONNECTION_CLOSED.to_owned());
+    }
+    if body.get("Chats").is_none() {
+        return Err(not_returned("the history", &body));
+    }
+    Ok((live, body))
+}
+
+/// The people of a page, `users`, as the UI gets them, and those of them to ask the directory
+/// about: the ones not known by name (`names`). The UI gets them all, known or not: it may not have
+/// taken an earlier page with them. Not a stand-in for someone known by name: it says nothing new.
+fn page_people(users: &mut Vec<mostik_core::User>, names: &BTreeMap<String, String>) -> Vec<mostik_core::User> {
+    let unknown = users.iter().filter(|u| !names.contains_key(&u.id.0)).cloned().collect();
+    users.retain(|u| u.has_name() || !names.contains_key(&u.id.0));
+    unknown
+}
+
+/// The directory records of `unknown`, the authors of a spare page not known by name, asked for once
+/// with the page itself, while Telemost wants no fewer requests and session `session` goes on: at
+/// most one request, not repeated, and only with the token the connection has. They fill in
+/// `users`, the people the page brings; the names are not recorded (see [`history`]).
+async fn fill_spare(
+    state: &AppState,
+    live: &Live,
+    session: u64,
+    unknown: &[mostik_core::User],
+    users: &mut [mostik_core::User],
+) {
+    if unknown.is_empty() || WebClient::throttled().is_some() || !state.session.is_current(session) {
+        return;
+    }
+    let guids: Vec<&str> = unknown
+        .iter()
+        .take(convert::PROFILES_PER_REQUEST)
+        .map(|u| u.id.0.as_str())
+        .collect();
+    let mut web = live.web.clone_light();
+    match web.rpc_unrepeated("get_users_data", json!({ "guids": guids })).await {
+        Ok(v) if state.session.is_current(session) => {
+            super::apply_profiles(users, &convert::profiles(&v));
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("spare page profiles: {e}"),
+    }
 }
 
 /// Whether `body` is a page of thread `target`: only then do its records say which replies there
@@ -625,6 +730,50 @@ pub async fn forward_message(
 
 #[cfg(test)]
 mod tests {
+
+    /// A spare page not asked for says for how long, a second at least, as the UI reads it.
+    #[test]
+    fn a_spare_page_held_back_says_for_how_long() {
+        assert_eq!(held_back(Duration::from_secs(7)), format!("{}7", cmd::HELD_BACK));
+        assert_eq!(held_back(Duration::from_millis(300)), format!("{}1", cmd::HELD_BACK));
+    }
+
+    /// A spare page looks only for the authors of its messages: not for those who reacted, read or
+    /// were mentioned.
+    /// A page brings the UI all its people, also those the backend knows by name from an earlier page
+    /// the UI may not have taken; the directory is asked only about the others.
+    #[test]
+    fn a_page_brings_its_people_known_or_not() {
+        let user = |id: &str, name: &str| mostik_core::User::named(mostik_core::UserId(id.into()), name);
+        let ids = |users: &[mostik_core::User]| users.iter().map(|u| u.id.0.clone()).collect::<Vec<_>>();
+        let mut names = BTreeMap::new();
+        let mut first = vec![user("anna", "Анна Петрова")];
+        let ask = page_people(&mut first, &names);
+        assert_eq!(
+            (ids(&first), ids(&ask)),
+            (vec!["anna".to_owned()], vec!["anna".to_owned()])
+        );
+        // The first page brought Anna, recorded by name; the UI did not take it (a reply came meanwhile).
+        for u in &ask {
+            names.insert(u.id.0.clone(), u.display_name.clone());
+        }
+        // The next one brings her again, with Boris, and a stand-in for Anna mentioned somewhere.
+        let mut second = vec![user("anna", "Анна Петрова"), user("boris", "Борис"), user("anna", "")];
+        let ask = page_people(&mut second, &names);
+        assert_eq!(ids(&second), ["anna", "boris"]);
+        assert_eq!(second[0].display_name, "Анна Петрова");
+        assert_eq!(ids(&ask), ["boris"]);
+    }
+
+    #[test]
+    fn a_spare_page_looks_for_its_authors_only() {
+        let user = |id: &str| mostik_core::User::named(mostik_core::UserId(id.into()), id);
+        let mut users = vec![user("anna"), user("reader"), user("boris")];
+        let reply = |author: &str| crate::backend::notify::tests::msg("c", 10, author);
+        authors_only(&mut users, &[reply("anna"), reply("boris")]);
+        let ids: Vec<&str> = users.iter().map(|u| u.id.0.as_str()).collect();
+        assert_eq!(ids, ["anna", "boris"]);
+    }
 
     #[test]
     fn a_history_answer_with_errors_is_no_page() {

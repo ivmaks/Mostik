@@ -16,6 +16,12 @@ use crate::i18n::tr;
 use super::snapshot::{remove, upsert};
 use super::{failed, now_mcs};
 
+thread_local! {
+    /// The invitations to a call being sent now, by their id in the queue: the call ending leaves
+    /// them to say how they went.
+    static STARTED: std::cell::RefCell<HashSet<String>> = Default::default();
+}
+
 /// People picked from `@` suggestions or named in an edited message, by the name the text shows:
 /// sending turns `@Name` into their `@<guid>` even when the name is not unique. Each text has its
 /// own: another person of the same name may be in the draft of another chat.
@@ -36,7 +42,7 @@ fn mention_targets(s: &Snapshot, picked: &Picks) -> Vec<(String, String)> {
 }
 
 /// Text to send: `@Name` mentions become `@<guid>`, the way Telemost writes them.
-fn with_mention_ids(c: Ctx, text: &str, picked: &Picks) -> String {
+pub(super) fn with_mention_ids(c: Ctx, text: &str, picked: &Picks) -> String {
     if !text.contains('@') {
         return text.to_owned();
     }
@@ -166,6 +172,10 @@ pub struct Outgoing {
     /// Whom its `@Name` mentions are of.
     #[serde(default, skip_serializing_if = "Picks::is_empty")]
     picked: Picks,
+    /// An invitation to a call ("Invite" in the call window): it goes only while that call and
+    /// session last, and is never kept across restarts.
+    #[serde(skip)]
+    invite: Option<super::calls::InviteTag>,
 }
 
 /// A file of an [`Outgoing`] message.
@@ -227,8 +237,57 @@ pub fn send(c: Ctx, chat: ChatId, text: String, thread: Option<Timestamp>, draft
         ts: super::now_mcs(),
         options: draft.options,
         picked: draft.picked,
+        invite: None,
     };
     start_send(c, out);
+}
+
+/// Sends the invitation `text` to `chat` through the queue of its field, as if typed there and
+/// sent: shown at once, confirmed by its echo. One that fails leaves the queue and is said with the
+/// others of its "Invite" (see `fail_text`): it is not retried. It goes as it is, one message, with no `@Name` read in it; the caller checks its length. The files
+/// waiting in that field stay there, and the chat, if open, stays where it is read.
+pub(super) fn send_invitation(c: Ctx, chat: ChatId, text: String, tag: super::calls::InviteTag) {
+    let id = format!("up-{:x}", super::random_u64());
+    start_send(c, invitation(id, super::now_mcs(), chat, text, tag));
+}
+
+/// The queue's record of an invitation: its one part ready as it is.
+fn invitation(id: String, ts: Timestamp, chat: ChatId, text: String, tag: super::calls::InviteTag) -> Outgoing {
+    Outgoing {
+        id,
+        text_part: Some(0),
+        parts: VecDeque::from([text.clone()]),
+        chat,
+        thread: None,
+        text,
+        files: vec![],
+        reply: None,
+        failed: None,
+        attempts: 1,
+        ts,
+        options: bridge::SendOptions::default(),
+        picked: Picks::new(),
+        invite: Some(tag),
+    }
+}
+
+/// Takes out of the queue the invitations that have not begun to go: their call is over. One being
+/// sent stays, to say whether it went.
+pub(super) fn drop_invitations(c: Ctx) {
+    let unstarted = |m: &Outgoing| m.invite.is_some() && !STARTED.with_borrow(|s| s.contains(&m.id));
+    let dropped: Vec<_> = c.outbox.with_untracked(|o| {
+        o.iter()
+            .filter(|m| unstarted(m))
+            .filter_map(|m| m.invite.clone())
+            .collect()
+    });
+    if dropped.is_empty() {
+        return;
+    }
+    c.outbox.update(|o| o.retain(|m| !unstarted(m)));
+    for tag in &dropped {
+        super::calls::invite_done(tag);
+    }
 }
 
 /// Show each text immediately. Only one worker sends text in each chat or thread.
@@ -267,18 +326,36 @@ fn start_send(c: Ctx, mut out: Outgoing) {
     };
     spawn_local(async move {
         while let Some((out, send)) = c.outbox.with_untracked(|o| next_text(o, &key)) {
-            let payload = send.payload(0);
-            let result = send_text(c, &out, send).await;
-            // An echo may already have confirmed this part while we waited.
-            if !c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(&key, &payload))) {
+            // An invitation to a call over, or from another session, is not sent.
+            if let Some(tag) = &out.invite
+                && !super::calls::invite_current(c, tag)
+            {
+                leptos::logging::log!("an invitation to a call that is over is not sent");
+                c.outbox.update(|o| o.retain(|m| m.id != out.id));
+                super::calls::invite_done(tag);
                 continue;
             }
-            match result {
-                Ok(message) => {
-                    acknowledge(c, &key, &payload);
-                    upsert(c, message, None);
+            let payload = send.payload(0);
+            if out.invite.is_some() {
+                STARTED.with_borrow_mut(|s| s.insert(out.id.clone()));
+            }
+            let result = send_text(c, &out, send).await;
+            if out.invite.is_some() {
+                STARTED.with_borrow_mut(|s| s.remove(&out.id));
+            }
+            // An echo may already have confirmed this part while we waited.
+            if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(&key, &payload))) {
+                match result {
+                    Ok(message) => {
+                        acknowledge(c, &key, &payload);
+                        upsert(c, message, None);
+                    }
+                    Err(why) => fail_text(c, &key, &out, why),
                 }
-                Err(why) => fail_text(c, &key, &out, why),
+            }
+            // After its failure is said: the last one of its "Invite" forgets them all.
+            if let Some(tag) = &out.invite {
+                super::calls::invite_done(tag);
             }
         }
         c.sending.update(|busy| {
@@ -288,6 +365,13 @@ fn start_send(c: Ctx, mut out: Outgoing) {
 }
 
 fn fail_text(c: Ctx, key: &DraftKey, out: &Outgoing, why: String) {
+    // An invitation that could not go is said with the others of its "Invite" and leaves the queue:
+    // neither the field nor a row keeps it to retry, as its call may be over by then. To invite
+    // again is "Invite" again.
+    if let Some(tag) = &out.invite {
+        c.outbox.update(|o| o.retain(|m| m.id != out.id));
+        return super::calls::invite_failed(c, tag, super::in_own_words(&why));
+    }
     if out.can_restore(&drafts::get(c, key), has_attachments(c, &out.chat, out.thread)) {
         let Some(pending) = c.outbox.try_update(|o| take_pending(o, &out.id)).flatten() else {
             return;
@@ -317,8 +401,8 @@ fn escaped_text(c: Ctx, text: &str) -> String {
     super::plugins::escaped(text, |name| super::plugins::is_command(c, name))
 }
 
-/// The first of the command answer and the author's echo confirms a part. A late echo
-/// after a timeout may also confirm an unchanged retry in the composer.
+/// The first of the command answer and the author's echo confirms a part. A late echo after a
+/// timeout may also confirm an unchanged retry in the composer.
 pub(super) fn acknowledge(c: Ctx, key: &DraftKey, payload: &str) {
     if c.outbox.with_untracked(|o| o.iter().any(|m| m.matches(key, payload))) {
         let upload_id = c
@@ -493,13 +577,15 @@ impl Outgoing {
             reply: self.reply,
             caret: None,
             picked: self.picked,
+            schedule_retry: None,
+            schedule_at: None,
         }
     }
 
     pub fn saved_texts(outbox: &[Self]) -> Vec<Self> {
         outbox
             .iter()
-            .filter(|m| m.text_part.is_some() && m.files.is_empty())
+            .filter(|m| m.text_part.is_some() && m.files.is_empty() && m.invite.is_none())
             .cloned()
             .collect()
     }
@@ -538,6 +624,32 @@ impl Outgoing {
     }
 }
 
+/// The messages of `outbox` the user sends from this window to the feed of `chat`, or to its thread
+/// `thread`: their ids, and whether each has failed. Not invitations to a call, which go in the
+/// background.
+///
+/// With them, the last message the user sent there outside it, `aside` ([`Ctx::sent_aside`]).
+pub fn on_their_way(
+    outbox: &[Outgoing],
+    aside: Option<&Aside>,
+    chat: &ChatId,
+    thread: Option<Timestamp>,
+) -> Vec<(String, bool)> {
+    let aside = aside
+        .filter(|(to, of, _)| to == chat && *of == thread)
+        .map(|(_, _, n)| (format!("aside-{n}"), false));
+    outbox
+        .iter()
+        .filter(|m| m.chat == *chat && m.thread == thread && m.invite.is_none())
+        .map(|m| (m.id.clone(), m.failed.is_some()))
+        .chain(aside)
+        .collect()
+}
+
+/// A message the user sends from this window outside the queue ([`Ctx::outbox`]): to a chat, or to its thread
+/// with `Some`, by its number among them.
+pub type Aside = (ChatId, Option<Timestamp>, u64);
+
 /// A second press cannot start another attempt while one is already running.
 fn take_failed(outbox: &mut Vec<Outgoing>, id: &str) -> Option<Outgoing> {
     let i = outbox.iter().position(|m| m.id == id && m.failed.is_some())?;
@@ -546,6 +658,7 @@ fn take_failed(outbox: &mut Vec<Outgoing>, id: &str) -> Option<Outgoing> {
 
 pub fn retry_upload(c: Ctx, id: &str) {
     if let Some(mut out) = c.outbox.try_update(|o| take_failed(o, id)).flatten() {
+        show_latest_for(c, &out.chat, out.thread);
         out.failed = None;
         out.attempts += 1;
         for f in &mut out.files {
@@ -1024,7 +1137,7 @@ pub fn mark_unread(c: Ctx, m: &Message) {
     });
 }
 
-/// "Mark unread" number `op` from message `m`: its chat is unread from it on ([`unread_from`]) and
+/// "Mark unread" number `op` from message `m`: its chat is unread from it on ([`apply::unread_from`]) and
 /// kept so, with what it was before.
 pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Message, op: u64) {
     let Some(ch) = s.chat(&m.chat_id) else {
@@ -1042,7 +1155,7 @@ pub(super) fn mark_unread_in(s: &mut Snapshot, kept: &mut KeptUnread, m: &Messag
         latest,
     };
     kept.entry(m.chat_id.clone()).or_default().push(mark);
-    unread_from(s, m);
+    apply::unread_from(s, m);
 }
 
 /// The numbers of the loaded feed messages of chat `chat`.
@@ -1083,13 +1196,13 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
     if marks.is_empty() {
         kept.remove(chat);
     }
-    // What came after it, as `add_new` counted it.
+    // What came after it, as `apply::add_message` counted it.
     let came = s
         .messages
         .iter()
         .filter(|m| &m.chat_id == chat && m.thread_parent.is_none() && m.seq_no > mark.latest)
         .filter(|m| m.author != s.me && !m.is_ringing() && !deleted.contains(&m.seq_no));
-    let (came, mentions, personal) = unread_counts(s, came);
+    let (came, mentions, personal) = apply::unread_counts(s, came);
     let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == chat) else {
         return false;
     };
@@ -1103,48 +1216,6 @@ pub(super) fn unread_refused(s: &mut Snapshot, kept: &mut KeptUnread, chat: &Cha
     (ch.seen_seq, ch.seen_ts) = (mark.seen_seq, mark.seen_ts);
     ch.uncounted = mark.uncounted;
     true
-}
-
-/// Messages, mentions and personal mentions covered by a change of the read position.
-fn unread_counts<'a>(s: &Snapshot, messages: impl Iterator<Item = &'a Message>) -> (u32, u32, BTreeSet<Timestamp>) {
-    let mut unread = 0;
-    let mut mentions = 0;
-    let mut personal = BTreeSet::new();
-    for m in messages {
-        unread += 1;
-        if m.author != s.me && !m.is_ringing() {
-            if m.personal_mention
-                || s.chat(&m.chat_id)
-                    .is_some_and(|ch| ch.personal_mentions.contains(&m.ts))
-            {
-                personal.insert(m.ts);
-            } else if s.mentions_me(&m.text) {
-                mentions += 1;
-            }
-        }
-    }
-    (unread, mentions, personal)
-}
-
-/// The chat of message `m` unread from it on: its read position just before it, as Telemost's
-/// goes, and every loaded message from it on counted.
-pub(super) fn unread_from(s: &mut Snapshot, m: &Message) {
-    let unread = s
-        .messages
-        .iter()
-        .filter(|x| x.chat_id == m.chat_id && x.thread_parent.is_none() && x.ts >= m.ts);
-    let (unread, mentions, personal) = unread_counts(s, unread);
-    if let Some(ch) = s.chats.iter_mut().find(|ch| ch.id == m.chat_id) {
-        ch.unread = unread.max(1);
-        ch.personal_mentions.retain(|ts| *ts >= m.ts);
-        ch.personal_mentions.extend(personal);
-        ch.mentions = mentions.saturating_add(ch.personal_mentions.len() as u32);
-        if m.seq_no > 0 {
-            (ch.seen_seq, ch.seen_ts) = (Some(m.seq_no - 1), m.ts.saturating_sub(1));
-        }
-        // Every message from it on is counted now.
-        ch.uncounted.clear();
-    }
 }
 
 /// Pins a message in the chat or unpins it (`pin = false`).
@@ -1169,8 +1240,15 @@ pub(super) fn set_pinned(c: Ctx, chat: &ChatId, ts: Option<Timestamp>) {
     });
 }
 
-/// Forwards a message to another chat with a comment, its mentions by id as in any message.
-pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(), String> {
+/// Forwards a message to another chat with a comment, its mentions by id as in any message. Into the chat on
+/// screen it goes as one sent from the field: the feed goes to the bottom now, as it begins to go, and the
+/// answer only adds the message, wherever the user has gone meanwhile.
+pub fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> impl Future<Output = Result<(), String>> {
+    sent_aside(c, &to, None);
+    forward_message(c, m, to, text)
+}
+
+async fn forward_message(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(), String> {
     let text = with_mention_ids(c, &text, &Picks::new());
     let me = c.snap.with_untracked(|s| s.me.clone());
     let author_name = c
@@ -1222,6 +1300,32 @@ pub async fn forward(c: Ctx, m: Message, to: ChatId, text: String) -> Result<(),
     Ok(())
 }
 
+/// The user sends a message from this window outside the queue, as it begins to go: one forwarded, or one an
+/// agent wrote, sent from its dialog. To the feed of chat `chat`, or to its thread `thread`, on screen, it goes
+/// as one sent from the field: that shows its latest messages and goes to the bottom. Not one an agent sends
+/// by itself.
+pub fn sent_aside(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) {
+    if show_latest_for(c, chat, thread) {
+        c.sent_aside.update(|last| {
+            let n = last.as_ref().map_or(1, |(.., n)| n + 1);
+            *last = Some((chat.clone(), thread, n));
+        });
+    }
+}
+
+/// A message is sent from elsewhere than the field to the feed of chat `chat`, or to its thread `thread`:
+/// if that is on screen, it shows its latest messages and gives up a jump on its way, for the message to
+/// be seen at the bottom, as [`send`] does. Not one hidden, under a page of the Home view or another tab:
+/// the user is not there to see it, and what they have open there stays. Returns whether it is on screen.
+fn show_latest_for(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool {
+    let shown = super::chats::front(c).shows(chat, thread);
+    if shown {
+        super::dates::to_recent_for(c, chat, thread);
+        super::threads::to_latest_for(c, chat, thread);
+    }
+    shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::session::gone_at_startup;
@@ -1247,6 +1351,140 @@ mod tests {
         // Deleted meanwhile: nothing newer to go by.
         c.snap.update(|s| s.messages.clear());
         assert!(base.renewed(c).unchanged("Y"));
+    }
+
+    /// "Retry" on a message that was not sent shows the latest messages of its feed or thread only where that
+    /// is on screen, giving up a jump on its way there: not a feed under "Drafts & sent", whose jump goes on.
+    /// A thread on screen beside that page shows its latest replies.
+    #[test]
+    fn a_retry_shows_the_latest_only_where_it_is_on_screen() {
+        use super::super::dates::{begin, going};
+        use super::super::thread_pages::{Stretch, ThreadPages};
+        let c = crate::ops::test_ctx();
+        let a = ChatId("a".into());
+        c.current.set(a.clone());
+        // A text of the feed and of each thread being sent already: a retry only joins its queue, and no task
+        // starts here.
+        c.sending.update(|busy| {
+            busy.extend([None, Some(5), Some(6)].map(|thread| DraftKey::field(a.clone(), thread)));
+        });
+        let failed = |id: &str, thread| Outgoing {
+            id: id.into(),
+            chat: a.clone(),
+            thread,
+            failed: Some("offline".into()),
+            ..outgoing()
+        };
+        c.view.set(crate::app::ViewMode::Drafts);
+        c.outbox.set(vec![failed("feed", None)]);
+        let token = begin(c);
+        retry_upload(c, "feed");
+        assert!(going(token));
+        assert_eq!(
+            on_their_way(&c.outbox.get_untracked(), None, &a, None),
+            [("feed".to_owned(), false)]
+        );
+        c.view.set(crate::app::ViewMode::Home);
+        c.outbox.set(vec![failed("again", None)]);
+        retry_upload(c, "again");
+        assert!(!going(token));
+        // A thread beside "Drafts & sent", on an older stretch of its replies.
+        c.view.set(crate::app::ViewMode::Drafts);
+        c.panes.set(vec![crate::app::Pane::Thread(5)]);
+        let mut pages = ThreadPages::default();
+        pages.join(Stretch { from: 10, to: 20 });
+        pages.join(Stretch { from: 40, to: 50 });
+        pages.show(Some(15));
+        let older = |thread: Timestamp| {
+            c.thread_pages.update(|all| {
+                all.insert((a.clone(), thread), pages.clone());
+            })
+        };
+        let at_latest = |thread: Timestamp| {
+            c.thread_pages
+                .with_untracked(|all| all[&(a.clone(), thread)].at_latest())
+        };
+        older(5);
+        older(6);
+        c.outbox
+            .set(vec![failed("other thread", Some(6)), failed("reply", Some(5))]);
+        retry_upload(c, "other thread");
+        assert!(!at_latest(6));
+        retry_upload(c, "reply");
+        assert!(at_latest(5));
+    }
+
+    /// A message forwarded to the feed on screen takes it to the bottom as it begins to go, before the answer:
+    /// a jump on its way there is given up. One forwarded to another chat, or under "Drafts & sent", does not.
+    #[test]
+    fn a_forward_takes_the_feed_down_before_its_answer() {
+        use super::super::dates::{begin, going};
+        let c = crate::ops::test_ctx();
+        let (a, b) = (ChatId("a".into()), ChatId("b".into()));
+        c.current.set(a.clone());
+        let m = mostik_core::mock::demo(0).messages.remove(0);
+        let token = begin(c);
+        let _elsewhere = forward(c, m.clone(), b.clone(), String::new());
+        assert_eq!(c.sent_aside.get_untracked(), None);
+        assert!(going(token));
+        // Not polled: no answer yet.
+        let _here = forward(c, m.clone(), a.clone(), String::new());
+        assert_eq!(c.sent_aside.get_untracked(), Some((a.clone(), None, 1)));
+        assert!(!going(token));
+        c.view.set(crate::app::ViewMode::Drafts);
+        let _hidden = forward(c, m, a.clone(), String::new());
+        assert_eq!(c.sent_aside.get_untracked(), Some((a.clone(), None, 1)));
+    }
+
+    /// A message sent from an agent's dialog to the thread on screen takes it to the bottom; to a thread not on
+    /// screen, or to another chat, it does not. Each one is one more where it goes.
+    #[test]
+    fn a_message_sent_aside_is_one_more_where_it_goes() {
+        use crate::app::just_sent;
+        let c = crate::ops::test_ctx();
+        let (a, b) = (ChatId("a".into()), ChatId("b".into()));
+        c.current.set(a.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(5)]);
+        let thread = |aside: Option<&Aside>| (Some((a.clone(), 5)), on_their_way(&[], aside, &a, Some(5)));
+        let feed = |aside: Option<&Aside>| (a.clone(), on_their_way(&[], aside, &a, None));
+        sent_aside(c, &a, Some(6));
+        sent_aside(c, &b, None);
+        assert_eq!(c.sent_aside.get_untracked(), None);
+        sent_aside(c, &a, Some(5));
+        let first = c.sent_aside.get_untracked();
+        assert_eq!(first, Some((a.clone(), Some(5), 1)));
+        assert!(just_sent(&thread(None), &thread(first.as_ref())));
+        assert!(!just_sent(&feed(None), &feed(first.as_ref())));
+        // The next one to the same thread is one more again.
+        sent_aside(c, &a, Some(5));
+        let second = c.sent_aside.get_untracked();
+        assert!(just_sent(&thread(first.as_ref()), &thread(second.as_ref())));
+        sent_aside(c, &a, None);
+        let third = c.sent_aside.get_untracked();
+        assert!(just_sent(&feed(second.as_ref()), &feed(third.as_ref())));
+        assert!(!just_sent(&thread(second.as_ref()), &thread(third.as_ref())));
+        // And so is the next one to the same feed.
+        sent_aside(c, &a, None);
+        assert!(just_sent(
+            &feed(third.as_ref()),
+            &feed(c.sent_aside.get_untracked().as_ref())
+        ));
+    }
+
+    /// A message sent to the feed open gives up a jump on its way there, to a date or a message, which
+    /// would take the feed back up; not one in another chat's feed, nor for a reply in a thread.
+    #[test]
+    fn a_message_sent_gives_up_a_jump_on_its_way() {
+        use super::super::dates::{begin, going, to_recent_for};
+        let c = crate::ops::test_ctx();
+        let (a, b) = (ChatId("a".into()), ChatId("b".into()));
+        c.current.set(a.clone());
+        let token = begin(c);
+        to_recent_for(c, &b, None);
+        to_recent_for(c, &a, Some(5));
+        assert!(going(token));
+        to_recent_for(c, &a, None);
+        assert!(!going(token));
     }
 
     /// "Mark unread" keeps the chat unread whatever read marker of the user's comes (a late one of
@@ -1295,7 +1533,7 @@ mod tests {
         // first one left it, kept unread by it, with 13 counted.
         mark_unread_in(&mut s, &mut kept, &message(1200, 12), 2);
         assert_eq!(state(&s), Some((1, Some(11))));
-        assert!(crate::ops::snapshot::add_new(&mut s, &message(1300, 13), false, None));
+        assert!(apply::add_new(&mut s, &message(1300, 13), false, None));
         assert!(unread_refused(&mut s, &mut kept, &general, 2, &[]));
         assert_eq!((state(&s), ops(&kept)), (Some((3, Some(10))), Some(vec![1])));
         assert!(!own_seen(&mut s, &kept, &general, 13, 1300, &[]));
@@ -1339,7 +1577,153 @@ mod tests {
             ts: 1,
             options: bridge::SendOptions::default(),
             picked: Picks::new(),
+            invite: None,
         }
+    }
+
+    /// An invitation to a call goes as it is, in one part: a link with `@Name` in it is not made a
+    /// mention. It leaves the queue with its call and is never kept for after a restart; the other
+    /// messages stay and are kept.
+    #[test]
+    fn an_invitation_goes_as_it_is_and_leaves_with_its_call() {
+        let c = crate::ops::test_ctx();
+        let tag = super::super::calls::InviteTag {
+            call: 1,
+            era: 0,
+            me: UserId("me".into()),
+            to: UserId("ivan".into()),
+            name: "Ivan".into(),
+            batch: 1,
+        };
+        let text = "Join the call: https://telemost.yandex.ru/j/1?ref=@Ivan".to_owned();
+        let mut invite = invitation("inv".into(), 2, ChatId("me_ivan".into()), text.clone(), tag);
+        invite.prepare_parts(
+            |t| t.replace("@Ivan", "@<guid>"),
+            || mostik_core::mock::demo(0).mention_names(),
+        );
+        assert_eq!(invite.parts, [text]);
+        let plain = Outgoing {
+            text_part: Some(0),
+            ..outgoing()
+        };
+        c.outbox.set(vec![invite.clone(), plain.clone()]);
+        assert_eq!(
+            Outgoing::saved_texts(&c.outbox.get_untracked()),
+            std::slice::from_ref(&plain)
+        );
+        drop_invitations(c);
+        assert_eq!(c.outbox.get_untracked(), [plain]);
+    }
+
+    /// What goes from this window to a feed or a thread is told by chat and thread, without invitations:
+    /// one more takes them to the bottom, and so does one sent again with the same id after it failed.
+    #[test]
+    fn what_goes_to_a_feed_or_thread_is_told_by_both() {
+        use crate::app::just_sent;
+        let (a, b) = (ChatId("a".into()), ChatId("b".into()));
+        let to = |id: &str, chat: &ChatId, thread: Option<Timestamp>| Outgoing {
+            id: id.into(),
+            chat: chat.clone(),
+            thread,
+            ..outgoing()
+        };
+        let invite = Outgoing {
+            chat: a.clone(),
+            ..invite_to("ivan")
+        };
+        let mut outbox = vec![
+            to("feed", &a, None),
+            invite,
+            to("other chat", &b, None),
+            to("reply", &a, Some(5)),
+            to("same time elsewhere", &b, Some(5)),
+            to("other thread", &a, Some(6)),
+        ];
+        let ids = |list: Vec<(String, bool)>| list.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(on_their_way(&outbox, None, &a, None)), ["feed"]);
+        assert_eq!(ids(on_their_way(&outbox, None, &a, Some(5))), ["reply"]);
+        assert_eq!(ids(on_their_way(&outbox, None, &b, Some(5))), ["same time elsewhere"]);
+        // The invitation is not one more for the feed.
+        let feed = |o: &[Outgoing]| (a.clone(), on_their_way(o, None, &a, None));
+        let before = feed(&outbox);
+        outbox.push(Outgoing {
+            chat: a.clone(),
+            ..invite_to("anna")
+        });
+        assert!(!just_sent(&before, &feed(&outbox)));
+        // Failed, then sent again with the same id ("Retry").
+        outbox[0].failed = Some("offline".into());
+        let failed = feed(&outbox);
+        assert!(!just_sent(&before, &failed));
+        outbox[0].failed = None;
+        assert!(just_sent(&failed, &feed(&outbox)));
+        // A reply to another thread, or to the same time in another chat, is not one more here.
+        let thread = |o: &[Outgoing]| (Some((a.clone(), 5)), on_their_way(o, None, &a, Some(5)));
+        let before = thread(&outbox);
+        outbox.push(to("later elsewhere", &b, Some(5)));
+        outbox.push(to("later other thread", &a, Some(6)));
+        assert!(!just_sent(&before, &thread(&outbox)));
+        outbox.push(to("later reply", &a, Some(5)));
+        assert!(just_sent(&before, &thread(&outbox)));
+    }
+
+    fn invite_to(to: &str) -> Outgoing {
+        let tag = super::super::calls::InviteTag {
+            call: 1,
+            era: 0,
+            me: UserId("me".into()),
+            to: UserId(to.into()),
+            name: to.to_uppercase(),
+            batch: 77,
+        };
+        let text = "Join the call: https://telemost.yandex.ru/j/1".to_owned();
+        invitation(format!("inv-{to}"), 2, ChatId(format!("me_{to}")), text, tag)
+    }
+
+    /// An invitation the queue could not send leaves it, and is said by name: neither the field of
+    /// its chat nor a row with "Retry" keeps it, so nothing sends it after its call.
+    #[test]
+    fn a_failed_invitation_is_said_and_kept_nowhere() {
+        let c = crate::ops::test_ctx();
+        let invite = invite_to("ivan");
+        let key = invite.key();
+        c.outbox.set(vec![invite.clone()]);
+        fail_text(c, &key, &invite, "chat_write_forbidden".into());
+        assert!(c.outbox.get_untracked().is_empty());
+        assert!(c.drafts.with_untracked(|d| !d.contains_key(&key)));
+        let shown = c.error.get_untracked().unwrap();
+        assert!(shown.contains("IVAN"), "{shown}");
+        // So also when the field of the chat has a text of its own: it stays as it was.
+        let invite = invite_to("maria");
+        let key = invite.key();
+        c.drafts.update(|d| {
+            d.insert(
+                key.clone(),
+                drafts::Draft {
+                    text: "hello".into(),
+                    ..Default::default()
+                },
+            );
+        });
+        c.outbox.set(vec![invite.clone()]);
+        fail_text(c, &key, &invite, "offline".into());
+        assert!(c.outbox.get_untracked().is_empty());
+        assert_eq!(drafts::get(c, &key).text, "hello");
+    }
+
+    /// The call over: an invitation being sent stays to say how it went, the others leave.
+    #[test]
+    fn an_invitation_on_its_way_outlasts_its_call() {
+        let c = crate::ops::test_ctx();
+        let (going, waiting) = (invite_to("ivan"), invite_to("maria"));
+        c.outbox.set(vec![going.clone(), waiting]);
+        STARTED.with_borrow_mut(|s| s.insert(going.id.clone()));
+        drop_invitations(c);
+        STARTED.with_borrow_mut(|s| s.remove(&going.id));
+        assert_eq!(c.outbox.get_untracked(), std::slice::from_ref(&going));
+        let payload = going.text_send().unwrap().payload(0);
+        acknowledge(c, &going.key(), &payload);
+        assert!(c.outbox.get_untracked().is_empty());
     }
 
     /// Two people of one name picked in two drafts: each text mentions its own, after a failure and

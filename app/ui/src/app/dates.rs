@@ -40,10 +40,34 @@ pub(super) fn day_menu_items(c: Ctx, day: Timestamp) -> impl IntoView {
 #[component]
 pub(super) fn DatePickerDialog(initial: Timestamp) -> impl IntoView {
     let c = ctx();
-    let marked = time::ymd(initial);
+    let close = move || c.date_picker.set(None);
+    view! {
+        <Modal class="date-picker" on_close=Callback::new(move |_| close())>
+            <header>
+                <h2>{tr().jump_date_title}</h2>
+                <button class="icon-btn" title=tr().close on:click=move |_| close()>
+                    <Icon icon=I::X/>
+                </button>
+            </header>
+            <Calendar marked=time::ymd(initial) on_pick=Callback::new(move |(y, m, d)| {
+                close();
+                ops::jump_to_date(c, c.current.get_untracked(), Some(time::local_midnight(y, m, d)));
+            })/>
+        </Modal>
+    }
+}
+
+/// A month of days to pick from, opened on the month of `marked` with its day marked. Days after
+/// today cannot be picked, or before it when `future`; the arrows stop at the month of today.
+#[component]
+pub(super) fn Calendar(
+    marked: (i32, i32, i32),
+    #[prop(optional)] future: bool,
+    on_pick: Callback<(i32, i32, i32)>,
+) -> impl IntoView {
+    let c = ctx();
     let today = time::today();
     let month = RwSignal::new((marked.0, marked.1));
-    let close = move || c.date_picker.set(None);
     let shift = move |by: i32| {
         month.update(|(y, m)| {
             let n = *y * 12 + *m + by;
@@ -70,11 +94,8 @@ pub(super) fn DatePickerDialog(initial: Timestamp) -> impl IntoView {
                 let date = (y, m, d);
                 view! {
                     <button class="cal-day" class:today={date == today} class:marked={date == marked}
-                        disabled={date > today}
-                        on:click=move |_| {
-                            close();
-                            ops::jump_to_date(c, c.current.get_untracked(), Some(time::local_midnight(y, m, d)));
-                        }>
+                        disabled={if future { date < today } else { date > today }}
+                        on:click=move |_| on_pick.run(date)>
                         {d}
                     </button>
                 }
@@ -82,35 +103,30 @@ pub(super) fn DatePickerDialog(initial: Timestamp) -> impl IntoView {
             })
             .collect_view()
     };
+    let this_month = (today.0, today.1);
     view! {
-        <Modal class="date-picker" on_close=Callback::new(move |_| close())>
-            <header>
-                <h2>{tr().jump_date_title}</h2>
-                <button class="icon-btn" title=tr().close on:click=move |_| close()>
-                    <Icon icon=I::X/>
-                </button>
-            </header>
-            <div class="cal-nav">
-                <button class="icon-btn" title=tr().prev_month on:click=move |_| shift(-1)>
-                    <Icon icon=I::ChevronLeft size=18/>
-                </button>
-                <span class="cal-month">
-                    {move || {
-                        let (y, m) = month.get();
-                        format!("{} {y}", tr().months[m as usize])
-                    }}
-                </span>
-                <button class="icon-btn" title=tr().next_month
-                    disabled=move || { month.get() >= (today.0, today.1) }
-                    on:click=move |_| shift(1)>
-                    <Icon icon=I::ChevronRight size=18/>
-                </button>
-            </div>
-            <div class="cal-grid">
-                {move || weekdays().into_iter().map(|w| view! { <span class="cal-weekday">{w}</span> }).collect_view()}
-                {days}
-            </div>
-        </Modal>
+        <div class="cal-nav">
+            <button class="icon-btn" title=tr().prev_month
+                disabled=move || { future && month.get() <= this_month }
+                on:click=move |_| shift(-1)>
+                <Icon icon=I::ChevronLeft size=18/>
+            </button>
+            <span class="cal-month">
+                {move || {
+                    let (y, m) = month.get();
+                    format!("{} {y}", tr().months[m as usize])
+                }}
+            </span>
+            <button class="icon-btn" title=tr().next_month
+                disabled=move || { !future && month.get() >= this_month }
+                on:click=move |_| shift(1)>
+                <Icon icon=I::ChevronRight size=18/>
+            </button>
+        </div>
+        <div class="cal-grid">
+            {move || weekdays().into_iter().map(|w| view! { <span class="cal-weekday">{w}</span> }).collect_view()}
+            {days}
+        </div>
     }
 }
 

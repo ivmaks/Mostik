@@ -20,9 +20,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use mostik_core::ChatId;
 pub use mostik_core::markup::is_meeting_url;
 use mostik_core::markup::{MEETING_HOSTS, is_meeting_origin};
+use mostik_core::{ChatId, UserId};
 use mostik_yandex::session::CookieJar;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 use mostik_yandex::session::StoredCookie;
@@ -61,6 +61,8 @@ struct Active {
     /// leaves it.
     personal: Option<Personal>,
     generation: u64,
+    /// Whom it is of: only their UI is told of it.
+    owner: Owner,
     handle: imp::Handle,
 }
 
@@ -83,6 +85,28 @@ pub struct CallState {
     ended: StdMutex<Vec<String>>,
     /// How many calls the user has left are being ended for the other side (see [`left`]).
     ending: AtomicUsize,
+    /// Whom the connection is of now (see [`note_account`]).
+    account: StdMutex<Option<Owner>>,
+}
+
+/// Whom a call is of: the account it opened under, or, for a user Telemost has not named (no GUID
+/// known), the connection it opened over alone, as the next one may be of another such account.
+#[derive(Clone)]
+pub enum Owner {
+    Account(UserId),
+    Connection(std::sync::Weak<dyn std::any::Any + Send + Sync>),
+}
+
+impl Owner {
+    /// Whether a call of this owner is of `now`'s too. A connection is held by its call, so no other
+    /// one takes its place in memory and passes for it.
+    fn is(&self, now: &Owner) -> bool {
+        match (self, now) {
+            (Owner::Account(a), Owner::Account(b)) => a == b,
+            (Owner::Connection(a), Owner::Connection(b)) => std::sync::Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// A call whose window is opening. It is no open call yet, but its window may be there already, with
@@ -466,7 +490,13 @@ fn is_sign_in(u: &Url) -> bool {
 
 /// Opens the meeting in the call window. If that call is already open, its window comes to the
 /// front; a different call is refused until the current one ends. `jar` is of session `session`.
-pub async fn open(app: &AppHandle, url: &str, info: CallInfo, jar: &CookieJar, session: u64) -> Result<(), String> {
+pub async fn open(
+    app: &AppHandle,
+    url: &str,
+    info: CallInfo,
+    (jar, owner): (&CookieJar, Owner),
+    session: u64,
+) -> Result<(), String> {
     let state = app.state::<CallState>();
     let cancel = state.cancel_opening.subscribe();
     let _opening = state.opening.lock().await;
@@ -481,7 +511,7 @@ pub async fn open(app: &AppHandle, url: &str, info: CallInfo, jar: &CookieJar, s
         .await?;
         return if current.url == url { Ok(()) } else { Err(BUSY.into()) };
     }
-    open_locked(app, url, info, jar, None, (session, &cancel)).await
+    open_locked(app, url, info, (jar, owner), None, (session, &cancel)).await
 }
 
 /// What a chat call opens with: its link, the session cookies and, for a call with a person the
@@ -489,6 +519,8 @@ pub async fn open(app: &AppHandle, url: &str, info: CallInfo, jar: &CookieJar, s
 pub struct Prepared {
     pub url: String,
     pub jar: CookieJar,
+    /// Whom it is of (see [`Owner`]).
+    pub owner: Owner,
     pub personal: Option<Personal>,
     /// The person was just rung for it: they stop ringing if it does not open.
     pub rings: bool,
@@ -546,10 +578,11 @@ where
     let Prepared {
         url,
         jar,
+        owner,
         personal,
         rings,
     } = until_cancelled(&cancel, prepare()).await?;
-    let opened = open_locked(app, &url, info, &jar, personal.clone(), (session, &cancel)).await;
+    let opened = open_locked(app, &url, info, (&jar, owner), personal.clone(), (session, &cancel)).await;
     // The person was rung for a call that did not open: they stop ringing. A call that was already
     // going on is left as it is, to be joined again.
     if opened.is_err() && rings {
@@ -597,7 +630,7 @@ async fn open_locked(
     app: &AppHandle,
     url: &str,
     info: CallInfo,
-    jar: &CookieJar,
+    (jar, owner): (&CookieJar, Owner),
     personal: Option<Personal>,
     (session, cancel): (u64, &watch::Receiver<()>),
 ) -> Result<(), String> {
@@ -635,14 +668,22 @@ async fn open_locked(
                 .is_some_and(|s| s.may_open(generation, |session| can_open(app, &state, session, cancel)))
         });
         if goes_on && let Ok(Some(handle)) = &launched {
+            let info = CallInfo {
+                generation,
+                ..info.clone()
+            };
             *active = Some(Active {
                 info: info.clone(),
                 url: url.to_owned(),
                 personal,
                 generation,
+                owner: owner.clone(),
                 handle: handle.clone(),
             });
-            let _ = app.emit(CALL_EVENT, Some(&info));
+            // The account may have changed while the window opened: then the UI is of another one.
+            if ours(&state, &owner) {
+                let _ = app.emit(CALL_EVENT, Some(&info));
+            }
         }
         goes_on
     });
@@ -745,6 +786,20 @@ fn cancel_startup(state: &CallState) -> Option<imp::Handle> {
     state.starting.lock().ok()?.as_mut()?.call_off()
 }
 
+/// Whether a call is open or opening: a restart would end it, for the person called too.
+#[cfg(target_os = "linux")]
+pub fn in_call(app: &AppHandle) -> bool {
+    let state = app.state::<CallState>();
+    // One being opened holds this, the person maybe rung already; and held, it keeps one from
+    // going from opening to open between the two looks below.
+    let Ok(_opening) = state.opening.try_lock() else {
+        return true;
+    };
+    let active = state.active.lock().map_or(true, |a| a.is_some());
+    let starting = state.starting.lock().map_or(true, |s| s.is_some());
+    active || starting
+}
+
 /// Ends the open call, so that the meeting sees the user leave, and removes what it left on disk, the
 /// browser profile with the session cookies. Returns when that is done and a call with a person is
 /// ended for them too, within a few seconds.
@@ -841,14 +896,47 @@ async fn all_ended(app: &AppHandle) {
     }
 }
 
-/// The current call, if any: what the UI shows about it.
+/// The current call, if any, of whichever account.
 pub fn info(app: &AppHandle) -> Option<CallInfo> {
     current(app).map(|(c, _)| c.info)
 }
 
-/// The link of the open call, if any.
+/// The current call, if it is of the account the connection is of: what the UI shows about it. For
+/// the UI of another account there is no call, and nothing to invite to.
+pub fn shown(app: &AppHandle) -> Option<CallInfo> {
+    let state = app.state::<CallState>();
+    current(app)
+        .filter(|(c, _)| ours(&state, &c.owner))
+        .map(|(c, _)| c.info)
+}
+
+/// The link of the open call, if any, and of the account the connection is of.
 pub fn link(app: &AppHandle) -> Option<String> {
-    current(app).map(|(c, _)| c.url)
+    let state = app.state::<CallState>();
+    current(app).filter(|(c, _)| ours(&state, &c.owner)).map(|(c, _)| c.url)
+}
+
+/// The connection is of `now` (a sign-in, a reconnection, maybe as another account). A call of
+/// another account, or of an earlier connection of a user Telemost has not named, is not this one's:
+/// its UI hears that there is no call, and hears of it again when that account comes back.
+pub fn note_account(app: &AppHandle, now: Owner) {
+    let state = app.state::<CallState>();
+    let Ok(mut account) = state.account.lock() else { return };
+    if account.replace(now.clone()).is_some_and(|was| was.is(&now)) {
+        return;
+    }
+    drop(account);
+    if current(app).is_some() {
+        let _ = app.emit(CALL_EVENT, shown(app));
+    }
+}
+
+/// Whether a call of `owner` is of whom the connection is of now.
+fn ours(state: &CallState, owner: &Owner) -> bool {
+    state
+        .account
+        .lock()
+        .is_ok_and(|account| account.as_ref().is_some_and(|now| owner.is(now)))
 }
 
 /// Removes leftovers of earlier runs (profiles of the call browser). Called at startup.
@@ -860,6 +948,7 @@ pub fn cleanup(app: &AppHandle) {
 struct Current {
     info: CallInfo,
     url: String,
+    owner: Owner,
 }
 
 /// The open call and its window handle; `None` once its window is gone. Forgetting the call is
@@ -873,6 +962,7 @@ fn current(app: &AppHandle) -> Option<(Current, imp::Handle)> {
         let current = Current {
             info: a.info.clone(),
             url: a.url.clone(),
+            owner: a.owner.clone(),
         };
         (current, a.handle.clone())
     })
@@ -908,13 +998,17 @@ fn requested(app: &AppHandle, generation: u64, action: &str) {
     let request = {
         let state = app.state::<CallState>();
         let Ok(active) = state.active.lock() else { return };
-        let Some(a) = active.as_ref().filter(|a| a.generation == generation) else {
+        let Some(a) = active
+            .as_ref()
+            .filter(|a| a.generation == generation && ours(&state, &a.owner))
+        else {
             return;
         };
         CallRequest {
             action,
             chat_id: a.info.chat_id.clone(),
             url: a.url.clone(),
+            generation: a.generation,
         }
     };
     let app2 = app.clone();
@@ -4091,11 +4185,13 @@ mod tests {
         let info = |chat: Option<&str>| CallInfo {
             chat_id: chat.map(|c| ChatId(c.into())),
             label: String::new(),
+            generation: 0,
         };
         let link = |id: u32| format!("https://telemost.360.yandex.ru/j/{id}");
         let open = |chat| Current {
             info: info(chat),
             url: link(1),
+            owner: Owner::Account(UserId("me".into())),
         };
         let chat = Some("a_b");
         assert!(is_asked_for(&open(chat), &info(chat), None));
@@ -4103,6 +4199,27 @@ mod tests {
         assert!(!is_asked_for(&open(chat), &info(chat), Some(&link(2))));
         assert!(!is_asked_for(&open(chat), &info(Some("a_c")), None));
         assert!(!is_asked_for(&open(None), &info(None), None));
+    }
+
+    /// A call is the account's it was opened under: after a reconnection that came back as another
+    /// account, that one's UI neither sees it nor invites to it; back as the first, it is there again.
+    /// A call of a user Telemost has not named is its connection's alone: after any other connection,
+    /// even of a user not named either, it is nobody's.
+    #[test]
+    fn a_call_is_shown_only_to_the_account_it_was_opened_under() {
+        use std::any::Any;
+        use std::sync::Arc;
+        let account = |id: &str| Owner::Account(UserId(id.into()));
+        assert!(account("a").is(&account("a")));
+        assert!(!account("a").is(&account("b")));
+        let (first, next): (Arc<dyn Any + Send + Sync>, Arc<dyn Any + Send + Sync>) = (Arc::new(1), Arc::new(1));
+        let over = |c: &Arc<dyn Any + Send + Sync>| Owner::Connection(Arc::downgrade(c));
+        assert!(over(&first).is(&over(&first)));
+        assert!(!over(&first).is(&over(&next)));
+        let gone = over(&first);
+        drop(first);
+        assert!(!gone.is(&over(&next)));
+        assert!(!over(&next).is(&account("me")) && !account("me").is(&over(&next)));
     }
 
     #[test]

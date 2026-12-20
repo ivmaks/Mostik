@@ -274,6 +274,7 @@ mod tests {
                     size: 1000,
                     width: 64,
                     height: 64,
+                    video: None,
                 })
                 .collect(),
             forwarded: vec![],

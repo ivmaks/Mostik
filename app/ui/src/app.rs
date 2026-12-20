@@ -14,6 +14,7 @@ mod file_kind;
 mod files;
 mod fit_name;
 mod hint_card;
+mod hover;
 mod info_sign;
 mod menus;
 mod message;
@@ -27,13 +28,17 @@ mod plugins;
 mod preferences;
 mod profile;
 mod rail;
+mod scheduled;
+mod screen_hold;
 mod sidebar;
+mod sight;
 mod state;
 mod text;
 mod timers;
 mod topbar;
 mod typing;
 mod unread;
+mod video;
 mod viewer;
 mod views;
 mod voice;
@@ -53,22 +58,25 @@ use crate::{bridge, folders, hidden, ops, order, storage};
 // Paths the rest of the UI uses as `crate::app::…`.
 pub(crate) use avatar::{Avatar, display_title};
 pub(crate) use downloads::progress as download_progress;
+#[cfg(test)]
+pub(crate) use feed::just_sent;
 pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
-pub use state::{BootRetry, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
+pub use state::{BootRetry, CallInvite, ChatTab, Ctx, Detached, DetailsTab, ListPlace, Pane, Phase, ViewMode};
 pub(crate) use typing::note_typer;
 pub(crate) use voice::ended as voice_ended;
 
 use avatar::HoverTip;
 use composer::Composer;
 use dialogs::{
-    AboutDialog, AudienceDialog, BrowseChannelsDialog, BugReportDialog, CallLinkDialog, ChannelDetailsDialog,
-    CreateChannelDialog, DeleteDialog, FolderDialog, ForwardDialog, LeaveDialog, NewMessageDialog,
+    AboutDialog, AudienceDialog, BrowseChannelsDialog, BugReportDialog, CallInviteDialog, ChannelDetailsDialog,
+    CreateChannelDialog, DeleteDialog, FolderDialog, ForwardDialog, JoinLinkDialog, LeaveDialog, NewMessageDialog,
 };
 use feed::{ChannelHeader, MessageList, PinsView};
 use files::FilesView;
 use menus::ContextMenu;
+pub(crate) use menus::{close_spelling_menu, open_spelling_menu};
 use org::ORG_KEY;
 use plugin_chat::PluginChatView;
 pub(crate) use plugin_chat::open_plugin_chat;
@@ -77,8 +85,8 @@ use profile::{ProfilePane, StatusDialog};
 use rail::Rail;
 use sidebar::{Sidebar, chat_drag_to, chat_drop};
 use state::{
-    Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot, pane_layout,
-    set_locale, store_width, stored_width,
+    DraftsTab, Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot,
+    pane_layout, set_locale, store_width, stored_width,
 };
 use topbar::TopBar;
 use views::{DraftsView, ThreadPane, ThreadsView};
@@ -117,17 +125,21 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
     let win_w = RwSignal::new(win_w);
     let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
     let call_activity = RwSignal::new(Default::default());
+    let current = RwSignal::new(ChatId(String::new()));
+    // One pass over the snapshot for all the thread lines of the feed.
+    let reply_index = Memo::new(move |_| current.with(|id| snap.with(|s| ops::reply_index(s, id))));
     Ctx {
         snap,
-        current: RwSignal::new(ChatId(String::new())),
+        current,
         panes,
         thread,
         collapsed: RwSignal::new(crate::opened::load_collapsed()),
         sb_query: RwSignal::new(String::new()),
         about: RwSignal::new(false),
         bug_report: RwSignal::new(false),
-        call_link: RwSignal::new(None),
+        call_invite: RwSignal::new(None),
         confirm_meeting: RwSignal::new(None),
+        join_link: RwSignal::new(None),
         update: RwSignal::new(bridge::UpdateStatus::None),
         live,
         phase: RwSignal::new(Phase::Loading(tr().connecting)),
@@ -137,6 +149,8 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         exhausted: RwSignal::new(HashSet::new()),
         loading_older: RwSignal::new(Default::default()),
         thread_pages: RwSignal::new(Default::default()),
+        found_faces: RwSignal::new(Default::default()),
+        reply_index,
         thread_place: RwSignal::new(None),
         fresh: RwSignal::new(Default::default()),
         new_fading: RwSignal::new(Default::default()),
@@ -166,8 +180,10 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         highlight: RwSignal::new(None),
         kept_unread: RwSignal::new(Default::default()),
         forwarding: RwSignal::new(None),
+        sent_aside: RwSignal::new(None),
         chat_tab: RwSignal::new(ChatTab::Messages),
         win_w,
+        screen_held: RwSignal::new(false),
         pane_w,
         pane_full,
         browsing: RwSignal::new(false),
@@ -235,6 +251,11 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         plugin_stream: RwSignal::new(Vec::new()),
         plugins_known: RwSignal::new(!live),
         offers: RwSignal::new(vec![]),
+        scheduled: RwSignal::new(Default::default()),
+        schedule_pick: RwSignal::new(None),
+        scheduled_edit: RwSignal::new(None),
+        scheduled_delete: RwSignal::new(None),
+        drafts_tab: RwSignal::new(DraftsTab::Drafts),
     }
 }
 
@@ -270,15 +291,9 @@ pub fn App() -> impl IntoView {
         let now = (c.now.get() * 1000.0) as Timestamp;
         if c.snap.with_untracked(|s| s.paused.is_some_and(|p| !p.active_at(now))) {
             c.snap.update(|s| {
-                s.paused = None;
-                let me = s.me.clone();
-                if let Some(u) = s.users.iter_mut().find(|u| u.id == me)
-                    && u.availability == Availability::DoNotDisturb
-                {
-                    u.availability = Availability::Default;
-                }
+                ops::end_pause(s, now);
                 // A poll asked before does not bring the pause back.
-                ops::status_ended(me);
+                ops::status_ended(s.me.clone());
             });
         }
     });
@@ -300,6 +315,11 @@ pub fn App() -> impl IntoView {
         ops::call_activity::CHECK_INTERVAL,
     );
     Effect::new(move |_| c.drafts.with(drafts::save));
+    // "Send later" schedules the field of the chat it was opened in: another chat closes it.
+    Effect::new(move |_| {
+        let current = c.current.get();
+        scheduled::left_for(c, &current);
+    });
     // Upload progress alone should not write to local storage.
     let texts = Memo::new(move |_| c.outbox.with(|o| ops::Outgoing::saved_texts(o)));
     Effect::new(move |_| texts.with(|list| drafts::save_outbox(list)));
@@ -455,7 +475,8 @@ pub fn App() -> impl IntoView {
     // Dragging the sidebar and thread borders.
     let drag_to = move |x: f64| {
         let Some(drag) = c.dragging.get_untracked() else { return };
-        let total = window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0);
+        // The width the views have: the window's, or the one they keep a moment after full screen.
+        let total = c.win_w.get_untracked();
         match drag {
             Drag::Sidebar => c.sidebar_w.set((x - RAIL_W).clamp(SIDEBAR_RANGE.0, SIDEBAR_RANGE.1)),
             Drag::Thread => {
@@ -473,6 +494,8 @@ pub fn App() -> impl IntoView {
             }
         }
     };
+    // The row under the pointer is lit (see `hover`).
+    hover::follow_pointer();
     // Listen to both pointer and mouse events: some environments send only one kind.
     scoped_window_listener(ev::pointermove, move |e| {
         drag_to(e.client_x() as f64);
@@ -542,6 +565,13 @@ pub fn App() -> impl IntoView {
             c.me_menu.set(false);
             return;
         }
+        // Inviting to a call is over everything else, a nested dialog too: it comes from the call
+        // window. This handler is the first of the window's, and the dialogs under it do not hear Esc.
+        if c.call_invite.with_untracked(Option::is_some) {
+            e.stop_immediate_propagation();
+            c.call_invite.set(None);
+            return;
+        }
         // An emoji picker, a nested dialog or the search results close themselves, leaving the
         // dialog or pane under them open.
         if document()
@@ -554,8 +584,14 @@ pub fn App() -> impl IntoView {
         }
         if c.adding_emoji.get_untracked() {
             c.adding_emoji.set(false);
+        } else if scheduled::close_dialog(c) {
         } else if c.confirm_meeting.with_untracked(Option::is_some) {
             c.confirm_meeting.set(None);
+        } else if c.join_link.with_untracked(Option::is_some) {
+            // While joining, the dialog waits for the answer.
+            if !ops::joining_link() {
+                c.join_link.set(None);
+            }
         } else if c.confirm_delete.with_untracked(Option::is_some) {
             c.confirm_delete.set(None);
         } else if c.confirm_leave.with_untracked(Option::is_some) {
@@ -582,8 +618,6 @@ pub fn App() -> impl IntoView {
             c.about.set(false);
         } else if c.bug_report.get_untracked() {
             c.bug_report.set(false);
-        } else if c.call_link.with_untracked(Option::is_some) {
-            c.call_link.set(None);
         } else if c.date_picker.with_untracked(Option::is_some) {
             c.date_picker.set(None);
         } else if c.panes.with_untracked(|p| matches!(p.last(), Some(Pane::Profile(_)))) {
@@ -646,10 +680,8 @@ pub fn App() -> impl IntoView {
         ops::read_end(c);
         ops::recount_soon(c);
     });
-    scoped_window_listener(ev::resize, move |_| {
-        c.ctx_menu.set(None);
-        c.win_w.set(window_width());
-    });
+    scoped_window_listener(ev::resize, move |_| c.ctx_menu.set(None));
+    screen_hold::follow_window_size(c);
 
     if live {
         ops::subscribe(c);
@@ -678,7 +710,6 @@ pub fn App() -> impl IntoView {
             <AboutDialog/>
         </Show>
         {move || c.bug_report.get().then(|| view! { <BugReportDialog/> })}
-        {move || c.call_link.get().map(|(url, why)| view! { <CallLinkDialog url=url why=why/> })}
         {move || c.date_picker.get().map(|day| view! { <dates::DatePickerDialog initial=day/> })}
         {move || c.creating_channel.get().map(|to| view! { <CreateChannelDialog to=to/> })}
         {move || c.new_message.get().then(|| view! { <NewMessageDialog/> })}
@@ -695,6 +726,8 @@ pub fn App() -> impl IntoView {
                 open.get().then(|| view! { <div hidden=covered><ChannelDetailsDialog/></div> })
             }
         }
+        // Over the details: "Invite" comes from the call window, whatever the main one shows.
+        {move || c.call_invite.get().map(|to| view! { <CallInviteDialog to=to/> })}
         {move || {
             // Recreate the dialog when the language changes, and only then: another preference keeps
             // the focus on its control. The selected section is kept in `pref_tab`.
@@ -705,9 +738,16 @@ pub fn App() -> impl IntoView {
             <DeleteDialog/>
         </Show>
         {move || c.confirm_leave.get().map(|id| view! { <LeaveDialog id=id/> })}
+        {move || c.schedule_pick.get().map(|pick| view! { <scheduled::ScheduleDialog pick=pick/> })}
+        {move || c.scheduled_edit.get().map(|msg| view! { <scheduled::ScheduledTextDialog msg=msg/> })}
+        {move || c.scheduled_delete.get().map(|msg| view! { <scheduled::DeleteScheduledDialog msg=msg/> })}
         {move || c.folder_edit.get().map(|edit| view! { <FolderDialog edit=edit/> })}
         {move || c.adding_emoji.get().then(|| view! { <AddEmojiDialog/> })}
         {move || c.confirm_meeting.get().map(|url| view! { <text::ConfirmMeetingDialog url=url/> })}
+        {move || {
+            let ready = c.phase.with(|p| *p == Phase::Ready);
+            c.join_link.get().filter(|_| ready).map(|offer| view! { <JoinLinkDialog offer=offer/> })
+        }}
         // What an agent wants of the user: what waits is under what is over it.
         {
             let asks = Memo::new(move |_| plugin_access::asked_first(c));

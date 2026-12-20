@@ -19,7 +19,7 @@ use super::fit_name::FitName;
 use super::message::{ForwardedBlock, delete_preview};
 use super::org::in_current_org;
 use super::scoped_window_listener;
-use super::state::{DetailsTab, FolderEdit, NewChannel, Pane, ViewMode, ctx};
+use super::state::{CallInvite, DetailsTab, FolderEdit, NewChannel, Pane, ViewMode, ctx};
 
 /// Clearing the picker (including after a choice) also invalidates a pending search.
 #[derive(Clone, Copy, Default)]
@@ -35,9 +35,8 @@ impl PickerSearch {
         self.seq.set(n);
         let search = q.trim().chars().count() >= 2;
         self.query.set(q);
-        if !search {
-            self.results.set(vec![]);
-        }
+        // What another text found is not offered for this one, even while it is being searched.
+        self.results.set(vec![]);
         search.then_some(n)
     }
 }
@@ -46,6 +45,9 @@ impl PickerSearch {
 #[component]
 fn PeoplePicker(
     #[prop(optional)] chat_id: Option<ChatId>,
+    /// Search the directory of the organization chosen in the sidebar, as "Find a conversation".
+    #[prop(optional)]
+    in_org: bool,
     exclude: Signal<Vec<UserId>>,
     on_pick: Callback<UserProfile>,
 ) -> impl IntoView {
@@ -68,16 +70,7 @@ fn PeoplePicker(
                 s.users
                     .iter()
                     .filter(|u| !u.is_robot && u.display_name.to_lowercase().contains(&ql))
-                    .map(|u| UserProfile {
-                        id: u.id.clone(),
-                        display_name: u.display_name.clone(),
-                        email: None,
-                        position: u.title.clone(),
-                        department: None,
-                        organization: None,
-                        nickname: None,
-                        avatar: u.avatar.clone(),
-                    })
+                    .map(user_profile)
                     .collect()
             });
             results.set(local);
@@ -92,7 +85,21 @@ fn PeoplePicker(
                     return;
                 }
                 spawn_local(async move {
-                    let found = bridge::search_people(&q, chat.as_ref().map(|c| c.0.as_str())).await;
+                    // An organization without its number, as after a `whoami` that did not answer,
+                    // has no directory to ask: the contacts of the user then.
+                    let org = in_org
+                        .then(|| c.org_now.with_untracked(|o| o.as_ref().map(|o| o.id)))
+                        .flatten();
+                    let found = match org {
+                        Some(org) => bridge::search_directory(&q, Some(org)).await.map(|hits| {
+                            // The search does not say who is a robot: the people known do.
+                            let robot = |u: &User| {
+                                u.is_robot || c.snap.with_untracked(|s| s.user(&u.id).is_some_and(|k| k.is_robot))
+                            };
+                            hits.people.iter().filter(|u| !robot(u)).map(user_profile).collect()
+                        }),
+                        None => bridge::search_people(&q, chat.as_ref().map(|c| c.0.as_str())).await,
+                    };
                     if seq.try_get_untracked() != Some(n) {
                         return;
                     }
@@ -133,6 +140,20 @@ fn PeoplePicker(
                 })
             }}
         </div>
+    }
+}
+
+/// A person the organization's directory found, for the picker.
+fn user_profile(u: &User) -> UserProfile {
+    UserProfile {
+        id: u.id.clone(),
+        display_name: u.display_name.clone(),
+        email: None,
+        position: u.title.clone(),
+        department: None,
+        organization: None,
+        nickname: None,
+        avatar: u.avatar.clone(),
     }
 }
 
@@ -629,6 +650,14 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
     } = form;
     let members: RwSignal<Vec<ChatMember>> = RwSignal::new(vec![]);
     let members_loaded = RwSignal::new(None::<usize>);
+    // The members show their presence, as people in the sidebar do: their dots follow the snapshot.
+    // Only while their tab is open: reading about the channel asks Telemost about nobody.
+    Effect::new(move |_| {
+        let shown = matches!(tab.get(), DetailsTab::Members | DetailsTab::AddPeople);
+        let people = members.with(|m| m.iter().filter(|_| shown).map(|x| profile_face(&x.profile)).collect());
+        ops::show_members(c, people);
+    });
+    on_cleanup(move || ops::show_members(c, vec![]));
     let confirm_leave = RwSignal::new(false);
     // The member list as it was left in this chat (a profile opened from it, then another chat):
     // its words, and where it was scrolled once the members are in and the details show.
@@ -851,7 +880,7 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
                                         <div class="member-row">
                                             // The profile goes over the details, which come back when it closes.
                                             <button class="face-btn" on:click=move |_| ops::open_profile(c, pid.clone())>
-                                                <Avatar user=profile_face(&m.profile) size=36/>
+                                                <Avatar user=profile_face(&m.profile) size=36 presence=true/>
                                             </button>
                                             <span class="dm-body">
                                                 <span class="dm-name">
@@ -1086,6 +1115,44 @@ pub(super) fn LeaveDialog(id: ChatId) -> impl IntoView {
     }
 }
 
+/// The chat of a link the user is not in, as a channel in "Browse channels": its name, members
+/// and description, and "Join", which opens it where the link leads. It stays while joining.
+#[component]
+pub(super) fn JoinLinkDialog(offer: ops::JoinOffer) -> impl IntoView {
+    let c = ctx();
+    let close = move || {
+        if !ops::joining_link() {
+            c.join_link.set(None);
+        }
+    };
+    let busy = RwSignal::new(false);
+    let ch = offer.linked.chat.clone();
+    let name = split_chat_icon(&ch.name).1.to_owned();
+    let join = move |_| {
+        busy.set(true);
+        ops::join_offered(c, offer.clone());
+    };
+    view! {
+        <Modal on_close=Callback::new(move |_| close())>
+            <header><h2 class="truncate" title=name.clone()>{name.clone()}</h2></header>
+            <div class="browse-row">
+                <span class="browse-icon">{kind_icon(&Mark::of(&ch), 16)}</span>
+                <span class="dm-body">
+                    <span class="dm-preview">
+                        {tr().members_count(ch.member_count)}
+                        {ch.description.clone().map(|d| format!(" · {d}"))}
+                    </span>
+                </span>
+            </div>
+            <p>{tr().link_not_joined}</p>
+            <div class="modal-actions">
+                <button class="btn" disabled=move || busy.get() on:click=move |_| close()>{tr().cancel}</button>
+                <button class="btn primary" disabled=move || busy.get() on:click=join>{tr().join_btn}</button>
+            </div>
+        </Modal>
+    }
+}
+
 /// "New section" / "Rename section": the name of an own sidebar section.
 #[component]
 pub(super) fn FolderDialog(edit: FolderEdit) -> impl IntoView {
@@ -1171,7 +1238,8 @@ pub(super) fn FolderDialog(edit: FolderEdit) -> impl IntoView {
                         None => view! { <Icon icon=I::Smile size=18/> }.into_any(),
                     }}
                 </button>
-                <input class="text-input bare" node_ref=field maxlength="80" placeholder=tr().section_name_ph
+                // Telemost refuses a longer name: 400 "invalid bucket_value format".
+                <input class="text-input bare" node_ref=field maxlength="18" placeholder=tr().section_name_ph
                     prop:value=move || name.get()
                     on:input=move |e| name.set(event_target_value(&e))
                     on:keydown=move |e: ev::KeyboardEvent| {
@@ -1224,14 +1292,86 @@ pub(super) fn AboutDialog() -> impl IntoView {
     }
 }
 
-/// The call link to copy by hand, when the clipboard did not take it (#76), with `why` over it:
-/// in a field selected at once, and with "Copy link", which works here, where the user clicks.
+/// "Invite" in the call window of a call with no group chat the user adds people to: the people
+/// picked each get a direct message with the link of the call, through the queue of their chat,
+/// and the dialog closes. "Copy link" is there for inviting some other way: the backend writes the
+/// clipboard, and where it cannot, the link is shown selected, to copy by hand (#76).
 #[component]
-pub(super) fn CallLinkDialog(url: String, why: &'static str) -> impl IntoView {
+pub(super) fn CallInviteDialog(to: CallInvite) -> impl IntoView {
     let c = ctx();
+    let CallInvite {
+        url,
+        exclude,
+        not_admin,
+        call,
+        era,
+    } = to;
+    let url = StoredValue::new(url);
+    let people: RwSignal<Vec<UserProfile>> = RwSignal::new(vec![]);
     // Whether "Copy link" put the link in the clipboard; `None` before it is pressed.
     let copied = RwSignal::new(None::<bool>);
-    let close = move || c.call_link.set(None);
+    let close = move || c.call_invite.set(None);
+    let all_excluded = Signal::derive(move || {
+        let mut v = exclude.clone();
+        v.extend(people.with(|p| p.iter().map(|x| x.id.clone()).collect::<Vec<_>>()));
+        v
+    });
+    let invite = move |_| {
+        let picked = people.get_untracked();
+        if picked.is_empty() {
+            return;
+        }
+        // Names and photos for the direct chats made on the way, as from "New message".
+        c.snap.update(|s| {
+            for p in &picked {
+                if s.user(&p.id).is_none() {
+                    s.users.push(profile_face(p));
+                }
+            }
+        });
+        let link = url.get_value();
+        close();
+        ops::invite_to_call(c, call, era, link, picked);
+    };
+    // The backend writes the clipboard where the page may not (#76); where it does not (Wayland,
+    // macOS), the page does, right in the click, as in "Report a bug". Once the backend has said no,
+    // the page goes first: a click later is still the user's. The link of a call that is over (or of
+    // another account's) is copied by neither: the dialog goes, as it does when the call ends.
+    let copy = move |_| {
+        let link = url.get_value();
+        let page_write = || {
+            let write = window().navigator().clipboard().write_text(&link);
+            async move { wasm_bindgen_futures::JsFuture::from(write).await.is_ok() }
+        };
+        if copied.get_untracked() == Some(false) {
+            let write = page_write();
+            return spawn_local(async move {
+                copied.try_set(Some(write.await));
+            });
+        }
+        let link = link.clone();
+        spawn_local(async move {
+            let done = match bridge::copy_call_link(&link).await {
+                Ok(()) => true,
+                Err(e) if e == mostik_ipc::cmd::CALL_NOT_OPEN => {
+                    leptos::logging::warn!("copy_call_link: {e}");
+                    if c.call_invite
+                        .with_untracked(|i| i.as_ref().is_some_and(|i| i.url == link))
+                    {
+                        c.call_invite.set(None);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    leptos::logging::warn!("copy_call_link: {e}");
+                    let write = window().navigator().clipboard().write_text(&link);
+                    wasm_bindgen_futures::JsFuture::from(write).await.is_ok()
+                }
+            };
+            // The dialog may be closed by now.
+            copied.try_set(Some(done));
+        });
+    };
     let field = NodeRef::<html::Input>::new();
     Effect::new(move |_| {
         if let Some(el) = field.get() {
@@ -1245,32 +1385,40 @@ pub(super) fn CallLinkDialog(url: String, why: &'static str) -> impl IntoView {
             );
         }
     });
-    let link = url.clone();
-    let copy = move |_| {
-        let write = window().navigator().clipboard().write_text(&link);
-        spawn_local(async move {
-            let done = wasm_bindgen_futures::JsFuture::from(write).await.is_ok();
-            copied.try_set(Some(done));
-        });
-    };
     view! {
-        <Modal class="call-link" on_close=Callback::new(move |_| close())>
+        <Modal class="call-invite" backdrop_class="call-invite-backdrop" on_close=Callback::new(move |_| close())>
             <header>
-                <h2>{tr().call_link}</h2>
-                <button class="icon-btn" title=tr().close on:click=move |_| close()>
-                    <Icon icon=I::X/>
-                </button>
+                <h2>{tr().call_invite_title}</h2>
+                <button class="icon-btn" title=tr().close on:click=move |_| close()><Icon icon=I::X/></button>
             </header>
-            <p>{why}</p>
-            <input class="call-link-field" readonly node_ref=field prop:value=url
-                on:focus=|e| { event_target::<web_sys::HtmlInputElement>(&e).select(); }/>
+            {not_admin.then(|| view! { <p>{tr().call_invite_not_admin}</p> })}
+            <PeoplePicker in_org=true exclude=all_excluded on_pick=Callback::new(move |p: UserProfile| people.update(|v| v.push(p)))/>
+            <div class="chips">
+                {move || people.get().into_iter().map(|p| {
+                    let id = p.id.clone();
+                    // Namesakes told apart by their title, as in the search results.
+                    view! {
+                        <span class="chip" title=p.position.clone().or(p.email.clone())><Avatar user=profile_face(&p) size=20/>{p.display_name.clone()}
+                            <button on:click=move |_| people.update(|v| v.retain(|x| x.id != id))><Icon icon=I::X size=12/></button>
+                        </span>
+                    }
+                }).collect_view()}
+            </div>
+            <p class="muted">{tr().call_invite_hint}</p>
+            {move || (copied.get() == Some(false)).then(|| view! {
+                <p>{tr().call_link_not_copied}</p>
+                <input class="call-link-field" readonly node_ref=field prop:value=url.get_value()
+                    on:focus=|e| { event_target::<web_sys::HtmlInputElement>(&e).select(); }/>
+            })}
             <div class="modal-actions">
-                <button class="btn primary" on:click=copy>
+                <button class="link call-invite-copy" on:click=copy>
                     {move || match copied.get() {
-                        None => tr().copy_link,
                         Some(true) => tr().link_copied,
-                        Some(false) => tr().copy_failed,
+                        _ => tr().copy_link,
                     }}
+                </button>
+                <button class="btn primary" disabled=move || people.with(Vec::is_empty) on:click=invite>
+                    {tr().call_invite_btn}
                 </button>
             </div>
         </Modal>

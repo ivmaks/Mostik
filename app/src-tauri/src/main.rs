@@ -16,7 +16,6 @@ mod login;
 mod mcp;
 mod ring;
 mod sound;
-#[cfg(target_os = "linux")]
 mod spelling;
 mod update;
 mod voice;
@@ -266,6 +265,15 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         let _ = window.maximize();
     }
     webview::harden(&window);
+    // Its page crashed: Mostik starts anew, the backend's connection, attachments and sign-in being
+    // that page's (see `webview::watch_crash`).
+    #[cfg(target_os = "linux")]
+    {
+        let app = window.app_handle().clone();
+        webview::watch_crash(&window, move || {
+            update::relaunch_after_crash(&app, || webview::restart_allowed(&app))
+        });
+    }
     webview::forget_site_data(&window, webview::SiteData::Cookies);
     Ok(())
 }
@@ -321,6 +329,12 @@ fn main() {
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();
+    // So does this, for the page's JavaScriptCore.
+    #[cfg(target_os = "linux")]
+    webview::calm_wasm_tiers();
+    // And this, for its compositor.
+    #[cfg(target_os = "linux")]
+    webview::steady_compositor();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
     let context = tauri::generate_context!();
@@ -528,6 +542,13 @@ fn main() {
             backend::messages::mark_unread,
             backend::messages::pin_message,
             backend::messages::forward_message,
+            backend::scheduled::scheduling_enabled,
+            backend::scheduled::schedule_message,
+            backend::scheduled::scheduled_list,
+            backend::scheduled::scheduled_summary,
+            backend::scheduled::update_scheduled,
+            backend::scheduled::delete_scheduled,
+            backend::scheduled::send_scheduled_now,
             backend::calls::start_call,
             backend::calls::focus_call,
             backend::calls::leave_call,
@@ -544,6 +565,7 @@ fn main() {
             backend::files::cancel_download,
             backend::notify::test_notification,
             backend::notify::play_sound,
+            backend::video::video_address,
             backend::voice::play_voice,
             backend::messages::message_audience,
             backend::voice::stop_voice,
@@ -551,6 +573,9 @@ fn main() {
             backend::threads::mark_thread_read,
             backend::prefs::set_preferences,
             backend::prefs::set_zoom,
+            backend::speller::check_spelling,
+            backend::speller::spelling_suggestions,
+            backend::speller::learn_spelling,
             backend::prefs::set_window_title,
             backend::prefs::set_unread_badge,
             backend::chats::user_profile,
@@ -562,6 +587,8 @@ fn main() {
             backend::chats::update_chat,
             backend::chats::leave_chat,
             backend::chats::chat_details,
+            backend::chats::chat_by_link,
+            backend::chats::join_linked,
             backend::files::pick_files,
             backend::files::keep_file,
             backend::files::forget_file,

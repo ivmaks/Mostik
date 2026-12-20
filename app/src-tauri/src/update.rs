@@ -385,6 +385,54 @@ pub async fn install_update(app: AppHandle) -> Result<Out<cmd::InstallUpdate>, S
     }
 }
 
+/// Starts Mostik anew after its page crashed (see `webview::watch_crash`), as after an update: the
+/// instance handed over, an AppImage started clean, and this one leaving the usual way (the call left,
+/// the window's size kept). Not while an update installs: it is replacing the app's file. Returns
+/// whether it does.
+/// Nor during a call, which a restart would end, for the person called too; nor when the program is
+/// no longer there to start (removed or replaced since). `allowed` is asked last: it counts the
+/// restart (see `webview::restart_allowed`).
+#[cfg(target_os = "linux")]
+pub fn relaunch_after_crash(app: &AppHandle, allowed: impl FnOnce() -> bool) -> bool {
+    if matches!(status(app), UpdateStatus::Installing { .. }) || crate::call::in_call(app) {
+        return false;
+    }
+    let Ok(own) = std::env::current_exe() else {
+        return false;
+    };
+    // An AppImage is started by its file. Of this Mostik, not of an AppImage whose terminal started it.
+    let under = |dir: &std::ffi::OsStr| !dir.is_empty() && own.starts_with(dir);
+    let image =
+        std::env::var_os("APPIMAGE").filter(|p| !p.is_empty() && std::env::var_os("APPDIR").is_some_and(|d| under(&d)));
+    let program = image.clone().map_or_else(|| own.clone(), std::path::PathBuf::from);
+    // One that cannot start would leave this one without its socket (`instance::release`).
+    let runnable = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    // Tauri restarts the program it takes for this one: not an AppImage whose terminal started it.
+    let tauri_own = image.is_some() || tauri::process::current_binary(&app.env()).is_ok_and(|p| p == own);
+    if !runnable || !tauri_own || !allowed() {
+        return false;
+    }
+    eprintln!("the page's process died: starting anew");
+    if let Some(appimage) = image {
+        crate::instance::release();
+        return match relaunch_appimage(&appimage) {
+            Ok(()) => {
+                app.exit(0);
+                true
+            }
+            Err(e) => {
+                eprintln!("relaunch failed: {e}");
+                false
+            }
+        };
+    }
+    app.request_restart();
+    true
+}
+
 /// Starts the updated AppImage. `AppHandle::restart` would pass on what the old AppImage set up
 /// for itself: its keepalive pipe (the old runtime and mount then live as long as the new app),
 /// its mount as the working directory and in `PATH`, `LD_LIBRARY_PATH` and the other search

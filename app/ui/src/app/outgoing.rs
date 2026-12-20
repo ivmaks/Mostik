@@ -25,7 +25,8 @@ const PARENT_SHOWN: usize = 160;
 pub(super) fn settled(covered: impl Fn() -> bool + Send + Sync + 'static) -> RwSignal<bool> {
     let c = ctx();
     let ready = RwSignal::new(false);
-    let covered = Memo::new(move |_| covered() || c.ring.with(Option::is_some));
+    // Under a video full screen too, and till the views are back (see `screen_hold`).
+    let covered = Memo::new(move |_| covered() || c.ring.with(Option::is_some) || c.screen_held.get());
     let timer = StoredValue::new(None::<TimeoutHandle>);
     let stop = move || {
         if let Some(Some(timer)) = timer.try_update_value(Option::take) {
@@ -55,6 +56,14 @@ pub(super) fn settled(covered: impl Fn() -> bool + Send + Sync + 'static) -> RwS
     ready
 }
 
+/// The user gives `answer` to `message`, as it goes to the agent. One they send is sent from here: to a feed or
+/// thread on screen it goes as from the field, to the bottom. Taken into the field, or dropped, it moves nothing.
+fn answering(c: Ctx, message: &Outgoing, answer: OutgoingAnswer) {
+    if answer == OutgoingAnswer::Send {
+        ops::sent_aside(c, &message.chat_id, message.thread);
+    }
+}
+
 /// The message that waits first, when one does.
 pub(super) fn first(c: Ctx) -> Option<Outgoing> {
     if c.phase.get() != Phase::Ready {
@@ -76,6 +85,7 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
             }
             busy.set(true);
             let message = message.clone();
+            answering(c, &message, answer);
             leptos::task::spawn_local(async move {
                 match bridge::answer_outgoing(message.number, answer).await {
                     Ok(state) => {
@@ -118,6 +128,11 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
     let seen = RwSignal::new(false);
     let text = NodeRef::<leptos::html::Div>::new();
     let look = move || {
+        // Nor under a video full screen, whose window is larger than the one the dialog is seen in,
+        // till the views are back to their size.
+        if c.screen_held.get_untracked() || document().fullscreen_element().is_some() {
+            return;
+        }
         // The frame may come after the dialog is gone.
         if let Some(el) = text.try_get_untracked().flatten() {
             let end = el.scroll_top() + el.client_height() >= el.scroll_height() - 4;
@@ -133,6 +148,12 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
     });
     // In a larger window all of it may be in sight.
     scoped_window_listener(ev::resize, move |_| look());
+    // And once they are.
+    Effect::new(move |_| {
+        if !c.screen_held.get() {
+            request_animation_frame(look);
+        }
+    });
     view! {
         <Modal class="outgoing-modal message-preview-modal" backdrop_class="ring-backdrop" holds=true alert=tr().outgoing_title>
             <header><h2>{tr().outgoing_title}</h2></header>
@@ -170,4 +191,49 @@ fn parent_of(s: &Snapshot, m: &Outgoing) -> Option<String> {
         .find(|p| p.chat_id == m.chat_id && Some(p.ts) == m.thread && p.thread_parent.is_none())?;
     let text = bridge::cleaned(&parent.text, false, PARENT_SHOWN);
     (!text.trim().is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use mostik_core::ChatId;
+
+    use super::*;
+
+    /// "Send" in an agent's dialog sends from here: the thread on screen it goes to is one more, again for
+    /// the next one; "Take" and "Drop" send nothing and move nothing.
+    #[test]
+    fn only_a_message_sent_from_an_agents_dialog_takes_its_thread_down() {
+        let c = crate::ops::test_ctx();
+        let a = ChatId("a".into());
+        c.current.set(a.clone());
+        c.panes.set(vec![crate::app::Pane::Thread(5)]);
+        let message = Outgoing {
+            number: 1,
+            plugin_id: "p".into(),
+            plugin: "P".into(),
+            install: 1,
+            client: "agent".into(),
+            chat_id: a.clone(),
+            title: "a".into(),
+            thread: Some(5),
+            text: "AI: hi".into(),
+            body: "hi".into(),
+        };
+        answering(c, &message, OutgoingAnswer::Take);
+        answering(c, &message, OutgoingAnswer::Drop);
+        assert_eq!(c.sent_aside.get_untracked(), None);
+        let pane = |c: Ctx| {
+            let aside = c.sent_aside.get_untracked();
+            (
+                Some((a.clone(), 5)),
+                ops::on_their_way(&[], aside.as_ref(), &a, Some(5)),
+            )
+        };
+        let before = pane(c);
+        answering(c, &message, OutgoingAnswer::Send);
+        let once = pane(c);
+        assert!(super::super::just_sent(&before, &once));
+        answering(c, &message, OutgoingAnswer::Send);
+        assert!(super::super::just_sent(&once, &pane(c)));
+    }
 }

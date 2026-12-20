@@ -146,6 +146,13 @@
 .msg.editing .msg-head { display: none; }
 /* Markup in a message field shows as it will look; markers are hidden but stay in the text. */
 .editor .mk { display: none; }
+/* Words Mostik found misspelled (#99), underlined as browsers do. */
+::highlight(mostik-spelling) {
+  /* Longhands: WebKit before Safari 26.2 ignores the shorthand with several values here. */
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: #e8678a;
+}
 .editor .f-bold { font-weight: 700; color: var(--text-strong); }
 .editor .f-italic { font-style: italic; }
 .editor .f-strike { text-decoration: line-through; }

@@ -67,6 +67,14 @@ pub struct Draft {
     /// Whom its `@Name` mentions are of.
     #[serde(default, skip_serializing_if = "Picks::is_empty")]
     pub picked: Picks,
+    /// This text has gone to be scheduled and Telemost may have it: the payload id it went with,
+    /// looked for before it is scheduled again, until the user edits the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_retry: Option<TextSend>,
+    /// The earliest time an attempt with [`Self::schedule_retry`] was for: once it has gone by, an
+    /// attempt not in the list may have been sent already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_at: Option<Timestamp>,
 }
 
 /// The original wire text of each unconfirmed part, including mention ids and code fences.
@@ -85,6 +93,8 @@ fn default_options(options: &SendOptions) -> bool {
 impl Draft {
     fn edited(&mut self) {
         self.retry = None;
+        self.schedule_retry = None;
+        self.schedule_at = None;
         self.options.follows = false;
     }
 
@@ -203,6 +213,13 @@ fn update(c: Ctx, key: &DraftKey, change: impl FnOnce(&mut Draft)) {
         if draft.is_empty() && !matches!(key, DraftKey::Edit(..)) {
             all.remove(key);
         }
+    });
+}
+
+/// Puts `draft` into field `key` in place of what it has.
+pub fn put(c: Ctx, key: &DraftKey, draft: Draft) {
+    c.drafts.update(|d| {
+        d.insert(key.clone(), draft);
     });
 }
 

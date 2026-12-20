@@ -205,6 +205,8 @@ pub(super) fn DownloadCards() -> impl IntoView {
         c.current.track();
         c.thread.track();
         c.view.track();
+        // The views back to the window's size after a video full screen: the fields may stand elsewhere.
+        c.screen_held.track();
         let any = c.downloads.with(|all| !all.is_empty());
         unwatch();
         if !any {
@@ -218,6 +220,11 @@ pub(super) fn DownloadCards() -> impl IntoView {
             if let Ok(o) = web_sys::ResizeObserver::new(wasm_bindgen::JsCast::unchecked_ref(callback.as_ref())) {
                 for f in fields() {
                     o.observe(&f);
+                }
+                // And the window: the cards stand at its bottom, which full screen moves while the
+                // fields keep their place (see `screen_hold`).
+                if let Some(root) = document().document_element() {
+                    o.observe(&root);
                 }
                 observer.try_set_value(Some(o));
             }
@@ -348,6 +355,7 @@ mod tests {
             size: 10,
             width: 0,
             height: 0,
+            video: None,
         }
     }
 

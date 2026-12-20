@@ -18,6 +18,64 @@ use crate::endpoints::{
 use crate::rpc::{FORM_FIELD, RpcRequest};
 use crate::session::CookieJar;
 
+/// Pauses before each new try of a request whose connection could not be made (see
+/// [`SendRetrying`]): on a flaky network (a router that refuses one new connection in several with
+/// "No route to host") a single failed connect would fail a video seek, a file or a chat request.
+const CONNECT_RETRIES: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
+
+/// How soon a connection that could not be made must have failed to be tried again: the network
+/// refusing it at once (no route for a moment), not a wait that took a time limit of the request
+/// (each try would take it whole once more).
+const QUICK_FAILURE: Duration = Duration::from_secs(2);
+
+/// Whether a request that failed after `took` goes again ([`SendRetrying`]).
+fn again_after(e: &reqwest::Error, took: Duration) -> bool {
+    e.is_connect() && took < QUICK_FAILURE
+}
+
+/// Sends a request again when its connection could not be made at once: it never reached the
+/// server, so it goes again whatever it is, a POST too. Only a request that can be copied (not a
+/// streamed body).
+pub(crate) trait SendRetrying {
+    fn send_retrying(self) -> impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>> + Send;
+}
+
+impl SendRetrying for reqwest::RequestBuilder {
+    async fn send_retrying(self) -> Result<reqwest::Response, reqwest::Error> {
+        let mut builder = self;
+        for pause in CONNECT_RETRIES {
+            let again = builder.try_clone();
+            let sent = std::time::Instant::now();
+            match builder.send().await {
+                Err(e) if again_after(&e, sent.elapsed()) && again.is_some() => {
+                    tokio::time::sleep(pause).await;
+                    builder = again.unwrap_or_else(|| unreachable!());
+                }
+                done => return done,
+            }
+        }
+        builder.send().await
+    }
+}
+
+/// [`SendRetrying`] for a request built anew for each try (a multipart form is not copied).
+pub(crate) async fn send_rebuilt(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    for pause in CONNECT_RETRIES {
+        let sent = std::time::Instant::now();
+        match build().send().await {
+            Err(e) if again_after(&e, sent.elapsed()) => tokio::time::sleep(pause).await,
+            done => return done,
+        }
+    }
+    build().send().await
+}
+
 /// HTTP transport error.
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
@@ -78,6 +136,10 @@ pub enum WebError {
     /// Not a chat or message id that may be in the address of an upload.
     #[error("bad chat identifier")]
     BadChatId,
+    /// The file has no bytes in the range asked for: it is shorter (`416`). Its size, when the
+    /// storage says it.
+    #[error("the file has no such bytes")]
+    OutOfRange(Option<u64>),
 }
 
 // Upload addresses can contain chat ids or grant access to the user's Disk.
@@ -215,6 +277,9 @@ pub struct PageParams {
     pub puid: String,
     pub service_id: Option<String>,
     pub logged_in: bool,
+    /// The organization's flag `enableDelayedMessages`: Telemost schedules messages ("Send
+    /// later"). `None` when the page does not say.
+    pub scheduling: Option<bool>,
 }
 
 /// The raw scalar, including any quotes, up to the next field or end of the object.
@@ -259,6 +324,27 @@ fn parse_page_params(html: &str) -> Result<PageParams, WebError> {
         puid: puid.to_owned(),
         service_id,
         logged_in,
+        scheduling: page_flag(html, "enableDelayedMessages"),
+    })
+}
+
+/// A feature flag of the organization as the web client reads it: of `globalParams.flags`, its
+/// `runtime` over its `experiments` over its `base`, each as `true`/`false` or `"1"`/`"0"`. `None`
+/// when the page has no such object or none of them has the flag.
+fn page_flag(html: &str, key: &str) -> Option<bool> {
+    let layers = ["runtime", "experiments", "base"];
+    let flags = html.match_indices("\"flags\":").find_map(|(at, field)| {
+        let value = serde_json::Deserializer::from_str(&html[at + field.len()..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        layers.iter().any(|l| value.get(l).is_some()).then_some(value)
+    })?;
+    layers.iter().find_map(|layer| match flags.get(layer)?.get(key)? {
+        Value::Bool(on) => Some(*on),
+        Value::String(s) if s == "1" => Some(true),
+        Value::String(s) if s == "0" => Some(false),
+        _ => None,
     })
 }
 
@@ -357,7 +443,7 @@ impl WebClient {
                 .get(url.clone())
                 .headers(self.headers(&host, url.path()))
                 .timeout(PAGE_TIMEOUT)
-                .send()
+                .send_retrying()
                 .await?;
             let status = resp.status();
             self.page_hops.push(format!("{} {host}{}", status.as_u16(), url.path()));
@@ -386,7 +472,7 @@ impl WebClient {
             .http
             .post(service_url(CSRF_URL).as_ref())
             .headers(self.headers(service_host("messenger.360.yandex.ru"), "/csrf-token/"))
-            .send()
+            .send_retrying()
             .await?;
         let status = resp.status();
         let wait = retry_after(resp.headers());
@@ -497,17 +583,44 @@ impl WebClient {
         Ok((bytes, download.kind))
     }
 
+    /// Bytes `range` of a file of the Messenger storage (`None`: the whole file) as they come, for a
+    /// player that seeks without loading the whole file. A storage that sends the whole file
+    /// instead is read past the bytes before the range. A file larger than `limit` bytes in all,
+    /// not only in the part, is refused.
+    pub async fn file_part(&self, file_id: &str, range: Option<ByteRange>, limit: u64) -> Result<FilePart, WebError> {
+        let url = file_url(file_id, None)?;
+        let download = self.open_range(url, limit, STALL_TIMEOUT, range).await?;
+        FilePart::new(download, range)
+    }
+
     /// Requests a file; refuses it at once when its `Content-Length` is over `limit`.
-    async fn open(&self, mut url: reqwest::Url, limit: u64, stall: Duration) -> Result<Download, WebError> {
+    async fn open(&self, url: reqwest::Url, limit: u64, stall: Duration) -> Result<Download, WebError> {
+        self.open_range(url, limit, stall, None).await
+    }
+
+    /// [`WebClient::open`] of the bytes `range` of the file, when given.
+    async fn open_range(
+        &self,
+        mut url: reqwest::Url,
+        limit: u64,
+        stall: Duration,
+        range: Option<ByteRange>,
+    ) -> Result<Download, WebError> {
         let deadline = tokio::time::Instant::now() + transfer_timeout(limit);
         let mut redirects = 0;
         let resp = loop {
+            let mut headers = self.file_headers(&url);
+            if let Some(range) = range
+                && let Ok(v) = HeaderValue::from_str(&range.header())
+            {
+                headers.insert(reqwest::header::RANGE, v);
+            }
             let request = self
                 .http
                 .get(url.clone())
-                .headers(self.file_headers(&url))
+                .headers(headers)
                 .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .send();
+                .send_retrying();
             let resp = tokio::time::timeout(stall, request)
                 .await
                 .map_err(|_| WebError::Stalled)??;
@@ -524,6 +637,16 @@ impl WebClient {
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(WebError::Unauthorized);
         }
+        if range.is_some() && status == StatusCode::RANGE_NOT_SATISFIABLE {
+            let total = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(unsatisfied_size);
+            return Err(WebError::OutOfRange(total));
+        }
+        // A gateway's 5xx is a moment's: the caller may ask again.
+        check_server("file", status)?;
         if !status.is_success() {
             return Err(WebError::BadResponse(format!("file: HTTP {status}")));
         }
@@ -592,7 +715,7 @@ impl WebClient {
                 .headers(headers)
                 .body(reqwest::Body::wrap(body))
                 .timeout(transfer_timeout(bytes.len() as u64))
-                .send()
+                .send_retrying()
                 .await?;
             let status = resp.status();
             let body = response_text(resp, UPLOAD_LIMIT).await?;
@@ -798,7 +921,7 @@ impl WebClient {
             .headers(headers)
             .body(body)
             .timeout(transfer_timeout(size - from))
-            .send()
+            .send_retrying()
             .await
             .map_err(reqwest::Error::without_url)?;
         disk_logged(resp.status(), "put");
@@ -818,7 +941,7 @@ impl WebClient {
             .head(url)
             .headers(self.anonymous_headers())
             .timeout(RPC_TIMEOUT)
-            .send()
+            .send_retrying()
             .await
             .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
@@ -858,7 +981,7 @@ impl WebClient {
                 .headers(self.anonymous_headers())
                 .body(Vec::new())
                 .timeout(left.min(RPC_TIMEOUT))
-                .send()
+                .send_retrying()
                 .await
                 .map_err(|e| WebError::from(e.without_url()))
                 .and_then(|resp| {
@@ -974,7 +1097,6 @@ impl WebClient {
                     method: method.to_owned(),
                 })?,
             };
-            let form = reqwest::multipart::Form::new().text(FORM_FIELD, request.to_owned());
             let mut headers = self.headers(service_host("messenger.360.yandex.ru"), "/api/");
             if let Ok(v) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-TOKEN", v);
@@ -985,14 +1107,14 @@ impl WebClient {
             {
                 headers.insert("X-Origin-Service-ID", v);
             }
-            let resp = self
-                .http
-                .post(service_url(API_URL).as_ref())
-                .headers(headers)
-                .multipart(form)
-                .timeout(RPC_TIMEOUT)
-                .send()
-                .await?;
+            let resp = send_rebuilt(|| {
+                self.http
+                    .post(service_url(API_URL).as_ref())
+                    .headers(headers.clone())
+                    .multipart(reqwest::multipart::Form::new().text(FORM_FIELD, request.to_owned()))
+                    .timeout(RPC_TIMEOUT)
+            })
+            .await?;
             let status = resp.status();
             let wait = retry_after(resp.headers());
             if status == StatusCode::UNAUTHORIZED {
@@ -1162,6 +1284,10 @@ struct Download {
     kind: String,
     /// `Content-Length`, 0 when unknown.
     expected: u64,
+    /// `Content-Length` as said, also when 0.
+    length: Option<u64>,
+    /// `Content-Range` of a part of the file (`206`).
+    part: Option<String>,
     limit: u64,
     got: u64,
     stall: Duration,
@@ -1240,7 +1366,8 @@ async fn response_text(resp: reqwest::Response, limit: u64) -> Result<String, We
 
 impl Download {
     fn new(resp: reqwest::Response, limit: u64, stall: Duration) -> Result<Self, WebError> {
-        let expected = resp.content_length().unwrap_or(0);
+        let length = resp.content_length();
+        let expected = length.unwrap_or(0);
         if expected > limit {
             return Err(WebError::TooLarge(limit));
         }
@@ -1250,10 +1377,15 @@ impl Download {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
+        let part = (resp.status() == StatusCode::PARTIAL_CONTENT)
+            .then(|| resp.headers().get(CONTENT_RANGE)?.to_str().ok().map(str::to_owned))
+            .map(Option::unwrap_or_default);
         Ok(Self {
             resp,
             kind,
             expected,
+            length,
+            part,
             limit,
             got: 0,
             stall,
@@ -1272,6 +1404,213 @@ impl Download {
             }
         }
         Ok(chunk)
+    }
+}
+
+/// Bytes of a file asked for: from `from` to `to` inclusive (or to its end), or its last ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    From { from: u64, to: Option<u64> },
+    Last(u64),
+}
+
+impl ByteRange {
+    /// The `Range` header that asks for these bytes.
+    fn header(self) -> String {
+        match self {
+            Self::From { from, to: Some(to) } => format!("bytes={from}-{to}"),
+            Self::From { from, to: None } => format!("bytes={from}-"),
+            Self::Last(n) => format!("bytes=-{n}"),
+        }
+    }
+}
+
+/// `Content-Range` of a part (`bytes 0-99/1000`, the size may be `*`): its first and last byte
+/// and the size of the whole file, when said.
+fn content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    (first <= last && total.is_none_or(|t| last < t)).then_some((first, last, total))
+}
+
+/// The size of the file a `416` gives in its `Content-Range` (`bytes */1000`).
+fn unsatisfied_size(value: &str) -> Option<u64> {
+    value.trim().strip_prefix("bytes */")?.trim().parse().ok()
+}
+
+/// What of an answer to a request of `range` is the part asked for.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    /// Bytes of a whole file sent instead of the part, to read past first.
+    skip: u64,
+    /// The first byte of the part in the file.
+    first: u64,
+    /// How many bytes the part has, `None`: all the storage sends.
+    length: Option<u64>,
+    /// The size of the whole file, when said.
+    total: Option<u64>,
+    /// How many bytes the file has at least, by what the storage sent (before it is cut to what
+    /// was asked): a part of a file over the limit is refused, whatever bytes of it were asked.
+    seen: u64,
+}
+
+/// [`Plan`] of an answer to a request of `range` (`None`: the whole file). `part` is the
+/// `Content-Range` of a `206`, `None` for a whole file (`200`) of `length` bytes (`None`: not
+/// said). A whole file of unknown size is given as it comes, from its first byte: there is no
+/// telling where its last bytes begin.
+fn part_plan(range: Option<ByteRange>, part: Option<&str>, length: Option<u64>) -> Result<Plan, WebError> {
+    match part {
+        Some(part) => {
+            let another = || WebError::BadResponse("file: another range came".into());
+            let (sent, last, total) =
+                content_range(part).ok_or_else(|| WebError::BadResponse("file: bad Content-Range".into()))?;
+            let sent_last = last;
+            let (first, last) = match range {
+                // The last `n` bytes begin where the size says; a part from before them is read past,
+                // one from after them is not what was asked.
+                Some(ByteRange::Last(0)) => return Err(another()),
+                Some(ByteRange::Last(n)) => match total {
+                    Some(total) if sent > total.saturating_sub(n) => return Err(another()),
+                    Some(total) => (total.saturating_sub(n), last),
+                    // Of a file of unknown size, the part ends where the file does: its last `n`
+                    // bytes, the ones before them read past.
+                    None => (sent.max(last.saturating_sub(n - 1)), last),
+                },
+                Some(ByteRange::From { from, to }) => {
+                    if sent != from {
+                        return Err(another());
+                    }
+                    (sent, to.map_or(last, |to| to.min(last)))
+                }
+                None if sent != 0 => return Err(another()),
+                None => (sent, last),
+            };
+            // A part that ends before the bytes asked for begin.
+            if last < first {
+                return Err(another());
+            }
+            let bad = || WebError::BadResponse("file: bad Content-Range".into());
+            let length = (last - first).checked_add(1).ok_or_else(bad)?;
+            Ok(Plan {
+                skip: first - sent,
+                first,
+                length: Some(length),
+                total,
+                seen: sent_last.checked_add(1).ok_or_else(bad)?,
+            })
+        }
+        None => {
+            let Some(size) = length else {
+                return Ok(Plan {
+                    skip: 0,
+                    first: 0,
+                    length: None,
+                    total: None,
+                    seen: 0,
+                });
+            };
+            let (first, last) = match range {
+                None if size == 0 => (0, None),
+                None => (0, Some(size - 1)),
+                Some(ByteRange::From { from, to }) if from < size => {
+                    (from, Some(to.map_or(size - 1, |to| to.min(size - 1))))
+                }
+                Some(ByteRange::Last(n)) if n > 0 && size > 0 => (size - n.min(size), Some(size - 1)),
+                Some(_) => return Err(WebError::OutOfRange(Some(size))),
+            };
+            Ok(Plan {
+                skip: first,
+                first,
+                length: Some(last.map_or(0, |last| last - first + 1)),
+                total: Some(size),
+                seen: size,
+            })
+        }
+    }
+}
+
+/// Part of a file of the Messenger storage as it comes ([`WebClient::file_part`]).
+pub struct FilePart {
+    download: Download,
+    /// Bytes of a whole file sent instead of the part, yet to be read past.
+    skip: u64,
+    /// Bytes of the part yet to give, `None` when it goes to the end of a file of unknown size.
+    left: Option<u64>,
+    /// Where in the file the next byte given is.
+    at: u64,
+    /// The first byte of the part in the file.
+    pub first: u64,
+    /// How many bytes the part has, when known.
+    pub length: Option<u64>,
+    /// The size of the whole file, when known.
+    pub total: Option<u64>,
+}
+
+impl FilePart {
+    fn new(download: Download, range: Option<ByteRange>) -> Result<Self, WebError> {
+        let Plan {
+            skip,
+            first,
+            length,
+            total,
+            seen,
+        } = part_plan(range, download.part.as_deref(), download.length)?;
+        // The size of the whole file counts, not that of the part: a part asked for of a file too
+        // large is no way round the limit. Of a file of unknown size, where the part the storage
+        // sent ends says it, before the part is cut to the bytes asked for.
+        if total.is_some_and(|t| t > download.limit) || seen > download.limit {
+            return Err(WebError::TooLarge(download.limit));
+        }
+        Ok(Self {
+            download,
+            skip,
+            left: length,
+            at: first,
+            first,
+            length,
+            total,
+        })
+    }
+
+    /// `Content-Type` of the file, as the storage says.
+    pub fn kind(&self) -> &str {
+        &self.download.kind
+    }
+
+    /// The next piece of the part, `None` after the last one.
+    pub async fn next(&mut self) -> Result<Option<bytes::Bytes>, WebError> {
+        loop {
+            if self.left == Some(0) {
+                return Ok(None);
+            }
+            let Some(mut chunk) = self.download.next().await? else {
+                return match self.left {
+                    // The storage broke off before the end of the part.
+                    Some(_) => Err(WebError::BadResponse("file: the part ended early".into())),
+                    None => Ok(None),
+                };
+            };
+            let skipped = self.skip.min(chunk.len() as u64);
+            self.skip -= skipped;
+            chunk = chunk.slice(skipped as usize..);
+            if let Some(left) = &mut self.left {
+                chunk.truncate((*left).min(chunk.len() as u64) as usize);
+                *left -= chunk.len() as u64;
+            }
+            // Where in the file the bytes are, also of a part of a file of unknown size.
+            self.at = self.at.saturating_add(chunk.len() as u64);
+            if self.at > self.download.limit {
+                return Err(WebError::TooLarge(self.download.limit));
+            }
+            if !chunk.is_empty() {
+                return Ok(Some(chunk));
+            }
+        }
     }
 }
 
@@ -1359,6 +1698,25 @@ impl DiskFile {
                     })?;
                 self.check(size).await?;
                 Ok(bytes.into())
+            }
+        }
+    }
+
+    /// `len` bytes from byte `at`, for a look at the headers of the file; `None` when it has not
+    /// as many.
+    pub async fn read_at(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+        match self {
+            Self::Memory(bytes) => {
+                let at = usize::try_from(at).ok()?;
+                bytes.get(at..at.checked_add(len)?).map(<[u8]>::to_vec)
+            }
+            // Read where it is, not through the cursor of an upload of the same file going on.
+            Self::Open { file, cursor, .. } => {
+                let (file, cursor) = (file.clone(), cursor.clone());
+                tokio::task::spawn_blocking(move || read_exact_at(&file, &cursor, at, len))
+                    .await
+                    .ok()?
+                    .ok()
             }
         }
     }
@@ -1466,6 +1824,43 @@ fn disk_logged(status: StatusCode, step: &str) {
     }
 }
 
+/// `len` bytes of `file` from byte `at`, its cursor left as it is (on Unix; on Windows a read at a
+/// place moves the cursor, so it is held as an upload holds it).
+fn read_exact_at(file: &std::fs::File, cursor: &Mutex<()>, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let _ = cursor;
+        file.read_exact_at(&mut bytes, at)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let _cursor = cursor
+            .lock()
+            .map_err(|_| std::io::Error::other("file cursor lock poisoned"))?;
+        let mut done = 0;
+        while done < len {
+            match file.seek_read(&mut bytes[done..], at + done as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let _cursor = cursor
+            .lock()
+            .map_err(|_| std::io::Error::other("file cursor lock poisoned"))?;
+        let mut file = file;
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
 fn read_file_at(
     file: Arc<std::fs::File>,
     cursor: Arc<Mutex<()>>,
@@ -1562,6 +1957,39 @@ mod tests {
         }
     }
 
+    /// A connection that cannot be made is tried again: the request never reached the server. One
+    /// that is made and answered is not; nor one that cannot be made at all, after the tries.
+    #[tokio::test]
+    async fn a_request_whose_connection_failed_is_sent_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        // Nothing listens at first: "connection refused", as a flaky router's "No route to host".
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let resp = http.get(&url).send_retrying().await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+        // Never there: the error after the tries, a connect error.
+        let started = std::time::Instant::now();
+        let err = send_rebuilt(|| http.post(&url).body("x")).await.unwrap_err();
+        assert!(err.is_connect());
+        assert!(started.elapsed() >= Duration::from_millis(800));
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -1651,7 +2079,8 @@ mod tests {
             PageParams {
                 puid: "1130000000001".into(),
                 service_id: Some("abc-1".into()),
-                logged_in: true
+                logged_in: true,
+                scheduling: None,
             }
         );
         let numeric = r#"{"puid":1130000000001,"loggedIn":false}"#;
@@ -1662,6 +2091,43 @@ mod tests {
             parse_page_params("<html></html>"),
             Err(WebError::MissingParam("puid"))
         ));
+    }
+
+    /// The page of 2026-12-19 has `staticFlags` and `flags` of `base`, `experiments` and `runtime`
+    /// in `globalParams`, and further on a `var flags` of the experiments, all as strings: only
+    /// `globalParams.flags` counts, `runtime` over `experiments` over `base`, as in the web client.
+    #[test]
+    fn the_scheduling_flag_comes_from_the_page_flags_by_their_order() {
+        let page = |base: &str, experiments: &str, runtime: &str| {
+            format!(
+                r#"<script>var globalParams = {{"serviceId":27,"puid":"1","loggedIn":true,"staticFlags":{{"base":{{"calls":true}},"experiments":{{"enableDelayedMessages":true}},"runtime":{{}}}},"flags":{{"base":{{"importantMessages":true{base}}},"experiments":{{"enableDeletedUsers":true{experiments}}},"runtime":{{{runtime}}}}},"rawExpsResponse":{{"x":"y"}}}};</script><script>var flags = {{"enableDelayedMessages":"0"}};</script>"#
+            )
+        };
+        let flag =
+            |base, experiments, runtime| parse_page_params(&page(base, experiments, runtime)).unwrap().scheduling;
+        // As the page has it now: on in the experiments.
+        assert_eq!(flag("", r#","enableDelayedMessages":true"#, ""), Some(true));
+        assert_eq!(
+            flag(
+                r#","enableDelayedMessages":true"#,
+                r#","enableDelayedMessages":false"#,
+                ""
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            flag(
+                r#","enableDelayedMessages":false"#,
+                r#","enableDelayedMessages":"0""#,
+                r#""enableDelayedMessages":"1""#
+            ),
+            Some(true)
+        );
+        assert_eq!(flag(r#","enableDelayedMessages":true"#, "", ""), Some(true));
+        // Neither the static flags nor the later `var flags` count.
+        assert_eq!(flag("", r#","enableDelayedMessagesOnboarding":true"#, ""), None);
+        let bare = r#"<script>window.globalParams={"puid":"1","loggedIn":true}</script>"#;
+        assert_eq!(parse_page_params(bare).unwrap().scheduling, None);
     }
 
     #[test]
@@ -2546,5 +3012,331 @@ mod tests {
         assert_eq!(parse_csrf(r#"{"data":{"csrf_token":"t2"}}"#).as_deref(), Some("t2"));
         assert_eq!(parse_csrf("t3:1700000000").as_deref(), Some("t3:1700000000"));
         assert_eq!(parse_csrf("<html> login </html>"), None);
+    }
+
+    #[test]
+    fn content_range_gives_the_bytes_and_the_size() {
+        assert_eq!(content_range("bytes 0-99/1000"), Some((0, 99, Some(1000))));
+        assert_eq!(content_range("bytes 500-999/*"), Some((500, 999, None)));
+        assert_eq!(content_range("bytes 5-4/10"), None);
+        assert_eq!(content_range("bytes 0-10/10"), None);
+        assert_eq!(content_range("bytes */1000"), None);
+        assert_eq!(content_range("items 0-1/2"), None);
+        assert_eq!(content_range(""), None);
+    }
+
+    #[test]
+    fn a_part_is_cut_from_what_the_storage_sends() {
+        let from = |from, to| Some(ByteRange::From { from, to });
+        // `seen` is checked on its own below: here, the rest of the plan.
+        let plan = |skip, first, length, total| (skip, first, length, total);
+        let part_plan =
+            |range, part, length| part_plan(range, part, length).map(|p: Plan| (p.skip, p.first, p.length, p.total));
+        // A part as asked: given whole, the size from the header.
+        assert_eq!(
+            part_plan(from(100, None), Some("bytes 100-999/1000"), Some(900)).unwrap(),
+            plan(0, 100, Some(900), Some(1000))
+        );
+        // A shorter part than asked: as much as came, the size of the file still known.
+        assert_eq!(
+            part_plan(from(0, None), Some("bytes 0-99/1000"), Some(100)).unwrap(),
+            plan(0, 0, Some(100), Some(1000))
+        );
+        // A longer one: cut at the end asked for.
+        assert_eq!(
+            part_plan(from(0, Some(9)), Some("bytes 0-99/*"), Some(100)).unwrap(),
+            plan(0, 0, Some(10), None)
+        );
+        // The last bytes: wherever the storage says they begin.
+        assert_eq!(
+            part_plan(Some(ByteRange::Last(2)), Some("bytes 8-9/10"), Some(2)).unwrap(),
+            plan(0, 8, Some(2), Some(10))
+        );
+        // A wider part than the last bytes asked: the bytes before them are read past.
+        assert_eq!(
+            part_plan(Some(ByteRange::Last(2)), Some("bytes 6-9/10"), Some(4)).unwrap(),
+            plan(2, 8, Some(2), Some(10))
+        );
+        // One that begins after them, ends before them, or answers none of them, is no answer.
+        for answer in ["bytes 9-9/10", "bytes 0-3/10"] {
+            assert!(
+                part_plan(Some(ByteRange::Last(2)), Some(answer), Some(1)).is_err(),
+                "{answer}"
+            );
+        }
+        assert!(part_plan(Some(ByteRange::Last(0)), Some("bytes 9-9/10"), Some(1)).is_err());
+        // Of a file of unknown size, the last bytes are where the storage says.
+        assert_eq!(
+            part_plan(Some(ByteRange::Last(2)), Some("bytes 8-9/*"), Some(2)).unwrap(),
+            plan(0, 8, Some(2), None)
+        );
+        assert!(super::part_plan(None, Some(&format!("bytes 0-{}/*", u64::MAX)), None).is_err());
+        // The last bytes of a file of unknown size: the end of the part is its end.
+        assert_eq!(
+            part_plan(Some(ByteRange::Last(2)), Some("bytes 6-9/*"), Some(4)).unwrap(),
+            plan(2, 8, Some(2), None)
+        );
+        // How much of the file the storage showed, before the part is cut to what was asked.
+        let seen = |range, part: &str| super::part_plan(range, Some(part), None).unwrap().seen;
+        assert_eq!(seen(from(8, Some(9)), "bytes 8-11/*"), 12);
+        assert_eq!(seen(Some(ByteRange::Last(2)), "bytes 6-9/*"), 10);
+        // Another range than asked is no answer.
+        assert!(part_plan(from(100, None), Some("bytes 0-99/1000"), Some(100)).is_err());
+        assert!(part_plan(None, Some("bytes 5-9/10"), Some(5)).is_err());
+        assert!(part_plan(from(100, None), Some("nonsense"), Some(100)).is_err());
+        // The whole file instead: read past the bytes before the range.
+        assert_eq!(
+            part_plan(from(100, None), None, Some(1000)).unwrap(),
+            plan(100, 100, Some(900), Some(1000))
+        );
+        assert_eq!(
+            part_plan(from(100, Some(199)), None, Some(1000)).unwrap(),
+            plan(100, 100, Some(100), Some(1000))
+        );
+        assert_eq!(
+            part_plan(Some(ByteRange::Last(2)), None, Some(10)).unwrap(),
+            plan(8, 8, Some(2), Some(10))
+        );
+        assert_eq!(
+            part_plan(Some(ByteRange::Last(50)), None, Some(10)).unwrap(),
+            plan(0, 0, Some(10), Some(10))
+        );
+        assert_eq!(part_plan(None, None, Some(10)).unwrap(), plan(0, 0, Some(10), Some(10)));
+        // A whole file of unknown size: as it comes, from its start, whatever was asked.
+        for range in [None, from(100, None), Some(ByteRange::Last(5))] {
+            assert_eq!(part_plan(range, None, None).unwrap(), plan(0, 0, None, None));
+        }
+        for range in [from(1000, None), Some(ByteRange::Last(0))] {
+            assert!(matches!(
+                part_plan(range, None, Some(1000)),
+                Err(WebError::OutOfRange(Some(1000)))
+            ));
+        }
+        assert_eq!(from(5, None).unwrap().header(), "bytes=5-");
+        assert_eq!(from(5, Some(9)).unwrap().header(), "bytes=5-9");
+        assert_eq!(ByteRange::Last(9).header(), "bytes=-9");
+        assert_eq!(unsatisfied_size("bytes */1000"), Some(1000));
+        assert_eq!(unsatisfied_size("bytes */*"), None);
+    }
+
+    /// A storage on a local port that answers each request, on a connection of its own, with the
+    /// next of `answers`, given whole. Returns its address and the heads of the requests it got.
+    async fn storage(answers: Vec<&'static str>) -> (reqwest::Url, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file_shortterm/disk/f", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heads = asked.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                // The whole head, however many reads it takes.
+                let (mut head, mut buf) = (Vec::new(), [0u8; 512]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                heads
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = s.write_all(answer.as_bytes()).await;
+            }
+        });
+        (url, asked)
+    }
+
+    /// Bytes `range` of a file as `answer` of the storage gives them, through the request the
+    /// client makes; and the head of that request.
+    async fn read_part(
+        answer: &'static str,
+        range: Option<ByteRange>,
+        limit: u64,
+    ) -> (Result<(Vec<u8>, FilePart), WebError>, String) {
+        let (url, asked) = storage(vec![answer]).await;
+        let read = async {
+            let download = client().open_range(url, limit, STALL_TIMEOUT, range).await?;
+            let mut part = FilePart::new(download, range)?;
+            let mut got = Vec::new();
+            while let Some(chunk) = part.next().await? {
+                got.extend_from_slice(&chunk);
+            }
+            Ok((got, part))
+        };
+        let result = read.await;
+        let head = asked.lock().unwrap().pop().unwrap_or_default();
+        (result, head)
+    }
+
+    fn from(from: u64, to: Option<u64>) -> Option<ByteRange> {
+        Some(ByteRange::From { from, to })
+    }
+
+    #[tokio::test]
+    async fn a_part_comes_as_asked_whatever_the_storage_sends() {
+        let (got, head) = read_part(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\n\r\n2345",
+            from(2, None),
+            1000,
+        )
+        .await;
+        let (got, part) = got.unwrap();
+        assert!(head.contains("\r\nrange: bytes=2-\r\n"), "{head}");
+        assert_eq!(
+            (got.as_slice(), part.first, part.length, part.total),
+            (&b"2345"[..], 2, Some(4), Some(10))
+        );
+        // No range asked: none goes.
+        let (got, head) = read_part("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789", None, 1000).await;
+        assert!(!head.contains("range:"), "{head}");
+        assert_eq!(got.unwrap().0, b"0123456789");
+        // The whole file instead of the part: the bytes before it and after it are not given.
+        let (got, head) = read_part(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+            from(3, Some(6)),
+            1000,
+        )
+        .await;
+        let (got, part) = got.unwrap();
+        assert!(head.contains("\r\nrange: bytes=3-6\r\n"), "{head}");
+        assert_eq!(
+            (got.as_slice(), part.length, part.total),
+            (&b"3456"[..], Some(4), Some(10))
+        );
+        // The last bytes of a whole file: by its real size.
+        let (got, head) = read_part(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+            Some(ByteRange::Last(2)),
+            1000,
+        )
+        .await;
+        let (got, part) = got.unwrap();
+        assert!(head.contains("\r\nrange: bytes=-2\r\n"), "{head}");
+        assert_eq!((got.as_slice(), part.first), (&b"89"[..], 8));
+        // A wider part than the last bytes asked: cut to them.
+        let (got, _) = read_part(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-9/10\r\nContent-Length: 4\r\n\r\n6789",
+            Some(ByteRange::Last(2)),
+            1000,
+        )
+        .await;
+        let (got, part) = got.unwrap();
+        assert_eq!((got.as_slice(), part.first), (&b"89"[..], 8));
+        // A whole file of unknown size goes as it comes, from its start.
+        let (got, _) = read_part(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789",
+            from(5, None),
+            1000,
+        )
+        .await;
+        let (got, part) = got.unwrap();
+        assert_eq!(
+            (got.as_slice(), part.first, part.length, part.total),
+            (&b"0123456789"[..], 0, None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_part_broken_off_is_an_error_not_its_end() {
+        let (cut, _) = read_part(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\n23",
+            from(2, None),
+            1000,
+        )
+        .await;
+        assert!(cut.is_err());
+        let (past, _) = read_part(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+            from(10, None),
+            1000,
+        )
+        .await;
+        assert!(matches!(past, Err(WebError::OutOfRange(Some(10)))));
+        // The storage's own 416 gives the size, when it says it.
+        let (past, _) = read_part(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\n\r\n",
+            from(10, None),
+            1000,
+        )
+        .await;
+        assert!(matches!(past, Err(WebError::OutOfRange(Some(10)))));
+        let (past, _) = read_part(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
+            from(10, None),
+            1000,
+        )
+        .await;
+        assert!(matches!(past, Err(WebError::OutOfRange(None))));
+    }
+
+    #[tokio::test]
+    async fn the_headers_of_a_file_are_read_where_they_are_not_through_its_cursor() {
+        use std::io::{Seek, Write};
+        let path = std::env::temp_dir().join(format!("mostik-read-at-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(b"0123456789").unwrap();
+        let mut opened = std::fs::File::open(&path).unwrap();
+        let modified = opened.metadata().unwrap().modified().unwrap();
+        // An upload has got to byte 3.
+        opened.seek(std::io::SeekFrom::Start(3)).unwrap();
+        let handle = opened.try_clone().unwrap();
+        let file = DiskFile::from_open(opened, modified);
+        assert_eq!(file.read_at(6, 3).await.as_deref(), Some(&b"678"[..]));
+        assert_eq!(file.read_at(8, 5).await, None);
+        #[cfg(unix)]
+        assert_eq!((&handle).stream_position().unwrap(), 3);
+        // And the whole of it still reads from its start.
+        assert_eq!(file.read(10, 100).await.unwrap(), &b"0123456789"[..]);
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_of_the_whole_file_not_of_the_part() {
+        // A small part of a file over the limit: refused before a byte of it is given.
+        let (url, _) = storage(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/500000\r\nContent-Length: 4\r\n\r\n0123",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-11/*\r\nContent-Length: 4\r\n\r\n89ab",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-11/*\r\nContent-Length: 4\r\n\r\n89ab",
+        ])
+        .await;
+        let download = client()
+            .open_range(url.clone(), 66_000, STALL_TIMEOUT, from(0, Some(3)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            FilePart::new(download, from(0, Some(3))),
+            Err(WebError::TooLarge(66_000))
+        ));
+        // Of a file of unknown size: where the part the storage sent ends, also when fewer bytes of
+        // it were asked.
+        let download = client()
+            .open_range(url.clone(), 10, STALL_TIMEOUT, from(8, None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            FilePart::new(download, from(8, None)),
+            Err(WebError::TooLarge(10))
+        ));
+        let download = client()
+            .open_range(url, 10, STALL_TIMEOUT, from(8, Some(9)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            FilePart::new(download, from(8, Some(9))),
+            Err(WebError::TooLarge(10))
+        ));
+        let (part, _) = read_part(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\n\r\n0123",
+            from(0, None),
+            10,
+        )
+        .await;
+        assert!(part.is_ok());
     }
 }

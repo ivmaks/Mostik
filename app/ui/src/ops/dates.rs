@@ -203,10 +203,11 @@ pub fn jump_to_date(c: Ctx, id: ChatId, from: Option<Timestamp>) {
 
 /// Opens the history of chat `id` at its feed message `ts`, which the feed does not have, for the
 /// jump `token` ([`begin`]): with one page from the message on, as for a date, instead of every
-/// page back to it. Returns whether the message is there to be shown: not if it is gone, the
-/// page failed or the jump has been dropped.
-pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> bool {
-    matches!(open_from(c, id, ts, token, true).await, Ok(Some(_)))
+/// page back to it. Returns whether the message is there to be shown: `Some(false)` if the feed
+/// has no such message (it is gone, or is a reply in a thread), `None` if the page failed or the
+/// jump has been dropped.
+pub(super) async fn open_message(c: Ctx, id: &ChatId, ts: Timestamp, token: u64) -> Option<bool> {
+    open_from(c, id, ts, token, true).await.ok().map(|at| at.is_some())
 }
 
 /// [`open_message`] for a place the user left the chat at: a message deleted meanwhile opens at
@@ -451,11 +452,18 @@ pub fn jump_to_recent(c: Ctx) {
 }
 
 /// A message is being sent to the feed of chat `chat`: it shows at the bottom, with the latest
-/// messages, so a stretch open there gives way to them.
+/// messages, so a stretch open there gives way to them, and so does a jump on its way in the chat
+/// open (to a date, a message or the place left): it would take the feed back up.
 pub(super) fn to_recent_for(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) {
-    if thread.is_none() && detached(c, chat) {
-        jump_to_recent(c);
+    if thread.is_some() || c.current.with_untracked(|open| open != chat) {
+        return;
     }
+    if detached(c, chat) {
+        jump_to_recent(c);
+    } else {
+        cancel(c);
+    }
+    super::chats::drop_jump_to(c, chat);
 }
 
 /// Loads the next newer page of the stretch open in the current chat, as the user scrolls down to

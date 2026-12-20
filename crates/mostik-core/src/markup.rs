@@ -114,7 +114,7 @@ fn ends_word(rest: &str) -> bool {
 pub(crate) const GUID_LEN: usize = 36;
 
 /// Whether `s` is a Telemost user id.
-fn is_guid(s: &str) -> bool {
+pub fn is_guid(s: &str) -> bool {
     s.len() == GUID_LEN
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

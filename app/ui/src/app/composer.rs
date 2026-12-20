@@ -218,7 +218,11 @@ pub(super) fn Composer(#[prop(optional)] thread: bool) -> impl IntoView {
     });
     move || {
         if may_post.get() {
-            view! { <MessageField thread/> }.into_any()
+            view! {
+                {(!thread).then(|| view! { <super::scheduled::ScheduledPlate/> })}
+                <MessageField thread/>
+            }
+            .into_any()
         } else {
             let text = if thread {
                 tr().read_only_threads
@@ -279,13 +283,14 @@ fn MessageField(thread: bool) -> impl IntoView {
         let shown = crate::editor::value(&el);
         if shown == text {
             crate::editor::tidy(&el, &lookup);
-            return;
+            return crate::spelling::refresh(&el);
         }
         let focused = document().active_element().is_some_and(|a| a == **el);
         crate::editor::render(&el, &text, &lookup);
         if focused {
             crate::editor::set_caret(&el, utf16_len(&text));
         }
+        crate::spelling::refresh(&el);
     });
 
     // Which field this is: the open chat's composer, or the reply field of its open thread.
@@ -298,6 +303,9 @@ fn MessageField(thread: bool) -> impl IntoView {
         }
     });
     let running_here = command_running(c.running_commands, field_key);
+    // The chat's field is being scheduled: it goes neither now nor later again until Telemost answers.
+    let scheduling_here = Memo::new(move |_| !thread && ops::scheduled::pending(c, &c.current.get()));
+    let waits = move || running_here.get() || scheduling_here.get();
     let options = Memo::new(move |_| {
         field_key
             .get()
@@ -455,9 +463,13 @@ fn MessageField(thread: bool) -> impl IntoView {
         });
     };
     let submit = move || {
+        // Enter with the menu of "Send later" open picks nothing and sends nothing: the menu closes.
+        if super::scheduled::menu_open(c) {
+            return c.ctx_menu.set(None);
+        }
         let typed = draft.get_untracked().trim().to_owned();
         let with_files = ops::has_attachments(c, &c.current.get_untracked(), parent());
-        if (typed.is_empty() && !with_files) || running_here.get_untracked() {
+        if (typed.is_empty() && !with_files) || running_here.get_untracked() || scheduling_here.get_untracked() {
             return;
         }
         // Telemost has no commands: any other `/text` goes as it is, and `//text` as `/text`. A
@@ -554,6 +566,11 @@ fn MessageField(thread: bool) -> impl IntoView {
         crate::compose::attach_dropped(c);
     }
     let on_key = move |ev: web_sys::KeyboardEvent| {
+        // While the field is being scheduled, Enter neither sends nor changes it: a line break
+        // would keep the field from emptying once Telemost has taken the message.
+        if ev.key() == "Enter" && scheduling_here.get_untracked() {
+            return ev.prevent_default();
+        }
         let n = suggestions.with_untracked(Vec::len);
         if n > 0 {
             match ev.key().as_str() {
@@ -581,7 +598,10 @@ fn MessageField(thread: bool) -> impl IntoView {
         match ev.key().as_str() {
             "Enter" if crate::keys::enter_sends_message(&ev, enter_sends()) => {
                 ev.prevent_default();
-                submit();
+                // A key held down sends once: its repeats would send what the first one only closed.
+                if !ev.repeat() {
+                    submit();
+                }
             }
             // A line break of our own: the browser would put the new line in a block.
             "Enter" => {
@@ -673,6 +693,8 @@ fn MessageField(thread: bool) -> impl IntoView {
                     <crate::compose::FieldArea
                         field
                         placeholder=Signal::derive(placeholder)
+                        // Enter with the focus elsewhere (the page, a dialog) still edits the field.
+                        no_breaks=scheduling_here
                         on_input=move |text: String| {
                             remember(&text);
                             set_draft.set(text);
@@ -783,6 +805,7 @@ fn MessageField(thread: bool) -> impl IntoView {
                         </button>
                     </Show>
                     {move || running_here.get().then(|| view! { <span class="composer-hint">{tr().plugin_running}</span> })}
+                    {move || scheduling_here.get().then(|| view! { <span class="composer-hint">{tr().scheduling_now}</span> })}
                     // Follows the Enter choice in Preferences at once, not only in a field made after it.
                     <span class="composer-hint">{move || {
                         let enter_sends = c.settings.with(|s| s.enter_sends);
@@ -790,8 +813,14 @@ fn MessageField(thread: bool) -> impl IntoView {
                         if enter_sends { tr().hint_newline(&newline) } else { tr().hint_send(&send) }
                     }}</span>
                     <div class="spacer"></div>
-                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || running_here.get() { "send-group empty" } else { "send-group" }>
+                    <div class=move || if (draft.with(|d| d.trim().is_empty()) && files().is_empty()) || waits() { "send-group empty" } else { "send-group" }>
                         <button class="send" title=tr().send on:click=move |_| submit()><Icon icon=I::Send size=16/></button>
+                        // "Send later" for the text of a chat's field.
+                        {move || (!thread && ops::scheduled::offered(c)).then(|| super::scheduled::send_later_button(
+                            c,
+                            move || draft.with(|d| d.trim().is_empty()) || waits(),
+                            move || draft.with(|d| d.trim().is_empty()) && !files().is_empty(),
+                        ))}
                     </div>
                 </div>
             </div>

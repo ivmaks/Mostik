@@ -97,7 +97,8 @@ pub(super) fn TopBar() -> impl IntoView {
             filter.set(back.filter);
             found.set(back.found);
             selected.set(0);
-            open.set(back.open);
+            // Not under a dialog: Alt+← goes to another chat under Preferences too.
+            open.set(back.open && !crate::modal::shown());
             back_to.update(|n| *n += 1);
         }
         id
@@ -108,6 +109,12 @@ pub(super) fn TopBar() -> impl IntoView {
     scoped_window_listener(ev::keydown, move |e| {
         if keys::pressed(&e, Action::Search) {
             e.prevent_default();
+            // Not under a dialog: the results would be hidden by it, with Enter and Esc still theirs.
+            if crate::modal::shown() {
+                return;
+            }
+            // The avatar menu goes, or it would cover the results.
+            c.me_menu.set(false);
             if let Some(el) = input.get_untracked() {
                 let _ = el.focus();
                 open.set(true);
@@ -123,6 +130,14 @@ pub(super) fn TopBar() -> impl IntoView {
         } else if keys::pressed(&e, Action::Forward) {
             e.prevent_default();
             ops::navigate(c, false);
+        }
+    });
+    // Preferences opened (Ctrl+, goes with the search in focus) close the drop-downs: the dialog
+    // covers them, and Esc must close it, not them under it.
+    Effect::new(move |_| {
+        if c.prefs.get() {
+            open.set(false);
+            history_open.set(false);
         }
     });
     // A click outside the search and history closes their drop-downs.
@@ -167,7 +182,17 @@ pub(super) fn TopBar() -> impl IntoView {
         }
     };
     let on_key = move |e: ev::KeyboardEvent| {
-        let n = hits.with_untracked(Vec::len);
+        // Under a dialog (Tab reaches the field) Enter picks nothing hidden and Esc closes the dialog.
+        if crate::modal::shown() {
+            return;
+        }
+        // Closed results pick nothing: their hits may be of an earlier query, as one changed under
+        // Preferences.
+        let n = if open.get_untracked() {
+            hits.with_untracked(Vec::len)
+        } else {
+            0
+        };
         match e.key().as_str() {
             "Escape" => {
                 e.stop_propagation();
@@ -191,7 +216,8 @@ pub(super) fn TopBar() -> impl IntoView {
             }
             "Enter" => {
                 e.prevent_default();
-                if let Some(hit) = hits.with_untracked(|h| h.get(selected.get_untracked()).cloned()) {
+                let hit = (n > 0).then(|| hits.with_untracked(|h| h.get(selected.get_untracked()).cloned()));
+                if let Some(hit) = hit.flatten() {
                     activate(hit);
                 }
             }
@@ -223,8 +249,8 @@ pub(super) fn TopBar() -> impl IntoView {
                         node_ref=input
                         placeholder=placeholder
                         prop:value=move || c.search.get()
-                        on:focus=move |_| open.set(true)
-                        on:input=move |e| { c.search.set(event_target_value(&e)); selected.set(0); open.set(true); }
+                        on:focus=move |_| open.set(!crate::modal::shown())
+                        on:input=move |e| { c.search.set(event_target_value(&e)); selected.set(0); open.set(!crate::modal::shown()); }
                         on:keydown=on_key
                     />
                     <span class="kbd">{move || c.settings.with(|s| keys::shown(&s.shortcuts, Action::Search)).replace('+', " ")}</span>

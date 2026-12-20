@@ -46,6 +46,24 @@ impl ChatId {
         self.is_personal().then(|| ChatId(format!("110/0/{}_{parent}", self.0)))
     }
 
+    /// Inverse of [`ChatId::thread_id`]: the chat of thread chat `self` and the time of the
+    /// thread's parent message.
+    pub fn thread_of(&self) -> Option<(ChatId, Timestamp)> {
+        let (chat, ts) = if let Some(rest) = self.0.strip_prefix("100/") {
+            let (ns, tail) = rest.split_once('/')?;
+            let (uuid, ts) = tail.rsplit_once('_')?;
+            (ChatId(format!("0/{ns}/{uuid}")), ts)
+        } else {
+            let (chat, ts) = self.0.strip_prefix("110/0/")?.rsplit_once('_')?;
+            let chat = ChatId(chat.to_owned());
+            if !chat.is_personal() {
+                return None;
+            }
+            (chat, ts)
+        };
+        Some((chat, ts.parse().ok()?))
+    }
+
     pub fn is_thread(&self) -> bool {
         self.0.starts_with("100/") || self.0.starts_with("110/")
     }
@@ -118,6 +136,9 @@ pub struct PresenceInfo {
     /// not that there has been none, but that the person is to be asked about again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub heartbeat_unknown: bool,
+    /// When Telemost was told the status (µs, Telemost's clock), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_at: Option<Timestamp>,
 }
 
 /// Notifications paused on every device of the user: Telemost's "Do not disturb".
@@ -184,12 +205,15 @@ impl User {
         }
     }
 
-    /// Takes from `other` what this one lacks: a real name for a stand-in, a photo, a title.
+    /// Takes from `other` what this one lacks: a real name for a stand-in, a photo, a title, being a robot.
     /// Returns whether any field changed.
     pub fn fill_gaps(&mut self, other: User) -> bool {
         let name = !self.has_name() && other.has_name();
         let avatar = self.avatar.is_none() && other.avatar.is_some();
         let title = self.title.is_none() && other.title.is_some();
+        // A robot told so is one, also known first from where nothing said it (a member list).
+        let robot = !self.is_robot && other.is_robot;
+        self.is_robot |= robot;
         if name {
             self.display_name = other.display_name;
         }
@@ -199,7 +223,7 @@ impl User {
         if title {
             self.title = other.title;
         }
-        name || avatar || title
+        name || avatar || title || robot
     }
 
     /// Whether the name is a real one and not a stand-in: empty, the GUID or [`UNKNOWN_USER`].
@@ -385,6 +409,8 @@ pub struct Reaction {
 pub struct ThreadSummary {
     pub reply_count: u32,
     pub last_reply_ts: Timestamp,
+    /// Who replied, as far as this session knows, the one who replied last first: Telemost does
+    /// not say.
     pub participants: Vec<UserId>,
 }
 
@@ -871,6 +897,18 @@ pub struct Attachment {
     pub size: u64,
     pub width: u32,
     pub height: u32,
+    /// What the sender's app told of a video file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoHint>,
+}
+
+/// What the sender's app tells of a video file it sends (`PreviewHint.VideoPreview`): the size of
+/// its picture and how long it plays, 0 when not said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoHint {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
 }
 
 /// Person's profile from the organization directory (the "Profile" panel).
@@ -1248,17 +1286,26 @@ impl Snapshot {
         list
     }
 
-    /// Authors of the loaded replies in the thread of message `parent`, in the order they
-    /// first replied: Telemost does not say who took part in a thread.
+    /// Authors of the loaded replies in the thread of message `parent`, the one who replied last
+    /// first: Telemost does not say who took part in a thread.
     pub fn thread_participants(&self, chat: &ChatId, parent: Timestamp) -> Vec<UserId> {
-        let mut out: Vec<UserId> = Vec::new();
-        for m in self.thread_replies(chat, parent) {
-            if !out.contains(&m.author) {
-                out.push(m.author);
-            }
-        }
-        out
+        latest_authors(
+            self.messages
+                .iter()
+                .filter(|m| &m.chat_id == chat && m.thread_parent == Some(parent)),
+        )
     }
+}
+
+/// The authors of `replies`, each once, the one who replied last first.
+pub fn latest_authors<'a>(replies: impl IntoIterator<Item = &'a Message>) -> Vec<UserId> {
+    let mut list: Vec<&Message> = replies.into_iter().collect();
+    list.sort_by_key(|m| std::cmp::Reverse(m.ts));
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .filter(|m| seen.insert(&m.author))
+        .map(|m| m.author.clone())
+        .collect()
 }
 
 impl ThreadSummary {
@@ -1272,6 +1319,19 @@ impl ThreadSummary {
         if self.last_reply_ts <= known.last_reply_ts {
             self.reply_count = self.reply_count.min(known.reply_count);
         }
+    }
+
+    /// `author` replied at `ts`: first among the participants when it is the thread's latest reply
+    /// (a push that comes late does not put its author before those who replied since), else
+    /// among them where they were, or last.
+    pub fn replied(&mut self, author: &UserId, ts: Timestamp) {
+        if ts >= self.last_reply_ts {
+            self.participants.retain(|a| a != author);
+            self.participants.insert(0, author.clone());
+        } else if !self.participants.contains(author) {
+            self.participants.push(author.clone());
+        }
+        self.last_reply_ts = self.last_reply_ts.max(ts);
     }
 }
 
@@ -2010,6 +2070,19 @@ mod tests {
         }
     }
 
+    /// A robot first known from where nothing said it (a member list) becomes one once told so, and
+    /// one told so stays one.
+    #[test]
+    fn a_robot_told_so_later_is_one() {
+        let mut s = snapshot_with(vec![User::named(UserId("bot".into()), "Bot")]);
+        let mut told = User::named(UserId("bot".into()), "Bot");
+        told.is_robot = true;
+        assert!(s.learn_users(vec![told]));
+        assert!(s.users[0].is_robot);
+        assert!(!s.learn_users(vec![User::named(UserId("bot".into()), "Bot")]));
+        assert!(s.users[0].is_robot);
+    }
+
     fn role(version: u64, rights: u64) -> MyRole {
         MyRole {
             admin: false,
@@ -2516,6 +2589,7 @@ mod tests {
                 size: 1,
                 width: 0,
                 height: 0,
+                video: None,
             });
             m
         };
@@ -2749,5 +2823,35 @@ mod tests {
         let mut fresh = summary(6, 120, &[]);
         fresh.keep_known(&summary(4, 100, &["a"]));
         assert_eq!(fresh, summary(6, 120, &["a"]));
+    }
+
+    /// The faces under a thread go from the one who replied last, as in Slack.
+    #[test]
+    fn thread_participants_go_from_the_last_reply() {
+        let reply = |ts, who: &str| Message {
+            thread_parent: Some(10),
+            ..msg(who, ts)
+        };
+        let ids = |who: &[&str]| who.iter().map(|w| UserId((*w).into())).collect::<Vec<_>>();
+        let mut s = snapshot(vec![]);
+        s.messages = vec![
+            reply(30, "a"),
+            reply(20, "b"),
+            reply(40, "c"),
+            reply(50, "a"),
+            msg("d", 60),
+        ];
+        assert_eq!(s.thread_participants(&ChatId("c".into()), 10), ids(&["a", "c", "b"]));
+        let mut t = ThreadSummary {
+            reply_count: 4,
+            last_reply_ts: 50,
+            participants: ids(&["a", "b"]),
+        };
+        t.replied(&UserId("b".into()), 60);
+        assert_eq!((t.participants.clone(), t.last_reply_ts), (ids(&["b", "a"]), 60));
+        // A push that comes late: its author does not go before those who replied since.
+        t.replied(&UserId("c".into()), 55);
+        t.replied(&UserId("a".into()), 58);
+        assert_eq!((t.participants.clone(), t.last_reply_ts), (ids(&["b", "a", "c"]), 60));
     }
 }

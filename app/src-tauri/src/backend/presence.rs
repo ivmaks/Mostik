@@ -114,6 +114,7 @@ fn with_heartbeats(
         let p = out.entry(g.clone()).or_insert(mostik_core::PresenceInfo {
             status_unknown: unknown.contains(&g),
             heartbeat_unknown: false,
+            status_at: None,
             user: UserId(g),
             heartbeat_ago_ms: None,
             heartbeat_at_ms: None,
@@ -240,6 +241,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         };
         let gleb = mostik_core::PresenceInfo {
             user: UserId("gleb".into()),

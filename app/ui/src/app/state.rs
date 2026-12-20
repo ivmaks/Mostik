@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use mostik_core::scheduled::ScheduledMessage;
 use mostik_core::*;
 
 use crate::i18n::Lang;
@@ -36,11 +37,13 @@ pub struct Ctx {
     pub about: RwSignal<bool>,
     /// The "Report a bug" dialog is open.
     pub bug_report: RwSignal<bool>,
-    /// The call link to copy by hand, with what the dialog says over it: the clipboard did not take
-    /// it (#76).
-    pub call_link: RwSignal<Option<(String, &'static str)>>,
+    /// "Invite" in the call window of a call with no group chat the user adds people to: the people
+    /// picked get a direct message with the link.
+    pub call_invite: RwSignal<Option<CallInvite>>,
     /// The target of a captioned meeting link, pending a click on Join.
     pub confirm_meeting: RwSignal<Option<String>>,
+    /// The chat of a link the user is not in, offered to join.
+    pub join_link: RwSignal<Option<crate::ops::JoinOffer>>,
     /// New version of Mostik: the "Update" button in the top bar.
     pub update: RwSignal<bridge::UpdateStatus>,
     /// `true` means data from Telemost (in Tauri), `false` means demo data in a browser.
@@ -54,6 +57,11 @@ pub struct Ctx {
     pub loading_older: RwSignal<std::collections::HashSet<ChatId>>,
     /// Which replies of the threads opened are loaded, and which of them the pane shows.
     pub thread_pages: RwSignal<HashMap<crate::ops::Thread, crate::ops::ThreadPages>>,
+    /// Who replied in the threads of the feed, as pages of their latest replies told
+    /// ([`crate::ops::want_faces`]).
+    pub found_faces: RwSignal<HashMap<crate::ops::Thread, crate::ops::FoundFaces>>,
+    /// The loaded replies of the threads of the chat open, by the parent ([`crate::ops::reply_index`]).
+    pub reply_index: Memo<HashMap<Timestamp, Vec<crate::ops::Reply>>>,
     /// The open thread whose pane is to go to where it is to show ([`crate::ops::thread_spot`]), the
     /// replies being there now.
     pub thread_place: RwSignal<Option<crate::ops::Thread>>,
@@ -110,10 +118,16 @@ pub struct Ctx {
     pub kept_unread: RwSignal<crate::ops::KeptUnread>,
     /// Message being forwarded (the "Forward message" dialog).
     pub forwarding: RwSignal<Option<Message>>,
+    /// The last message the user began to send from this window outside the queue to a feed or thread on
+    /// screen (see `ops::sent_aside`): that goes to the bottom as it goes, as for one sent from the field.
+    pub sent_aside: RwSignal<Option<crate::ops::Aside>>,
     /// The tab of the chat header that is open.
     pub chat_tab: RwSignal<ChatTab>,
     /// The window's width, in pixels.
     pub win_w: RwSignal<f64>,
+    /// The views keep their size while a video is full screen and a moment after (see `screen_hold`):
+    /// what they show then is not where the user is, nor in sight.
+    pub screen_held: RwSignal<bool>,
     /// The width of the thread or profile pane ([`pane_width`]); `None` when it takes the whole
     /// column in place of the chat.
     pub pane_w: Memo<Option<f64>>,
@@ -217,6 +231,43 @@ pub struct Ctx {
     pub plugins_known: RwSignal<bool>,
     /// Texts plugins offer for the message fields, at most one per field and plugin; in memory only.
     pub offers: RwSignal<Vec<crate::ops::Offer>>,
+    /// What Telemost has scheduled to send later (see `ops::scheduled`).
+    pub scheduled: RwSignal<crate::ops::scheduled::Scheduled>,
+    /// The dialog of a custom time to send at, and what for.
+    pub schedule_pick: RwSignal<Option<SchedulePick>>,
+    /// The scheduled message whose text is being changed, and the one about to be deleted.
+    pub scheduled_edit: RwSignal<Option<ScheduledMessage>>,
+    pub scheduled_delete: RwSignal<Option<ScheduledMessage>>,
+    /// The tab "Drafts & sent" shows.
+    pub drafts_tab: RwSignal<DraftsTab>,
+}
+
+/// The tabs of "Drafts & sent", as in Slack.
+#[derive(Clone, Copy, PartialEq)]
+pub enum DraftsTab {
+    Drafts,
+    Scheduled,
+    Sent,
+}
+
+impl DraftsTab {
+    /// The tab shown: with scheduling not offered (turned off, offline) "Scheduled" is gone, and
+    /// Drafts shows instead.
+    pub fn shown(self, scheduling: bool) -> Self {
+        match self {
+            Self::Scheduled if !scheduling => Self::Drafts,
+            tab => tab,
+        }
+    }
+}
+
+/// What a custom time to send at is picked for.
+#[derive(Clone, PartialEq)]
+pub enum SchedulePick {
+    /// What the field of the chat has.
+    Field(ChatId),
+    /// A message scheduled already.
+    Move(ScheduledMessage),
 }
 
 /// A stretch of a chat's history away from its latest messages, opened by a jump to a date (see
@@ -314,6 +365,17 @@ pub enum CtxTarget {
     AddChannels,
     /// "Jump to…": the menu of the day pill whose day starts with this message.
     DayJump(Timestamp),
+    /// "Send later": the arrow next to Send in the field of the chat.
+    SendLater(ChatId),
+    /// A misspelled word of a message field, at text offsets `at` of its text `was`, and its
+    /// corrections (#99).
+    Spelling {
+        field: crate::compose::Field,
+        word: String,
+        was: String,
+        at: (u32, u32),
+        fixes: Vec<String>,
+    },
 }
 
 impl CtxMenu {
@@ -475,6 +537,21 @@ pub fn enter_sends() -> bool {
     use_context::<Ctx>().is_none_or(|c| c.settings.with_untracked(|s| s.enter_sends))
 }
 
+/// What "Invite" in the call window invites to, for the dialog that picks people.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallInvite {
+    /// The link of the call.
+    pub url: String,
+    /// The people not offered: the user, and the person of a call with a person, who is in it.
+    pub exclude: Vec<UserId>,
+    /// The call of a group chat the user is not an admin of: the dialog says why no one is added to it.
+    pub not_admin: bool,
+    /// The call window it is for (`CallInfo::generation`) and the session (`ops::calls::era`): no
+    /// invitation goes once they change.
+    pub call: u64,
+    pub era: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailsTab {
     About,
@@ -588,6 +665,15 @@ pub(super) fn empty_snapshot() -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tab of scheduled messages gone with scheduling, Drafts shows rather than its empty list.
+    #[test]
+    fn drafts_show_when_the_scheduled_tab_is_gone() {
+        assert!(DraftsTab::Scheduled.shown(false) == DraftsTab::Drafts);
+        assert!(DraftsTab::Scheduled.shown(true) == DraftsTab::Scheduled);
+        assert!(DraftsTab::Sent.shown(false) == DraftsTab::Sent);
+        assert!(DraftsTab::Drafts.shown(false) == DraftsTab::Drafts);
+    }
 
     /// The pane keeps its width while the chat has room, narrows down to its least, then takes the
     /// chat's place.
