@@ -406,6 +406,8 @@ pub struct Reaction {
 pub struct ThreadSummary {
     pub reply_count: u32,
     pub last_reply_ts: Timestamp,
+    /// Who replied, as far as this session knows, the one who replied last first: Telemost does
+    /// not say.
     pub participants: Vec<UserId>,
 }
 
@@ -1269,17 +1271,26 @@ impl Snapshot {
         list
     }
 
-    /// Authors of the loaded replies in the thread of message `parent`, in the order they
-    /// first replied: Telemost does not say who took part in a thread.
+    /// Authors of the loaded replies in the thread of message `parent`, the one who replied last
+    /// first: Telemost does not say who took part in a thread.
     pub fn thread_participants(&self, chat: &ChatId, parent: Timestamp) -> Vec<UserId> {
-        let mut out: Vec<UserId> = Vec::new();
-        for m in self.thread_replies(chat, parent) {
-            if !out.contains(&m.author) {
-                out.push(m.author);
-            }
-        }
-        out
+        latest_authors(
+            self.messages
+                .iter()
+                .filter(|m| &m.chat_id == chat && m.thread_parent == Some(parent)),
+        )
     }
+}
+
+/// The authors of `replies`, each once, the one who replied last first.
+pub fn latest_authors<'a>(replies: impl IntoIterator<Item = &'a Message>) -> Vec<UserId> {
+    let mut list: Vec<&Message> = replies.into_iter().collect();
+    list.sort_by_key(|m| std::cmp::Reverse(m.ts));
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .filter(|m| seen.insert(&m.author))
+        .map(|m| m.author.clone())
+        .collect()
 }
 
 impl ThreadSummary {
@@ -1293,6 +1304,19 @@ impl ThreadSummary {
         if self.last_reply_ts <= known.last_reply_ts {
             self.reply_count = self.reply_count.min(known.reply_count);
         }
+    }
+
+    /// `author` replied at `ts`: first among the participants when it is the thread's latest reply
+    /// (a push that comes late does not put its author before those who replied since), else
+    /// among them where they were, or last.
+    pub fn replied(&mut self, author: &UserId, ts: Timestamp) {
+        if ts >= self.last_reply_ts {
+            self.participants.retain(|a| a != author);
+            self.participants.insert(0, author.clone());
+        } else if !self.participants.contains(author) {
+            self.participants.push(author.clone());
+        }
+        self.last_reply_ts = self.last_reply_ts.max(ts);
     }
 }
 
@@ -2770,5 +2794,35 @@ mod tests {
         let mut fresh = summary(6, 120, &[]);
         fresh.keep_known(&summary(4, 100, &["a"]));
         assert_eq!(fresh, summary(6, 120, &["a"]));
+    }
+
+    /// The faces under a thread go from the one who replied last, as in Slack.
+    #[test]
+    fn thread_participants_go_from_the_last_reply() {
+        let reply = |ts, who: &str| Message {
+            thread_parent: Some(10),
+            ..msg(who, ts)
+        };
+        let ids = |who: &[&str]| who.iter().map(|w| UserId((*w).into())).collect::<Vec<_>>();
+        let mut s = snapshot(vec![]);
+        s.messages = vec![
+            reply(30, "a"),
+            reply(20, "b"),
+            reply(40, "c"),
+            reply(50, "a"),
+            msg("d", 60),
+        ];
+        assert_eq!(s.thread_participants(&ChatId("c".into()), 10), ids(&["a", "c", "b"]));
+        let mut t = ThreadSummary {
+            reply_count: 4,
+            last_reply_ts: 50,
+            participants: ids(&["a", "b"]),
+        };
+        t.replied(&UserId("b".into()), 60);
+        assert_eq!((t.participants.clone(), t.last_reply_ts), (ids(&["b", "a"]), 60));
+        // A push that comes late: its author does not go before those who replied since.
+        t.replied(&UserId("c".into()), 55);
+        t.replied(&UserId("a".into()), 58);
+        assert_eq!((t.participants.clone(), t.last_reply_ts), (ids(&["b", "a", "c"]), 60));
     }
 }

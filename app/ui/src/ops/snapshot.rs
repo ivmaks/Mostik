@@ -30,6 +30,8 @@ pub fn upsert_pushed(c: Ctx, m: Message, author: Option<User>, changed: bool) {
     let start = loaded_from(&m);
     let mut shown = true;
     let mut added = false;
+    // The last reply of the thread before this one, for what was found of its faces.
+    let mut before = None;
     c.snap.update(|s| {
         // A push carries the author's current name and photo: they replace a stand-in like
         // "Unknown user" and an old picture.
@@ -58,6 +60,14 @@ pub fn upsert_pushed(c: Ctx, m: Message, author: Option<User>, changed: bool) {
             apply::merge_pushed(&mut s.messages[i], &m);
             return;
         }
+        if let Some(parent) = m.thread_parent {
+            before = s
+                .messages
+                .iter()
+                .find(|x| x.chat_id == m.chat_id && x.ts == parent && x.thread_parent.is_none())
+                .and_then(|x| x.thread.as_ref())
+                .map(|t| t.last_reply_ts);
+        }
         added = apply::add_message(s, &m, viewing, start, change);
         shown = added;
     });
@@ -78,6 +88,7 @@ pub fn upsert_pushed(c: Ctx, m: Message, author: Option<User>, changed: bool) {
         && !change
     {
         track_thread(c, &m, parent);
+        super::thread_faces::came(c, &(m.chat_id.clone(), parent), &m.author, m.ts, before);
     }
     let viewing_reply = m.thread_parent.is_some() && open_thread == m.thread_parent;
     let seen = viewing
@@ -295,6 +306,9 @@ pub fn remove(c: Ctx, chat: &ChatId, ts: Timestamp, thread_parent: Option<Timest
         removal = r;
     });
     let parent = removal.parent;
+    if let Some(parent) = parent {
+        super::thread_faces::forget(c, chat, parent);
+    }
     // Outside the feed, as in [`upsert`]: the message, or the parent whose thread lost a reply.
     let outside = match parent {
         None => removal.message.is_none().then_some(ts),

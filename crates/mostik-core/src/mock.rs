@@ -206,7 +206,7 @@ pub fn demo(now: Timestamp) -> Snapshot {
     release_msg.thread = Some(ThreadSummary {
         reply_count: 3,
         last_reply_ts: today + 41 * MIN,
-        participants: vec![uid("vera"), uid("me"), uid("boris")],
+        participants: vec![uid("boris"), uid("me"), uid("vera")],
     });
 
     let mut edited = msg(

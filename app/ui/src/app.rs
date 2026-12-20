@@ -29,6 +29,7 @@ mod profile;
 mod rail;
 mod scheduled;
 mod sidebar;
+mod sight;
 mod state;
 mod text;
 mod timers;
@@ -118,9 +119,12 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
     let win_w = RwSignal::new(win_w);
     let (pane_w, pane_full) = pane_layout(thread, profile, win_w, sidebar_w, thread_w);
     let call_activity = RwSignal::new(Default::default());
+    let current = RwSignal::new(ChatId(String::new()));
+    // One pass over the snapshot for all the thread lines of the feed.
+    let reply_index = Memo::new(move |_| current.with(|id| snap.with(|s| ops::reply_index(s, id))));
     Ctx {
         snap,
-        current: RwSignal::new(ChatId(String::new())),
+        current,
         panes,
         thread,
         collapsed: RwSignal::new(crate::opened::load_collapsed()),
@@ -139,6 +143,8 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         exhausted: RwSignal::new(HashSet::new()),
         loading_older: RwSignal::new(Default::default()),
         thread_pages: RwSignal::new(Default::default()),
+        found_faces: RwSignal::new(Default::default()),
+        reply_index,
         thread_place: RwSignal::new(None),
         fresh: RwSignal::new(Default::default()),
         new_fading: RwSignal::new(Default::default()),

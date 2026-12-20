@@ -385,7 +385,7 @@ pub(crate) fn check_calls(c: Ctx) {
                 continue;
             }
             for _ in 0..MAX_HISTORY_PAGES {
-                let page = bridge::history(&chat.0, request, None, None).await;
+                let page = bridge::history(&chat.0, request, None, None, false).await;
                 if super::chats::connection_mark() != mark {
                     break;
                 }

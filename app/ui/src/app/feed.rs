@@ -766,7 +766,11 @@ pub(super) fn MessageList() -> impl IntoView {
                 }),
                 _ => true,
             };
-            if stick.try_get_untracked() == Some(true) || above {
+            let class = e
+                .target()
+                .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+                .map(|el| el.class_name());
+            if restores_on_load(class.as_deref(), stick.try_get_untracked() == Some(true), above) {
                 restore();
             }
         });
@@ -1010,6 +1014,15 @@ type Sending = (ChatId, Vec<(String, bool)>);
 /// another chat with messages of its own on their way.
 fn just_sent(was: &Sending, now: &Sending) -> bool {
     was.0 == now.0 && now.1.iter().any(|(id, _)| !was.1.iter().any(|(old, _)| old == id))
+}
+
+/// Whether a picture of class `class` loaded puts the view back in place: as the list follows its
+/// bottom (`stick`), or as it is `above` the message kept in place. Not a photo of a face: it takes
+/// the place kept for it (an avatar has the size of its initials), nothing moves, and the view stays
+/// where the user left it, short of the end too.
+fn restores_on_load(class: Option<&str>, stick: bool, above: bool) -> bool {
+    let face = class.is_some_and(|c| c.split_whitespace().any(|c| c == "avatar-img"));
+    !face && (stick || above)
 }
 
 /// Whether the line "New" of `list` is in its view.
@@ -1713,6 +1726,26 @@ fn DayDivider(ts: Timestamp, today: Memo<(u32, u32, u32)>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The photo of a face loading moves nothing in the feed: it does not take the view to the end
+    /// (which would read the chat); a picture of a message does.
+    #[test]
+    fn a_face_photo_keeps_the_view_where_it_is() {
+        for (class, stick, above, restores) in [
+            (Some("avatar-img"), true, true, false),
+            (Some("x avatar-img"), true, false, false),
+            (Some("media-img"), true, false, true),
+            (Some("avatar-image"), false, true, true),
+            (Some("custom-emoji"), true, false, true),
+            (None, false, false, false),
+        ] {
+            assert_eq!(
+                restores_on_load(class, stick, above),
+                restores,
+                "{class:?} {stick} {above}"
+            );
+        }
+    }
 
     #[test]
     fn a_mounted_divider_updates_when_the_day_changes() {

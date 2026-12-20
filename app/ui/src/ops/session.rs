@@ -90,6 +90,8 @@ fn apply_boot_result(c: Ctx, boot: Result<bridge::Boot, String>, auto_retry: boo
             forget_gone_chats(c, &snapshot);
             observe_notes(c, &snapshot.messages, false);
             c.snap.set(*snapshot);
+            super::thread_faces::new_session(c);
+            super::thread_faces::accepted(c);
             c.phase.set(Phase::Ready);
             c.online.set(true);
             replay_held(c, connection);
@@ -555,6 +557,7 @@ fn reconnected(c: Ctx, fresh: Snapshot) {
     c.kept_unread
         .with_untracked(|kept| c.snap.update(|s| merge_fresh(s, fresh, &deleted, kept)));
     super::sidebar::resume_folders(c);
+    super::thread_faces::accepted(c);
     check_calls(c);
     refresh_presence(c);
     load_threads(c);

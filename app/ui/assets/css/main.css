@@ -314,7 +314,8 @@
   font-size: 13px;
 }
 .thread-summary:hover { background: var(--bg); border-color: var(--border); }
-.thread-faces { display: flex; gap: 4px; flex: none; }
+/* The height of a face kept: faces that come later do not move the feed. */
+.thread-faces { display: flex; gap: 4px; flex: none; min-height: 24px; }
 .thread-count { color: var(--link); font-weight: 700; white-space: nowrap; flex: none; }
 .thread-last, .thread-open { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-last { color: var(--text-muted); }

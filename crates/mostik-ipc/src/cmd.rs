@@ -51,6 +51,12 @@ pub struct HistoryArgs {
     /// How many records at most; `None` for the page size the app picks. One message is looked
     /// for with `before` one past its time and a limit of 1.
     pub limit: Option<u32>,
+    /// A page that can wait (who replied in a thread): not asked for while Telemost wants fewer
+    /// requests ([`HELD_BACK`]), asked once over the connection there is, and only the directory
+    /// records of the authors of its messages are asked for with it, once, before it comes back:
+    /// two requests at most.
+    #[serde(default)]
+    pub spare: bool,
 }
 
 /// Just a chat: for `typing` and the other commands about a whole chat.
@@ -388,6 +394,10 @@ pub const NOT_RETURNED: &str = "Telemost did not return ";
 /// How an error starts when Telemost refused a request; `: ` and Telemost's own words follow, when
 /// it gave any.
 pub const REQUEST_REJECTED: &str = "Telemost rejected the request";
+
+/// How the error of a spare page ([`HistoryArgs::spare`]) not asked for starts: Telemost wants fewer
+/// requests for a while; the seconds left follow.
+pub const HELD_BACK: &str = "held back while Telemost wants fewer requests, seconds left: ";
 
 /// A network failure or server outage during upload, optionally after the file name.
 pub const UPLOAD_BUSY: &str = "the upload is already running";
@@ -1375,6 +1385,7 @@ mod tests {
                 after: None,
                 thread: None,
                 limit: None,
+                spare: false,
             }
         );
         let edit: EditArgs =
@@ -1460,18 +1471,20 @@ mod tests {
                 after: None,
                 thread: None,
                 limit: Some(1),
+                spare: false,
             },
-            json!({ "chatId": "c1", "before": 10, "after": null, "thread": null, "limit": 1 }),
+            json!({ "chatId": "c1", "before": 10, "after": null, "thread": null, "limit": 1, "spare": false }),
         );
         pinned(
             HistoryArgs {
                 chat_id: chat(),
                 before: None,
                 after: Some(10),
-                thread: None,
+                thread: Some(5),
                 limit: None,
+                spare: true,
             },
-            json!({ "chatId": "c1", "before": null, "after": 10, "thread": null, "limit": null }),
+            json!({ "chatId": "c1", "before": null, "after": 10, "thread": 5, "limit": null, "spare": true }),
         );
         pinned(ChatArgs { chat_id: chat() }, json!({ "chatId": "c1" }));
         pinned(

@@ -222,6 +222,11 @@ impl ThreadPages {
         self.stretches.last().is_some_and(|s| s.to == Timestamp::MAX)
     }
 
+    /// Whether the latest page is on its way.
+    pub(super) fn latest_loading(&self) -> bool {
+        self.latest.is_some()
+    }
+
     /// Whether every reply of the thread is loaded, over this connection: their number is exact.
     pub fn whole(&self) -> bool {
         let all = Stretch {

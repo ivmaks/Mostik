@@ -15,6 +15,7 @@ mod session;
 mod sidebar;
 mod snapshot;
 mod thread_check;
+mod thread_faces;
 mod thread_pages;
 mod threads;
 mod unread;
@@ -64,6 +65,7 @@ pub use sidebar::{
 pub use snapshot::add_channel;
 pub(crate) use snapshot::document_visible;
 pub use thread_check::check_thread;
+pub use thread_faces::{FoundFaces, Reply, faces, line_shown, reply_index, want_faces};
 pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.
 #[cfg(feature = "demo")]
