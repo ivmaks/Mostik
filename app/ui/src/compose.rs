@@ -128,6 +128,19 @@ impl Field {
         }
     }
 
+    /// The text of the field, if it is still in the page.
+    pub fn text(self) -> Option<String> {
+        self.area.try_get_untracked().flatten().map(|el| editor::value(&el))
+    }
+
+    /// Puts `with` in place of text offsets `at` of a misspelled word, if the field still has
+    /// the text `was` it had when the word's menu opened.
+    pub fn replace_word(self, was: &str, at: (u32, u32), with: &str) {
+        if self.text().as_deref() == Some(was) {
+            self.insert_at(with, (Some(at.0), Some(at.1)));
+        }
+    }
+
     /// Opens the "Add link" dialog for the link the caret is in, or for the selected text.
     pub fn open_link(self) {
         if let Some(el) = self.area.get_untracked() {
@@ -235,9 +248,59 @@ pub fn FieldArea(
             let _ = el.set_attribute("spellcheck", "false");
         }
     };
+    // Mostik underlines misspelled words itself where it can (#99); the browser's own checking is
+    // the fallback.
+    let own = crate::spelling::supported();
+    Effect::new(move |_| {
+        let on = c.settings.with(|s| s.spell_check);
+        if let Some(el) = area.get() {
+            crate::spelling::set_enabled(on);
+            crate::spelling::refresh(&el);
+        }
+    });
+    // The key that closed the menu of a misspelled word, held down: its repeats go no further.
+    let swallowed: StoredValue<Option<String>> = StoredValue::new(None);
+    // The field may be gone already: `blur` comes after its component is disposed (#61).
+    let recheck = move || {
+        if let Some(el) = area.try_get_untracked().flatten() {
+            crate::spelling::refresh(&el);
+        }
+    };
+    // A right click on an underlined word: its corrections instead of the browser's menu, opened
+    // once they are known, so the menu is measured with them. The word is selected, as a browser
+    // does, which also gives its offsets in the text.
+    let word_menu = move |e: ev::MouseEvent| {
+        let Some(el) = area.try_get_untracked().flatten() else {
+            return;
+        };
+        let (x, y) = (f64::from(e.client_x()), f64::from(e.client_y()));
+        let Some((range, word)) = crate::spelling::word_at(&el, x, y) else {
+            crate::spelling::menu_dropped();
+            return;
+        };
+        e.prevent_default();
+        e.stop_propagation();
+        if let Some(sel) = window().get_selection().ok().flatten() {
+            let _ = sel.remove_all_ranges();
+            let _ = sel.add_range(&range);
+        }
+        let (Some(start), Some(end)) = selection(&el) else {
+            return;
+        };
+        let was = editor::value(&el);
+        let asked = crate::spelling::menu_asked();
+        spawn_local(async move {
+            let fixes = crate::spelling::suggestions(word.clone()).await;
+            // Not over another menu opened meanwhile ("Send later" keeps the focus here).
+            let free = c.ctx_menu.with_untracked(Option::is_none);
+            if crate::spelling::menu_ready(asked) && free && field.text().as_deref() == Some(was.as_str()) {
+                crate::app::open_spelling_menu(c, (x, y), field, word, was, (start, end), fixes);
+            }
+        });
+    };
     view! {
         <div class="editor" node_ref=area contenteditable="plaintext-only" role="textbox" aria-multiline="true"
-            spellcheck=move || if c.settings.with(|s| s.spell_check) && spellable.get() { "true" } else { "false" }
+            spellcheck=move || if !own && c.settings.with(|s| s.spell_check) && spellable.get() { "true" } else { "false" }
             aria-placeholder=move || placeholder.get()
             on:input=move |_| {
                 if let Some(el) = area.get_untracked() {
@@ -247,6 +310,7 @@ pub fn FieldArea(
                         field.note(&el, before, kind);
                     }
                     on_input.run(text);
+                    crate::spelling::refresh(&el);
                 }
             }
             on:beforeinput=move |e: ev::InputEvent| {
@@ -287,6 +351,22 @@ pub fn FieldArea(
             // The window's shortcuts are not the field's: given keys like Ctrl+↑, zoom would also
             // edit the last message.
             on:keydown=move |e: ev::KeyboardEvent| {
+                // A key closes the menu of a misspelled word, open or waiting for its corrections; Esc
+                // and Enter go no further, nor do their repeats, as they would cancel an edit or send
+                // the message. A modifier alone leaves the menu: Ctrl may start Ctrl+Enter.
+                let key = e.key();
+                let modifier = matches!(key.as_str(), "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "CapsLock");
+                let closed = !modifier && (crate::spelling::menu_dropped() | crate::app::close_spelling_menu(c));
+                let stop = matches!(key.as_str(), "Escape" | "Enter");
+                if closed && stop {
+                    swallowed.set_value(Some(key.clone()));
+                }
+                let repeat = e.repeat() && swallowed.with_value(|k| k.as_deref() == Some(key.as_str()));
+                if closed && stop || repeat {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    return;
+                }
                 if !e.is_composing() && !field.undo_key(&e) && !field.hotkey(&e) && !keys::window_shortcut(&e) {
                     on_key.run(e);
                 }
@@ -299,10 +379,35 @@ pub fn FieldArea(
             // A field removed with the focus in it (the chat switched to "Files" or "Pinned") gets
             // `blur` after its component, `on_blur` with it, is disposed (#61).
             on:blur=move |_| {
+                crate::spelling::menu_dropped();
+                recheck();
                 if let Some(blur) = on_blur {
                     blur.try_run(());
                 }
             }
+            on:compositionstart=move |_| crate::spelling::set_composing(area.try_get_untracked().flatten().as_deref())
+            on:compositionend=move |_| { crate::spelling::set_composing(None); crate::spelling::refresh_all(); }
+            // The caret left the word it was typing.
+            on:keyup=move |e: ev::KeyboardEvent| {
+                if swallowed.with_value(|k| k.as_deref() == Some(e.key().as_str())) {
+                    swallowed.set_value(None);
+                }
+                recheck();
+            }
+            // A right button keeps the word under it for its menu; another drops a menu waiting
+            // for its corrections.
+            on:mousedown=move |e: ev::MouseEvent| {
+                if e.button() == 2 {
+                    if let Some(el) = area.try_get_untracked().flatten() {
+                        crate::spelling::press(&el, f64::from(e.client_x()), f64::from(e.client_y()));
+                    }
+                } else {
+                    crate::spelling::menu_dropped();
+                }
+            }
+            // Not a right button's: a browser may put the caret in the word just before its menu.
+            on:mouseup=move |e: ev::MouseEvent| if e.button() == 0 { recheck() }
+            on:contextmenu=word_menu
         ></div>
     }
 }

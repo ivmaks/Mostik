@@ -16,6 +16,7 @@ pub(crate) fn selection(area: &web_sys::HtmlElement) -> (Option<u32>, Option<u32
 /// Sets the text of the message field and puts the caret at UTF-16 offset `caret`.
 pub(crate) fn place_caret(area: &web_sys::HtmlElement, value: &str, caret: u32) {
     crate::editor::set_text(area, value, caret, &crate::custom::lookup(ctx()));
+    crate::spelling::refresh(area);
 }
 
 /// `:code` that ends at UTF-16 offset `caret` (two characters or more), for emoji suggestions.

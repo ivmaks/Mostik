@@ -283,13 +283,14 @@ fn MessageField(thread: bool) -> impl IntoView {
         let shown = crate::editor::value(&el);
         if shown == text {
             crate::editor::tidy(&el, &lookup);
-            return;
+            return crate::spelling::refresh(&el);
         }
         let focused = document().active_element().is_some_and(|a| a == **el);
         crate::editor::render(&el, &text, &lookup);
         if focused {
             crate::editor::set_caret(&el, utf16_len(&text));
         }
+        crate::spelling::refresh(&el);
     });
 
     // Which field this is: the open chat's composer, or the reply field of its open thread.

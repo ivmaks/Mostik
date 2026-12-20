@@ -367,6 +367,15 @@ pub enum CtxTarget {
     DayJump(Timestamp),
     /// "Send later": the arrow next to Send in the field of the chat.
     SendLater(ChatId),
+    /// A misspelled word of a message field, at text offsets `at` of its text `was`, and its
+    /// corrections (#99).
+    Spelling {
+        field: crate::compose::Field,
+        word: String,
+        was: String,
+        at: (u32, u32),
+        fixes: Vec<String>,
+    },
 }
 
 impl CtxMenu {

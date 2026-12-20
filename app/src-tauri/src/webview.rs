@@ -221,7 +221,8 @@ pub fn forget_site_data<R: Runtime>(window: &WebviewWindow<R>, what: SiteData) {
     }
 }
 
-/// Turns spell checking of the window's text fields on or off (#50). Only WebKitGTK needs it: it
+/// Turns WebKit's own spell checking of the window's text fields on or off (#50): what the UI falls
+/// back on where it cannot underline words itself (see `spelling.rs`). Only WebKitGTK needs it: it
 /// checks nothing until its web context is given languages. They are Russian and English, the
 /// languages people write in Telemost, and the system's. The Russian and English dictionaries come
 /// with Mostik (see `spelling.rs`), the others from the system (enchant, hunspell); a language
@@ -260,7 +261,7 @@ pub fn allow_spell_checking() {
 
 /// The locale of the user's messages: `LC_ALL`, `LC_MESSAGES` or `LANG`, as gettext reads them.
 #[cfg(target_os = "linux")]
-fn system_locale() -> String {
+pub(crate) fn system_locale() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|var| std::env::var(var).ok())
@@ -270,7 +271,7 @@ fn system_locale() -> String {
 
 /// Enchant language codes: Russian, English and the system's (`de_DE.UTF-8` gives `de_DE`), each once.
 #[cfg(any(target_os = "linux", test))]
-fn spelling_languages(locale: &str) -> Vec<String> {
+pub(crate) fn spelling_languages(locale: &str) -> Vec<String> {
     let system = locale.split(['.', '@']).next().unwrap_or_default();
     let mut languages = vec!["ru_RU".to_owned(), "en_US".to_owned()];
     let plain = |l: &str| l.len() >= 2 && l.chars().all(|c| c.is_ascii_alphabetic() || c == '_');

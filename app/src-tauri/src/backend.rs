@@ -36,6 +36,7 @@ pub mod presence;
 pub mod report;
 pub mod scheduled;
 pub mod service;
+pub mod speller;
 pub mod threads;
 pub mod video;
 pub mod voice;

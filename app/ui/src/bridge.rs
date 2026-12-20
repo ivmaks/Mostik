@@ -377,6 +377,21 @@ pub async fn set_unread_badge(badge: UnreadBadge, count: u32) -> Result<(), Stri
 }
 
 /// Window zoom: in the app it is the webview zoom, like Ctrl+= in Slack.
+/// Whether each word is spelled right (see [`crate::spelling`]).
+pub async fn check_spelling(words: Vec<String>) -> Result<Vec<bool>, String> {
+    call::<cmd::CheckSpelling>(cmd::WordsArgs { words }).await
+}
+
+/// Corrections for a misspelled word.
+pub async fn spelling_suggestions(word: String) -> Result<Vec<String>, String> {
+    call::<cmd::SpellingSuggestions>(cmd::WordArgs { word }).await
+}
+
+/// Adds a word to the user's own dictionary.
+pub async fn learn_spelling(word: String) -> Result<(), String> {
+    call::<cmd::LearnSpelling>(cmd::WordArgs { word }).await
+}
+
 pub async fn set_zoom(percent: u32) -> Result<(), String> {
     let args = cmd::ZoomArgs {
         scale: f64::from(percent) / 100.0,

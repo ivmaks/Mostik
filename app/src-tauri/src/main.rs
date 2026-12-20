@@ -16,7 +16,6 @@ mod login;
 mod mcp;
 mod ring;
 mod sound;
-#[cfg(target_os = "linux")]
 mod spelling;
 mod update;
 mod voice;
@@ -574,6 +573,9 @@ fn main() {
             backend::threads::mark_thread_read,
             backend::prefs::set_preferences,
             backend::prefs::set_zoom,
+            backend::speller::check_spelling,
+            backend::speller::spelling_suggestions,
+            backend::speller::learn_spelling,
             backend::prefs::set_window_title,
             backend::prefs::set_unread_badge,
             backend::chats::user_profile,

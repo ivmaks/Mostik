@@ -76,6 +76,7 @@ use dialogs::{
 use feed::{ChannelHeader, MessageList, PinsView};
 use files::FilesView;
 use menus::ContextMenu;
+pub(crate) use menus::{close_spelling_menu, open_spelling_menu};
 use org::ORG_KEY;
 use plugin_chat::PluginChatView;
 pub(crate) use plugin_chat::open_plugin_chat;

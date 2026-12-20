@@ -58,6 +58,9 @@ ogg = "0.9"
 opus-rs = "=0.1.42"
 serde.workspace = true
 serde_json.workspace = true
+# Spelling, checked here on every system with the hunspell dictionaries Mostik carries (see
+# spelling.rs, #99): a pure Rust reader of them, from the Helix editor.
+spellbook = "0.4.2"
 # Plugins: the hash of a module and of a plugin's ID (its directory), and the chat IDs a plugin
 # sees, keyed per plugin (HMAC with a random key); the picture of a plugin as the page gets it.
 # Already in the tree.

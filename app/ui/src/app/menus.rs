@@ -105,6 +105,13 @@ pub(super) fn ContextMenu(menu: CtxMenu) -> impl IntoView {
         }
         CtxTarget::DayJump(day) => day_menu_items(c, day).into_any(),
         CtxTarget::SendLater(chat) => super::scheduled::send_later_items(c, chat).into_any(),
+        CtxTarget::Spelling {
+            field,
+            word,
+            was,
+            at,
+            fixes,
+        } => spelling_menu_items(c, field, word, was, at, fixes).into_any(),
     };
     view! {
         <div class="popover menu ctx-menu" class:subs-left=subs_left class:header-menu=end class:day-menu=center node_ref=node
@@ -112,6 +119,74 @@ pub(super) fn ContextMenu(menu: CtxMenu) -> impl IntoView {
             on:contextmenu=|e| e.prevent_default()>
             {items}
         </div>
+    }
+}
+
+/// Opens the menu of misspelled `word` of `field` at point `(x, y)`, for text offsets `at` of its
+/// text `was` (#99).
+pub(crate) fn open_spelling_menu(
+    c: Ctx,
+    (x, y): (f64, f64),
+    field: crate::compose::Field,
+    word: String,
+    was: String,
+    at: (u32, u32),
+    fixes: Vec<String>,
+) {
+    c.ctx_menu.set(Some(CtxMenu {
+        x,
+        y,
+        target: CtxTarget::Spelling {
+            field,
+            word,
+            was,
+            at,
+            fixes,
+        },
+    }));
+}
+
+/// Closes the menu of a misspelled word, if it is open; returns whether it was.
+pub(crate) fn close_spelling_menu(c: Ctx) -> bool {
+    let open = c.ctx_menu.with_untracked(|m| {
+        matches!(
+            m,
+            Some(CtxMenu {
+                target: CtxTarget::Spelling { .. },
+                ..
+            })
+        )
+    });
+    if open {
+        close_menus(c);
+    }
+    open
+}
+
+/// The menu of a misspelled word, as a browser's: its corrections, then "Add to dictionary".
+fn spelling_menu_items(
+    c: Ctx,
+    field: crate::compose::Field,
+    word: String,
+    was: String,
+    at: (u32, u32),
+    fixes: Vec<String>,
+) -> impl IntoView {
+    let none = fixes.is_empty();
+    let fixes = fixes
+        .into_iter()
+        .map(|fix| {
+            let (was, shown) = (was.clone(), fix.clone());
+            view! {
+                <button class="spelling-fix" on:click=move |_| { close_menus(c); field.replace_word(&was, at, &fix); }>{shown}</button>
+            }
+        })
+        .collect_view();
+    view! {
+        {none.then(|| view! { <div class="menu-label">{tr().spelling_none}</div> })}
+        {fixes}
+        <div class="menu-sep"></div>
+        <button on:click=move |_| { close_menus(c); crate::spelling::learn(word.clone()); }>{tr().spelling_learn}</button>
     }
 }
 

@@ -757,6 +757,22 @@ pub struct ZoomArgs {
     pub scale: f64,
 }
 
+// Spelling.
+
+/// Words of a message field to check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WordsArgs {
+    pub words: Vec<String>,
+}
+
+/// One word: to correct or to add to the user's dictionary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WordArgs {
+    pub word: String,
+}
+
 // Custom emoji.
 
 /// A new custom emoji: a picked image ([`crate::PendingFile::path`]) and its name.
@@ -1225,6 +1241,14 @@ commands! {
     SetWindowTitle = "set_window_title", TitleArgs => ();
     SetUnreadBadge = "set_unread_badge", BadgeArgs => ();
     SetZoom = "set_zoom", ZoomArgs => ();
+
+    // Spelling, which Mostik checks itself on every system (#99).
+    /// Whether each word is spelled right, in order.
+    CheckSpelling = "check_spelling", WordsArgs => Vec<bool>;
+    /// Corrections for a misspelled word, the likeliest first.
+    SpellingSuggestions = "spelling_suggestions", WordArgs => Vec<String>;
+    /// Adds a word to the user's own dictionary.
+    LearnSpelling = "learn_spelling", WordArgs => ();
 
     // Custom emoji.
     CustomEmoji = "custom_emoji", () => Vec<EmojiSet>;

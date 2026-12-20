@@ -17,6 +17,7 @@ mod ops;
 mod order;
 mod ring;
 mod settings;
+mod spelling;
 mod storage;
 mod text_edit;
 mod time;
