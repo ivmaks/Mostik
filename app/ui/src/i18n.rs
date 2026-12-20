@@ -570,6 +570,7 @@ pub struct Tr {
     pub err_status: &'static str,
     pub for_your_org: &'static str,
     pub status_recent: &'static str,
+    pub recent_remove: &'static str,
     pub status_presets: [(&'static str, &'static str); 5],
     pub p_sound: &'static str,
     pub attach: &'static str,
@@ -1359,6 +1360,7 @@ pub static RU: Tr = Tr {
     err_status: "Не удалось изменить статус",
     for_your_org: "Предложения",
     status_recent: "Недавние",
+    recent_remove: "Убрать из недавних",
     status_presets: [
         ("🗓️", "На встрече"),
         ("🚌", "В дороге"),
@@ -2151,6 +2153,7 @@ pub static EN: Tr = Tr {
     err_status: "Couldn't change the status",
     for_your_org: "For your organization",
     status_recent: "Recent",
+    recent_remove: "Remove from recent",
     status_presets: [
         ("🗓️", "In a meeting"),
         ("🚌", "Commuting"),
