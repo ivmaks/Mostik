@@ -67,7 +67,6 @@ fn resume_point(at: f64) -> Option<f64> {
 #[derive(Clone, Copy, Debug)]
 struct Seen {
     paused: bool,
-    seeking: bool,
     ended: bool,
     /// Where it is, in seconds.
     at: f64,
@@ -79,22 +78,23 @@ impl Seen {
     fn of(el: &web_sys::HtmlVideoElement) -> Self {
         Self {
             paused: el.paused(),
-            seeking: el.seeking(),
             ended: el.ended(),
             at: el.current_time(),
             visible: crate::ops::document_visible(),
         }
     }
 
-    /// Whether it is to move on: playing, in sight.
+    /// Whether it is to move on: playing, in sight. A seek of a playing video too: WebKit may never
+    /// end one whose bytes do not come, saying nothing.
     fn playing(self) -> bool {
-        !self.paused && !self.seeking && !self.ended && self.visible
+        !self.paused && !self.ended && self.visible
     }
 }
 
 /// The watch over a playing video: whether it moves on. The time from when it began to play or
-/// last moved counts; a pause, a seek, the end or the window hidden end the count, and playing on
-/// after them begins a new one. One count at a time: a timer of an earlier one says nothing.
+/// last moved counts; a pause, the end or the window hidden end the count, and playing on after
+/// them begins a new one, as each seek does. One count at a time: a timer of an earlier one says
+/// nothing.
 #[derive(Clone, Copy, Debug, Default)]
 struct Watch {
     /// The count of the counts and of what ended them.
@@ -281,6 +281,12 @@ enum Stage {
     Failed,
 }
 
+thread_local! {
+    /// Counts the presses of ▶ in the window: an address that comes for an earlier one, another
+    /// video having been pressed since, does not play (it would pause the one chosen last).
+    static PRESSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A player that is to go: it stops loading at once, not when the card goes (WebKit keeps
 /// loading a `<video>` taken out of the page while anything holds it). Also as the card goes.
 fn release(player: NodeRef<html::Video>) {
@@ -314,6 +320,8 @@ pub(super) fn VideoCard(file: Attachment) -> impl IntoView {
     let resume = StoredValue::new(Resume::default());
     let watch = StoredValue::new(Watch::default());
     let player = NodeRef::<html::Video>::new();
+    // The frame shown last, under the player (see `hold_frame`).
+    let held = NodeRef::<html::Canvas>::new();
     on_cleanup(move || release(player));
     // Telemost's preview of the video: a frame of it, when it has made one.
     let poster = if c.live {
@@ -332,11 +340,20 @@ pub(super) fn VideoCard(file: Attachment) -> impl IntoView {
                 return;
             }
             stage.set(Stage::Opening);
+            let pressed = PRESSED.with(|p| {
+                p.set(p.get() + 1);
+                p.get()
+            });
             let (id, name) = (id.clone(), name.clone());
             spawn_local(async move {
                 let got = bridge::video_address(&id, &name).await;
                 // The card went meanwhile (another chat, the thread closed, a sign-out).
                 if stage.try_get_untracked() != Some(Stage::Opening) {
+                    return;
+                }
+                // Another video pressed since: this one stays as it was.
+                if PRESSED.with(std::cell::Cell::get) != pressed {
+                    stage.set(Stage::Poster);
                     return;
                 }
                 match got {
@@ -354,6 +371,11 @@ pub(super) fn VideoCard(file: Attachment) -> impl IntoView {
     };
     // The video stopped short: the card says so and offers to go on from where it was.
     let fail = move |el: &web_sys::HtmlVideoElement| {
+        // The frame kept goes with the player: its memory too.
+        if let Some(canvas) = held.try_get_untracked().flatten() {
+            canvas.set_width(0);
+            canvas.set_height(0);
+        }
         let at = el.current_time();
         resume.update_value(|r| r.stopped(at));
         watch.update_value(Watch::settle);
@@ -382,7 +404,66 @@ pub(super) fn VideoCard(file: Attachment) -> impl IntoView {
             watch_play(el);
         }
     };
-    let settle = move |_| watch.update_value(Watch::settle);
+    // The frame shown now, kept under the player. At a seek WebKit drops the frame it shows, and one
+    // of the hardware decoder it cannot copy: till the next one the player shows nothing, and dragging
+    // along the seek bar the picture blinks black. Kept as the user takes hold of the player (its
+    // seek bar too), after each seek and at a pause; at most so wide, for the memory.
+    // Whether a frame was kept.
+    let hold_frame = move || {
+        const MOST: f64 = 1280.0;
+        // The card may be gone by a frame later (another chat, the thread closed).
+        let (Some(el), Some(canvas)) = (player.try_get_untracked().flatten(), held.try_get_untracked().flatten())
+        else {
+            return false;
+        };
+        // HAVE_CURRENT_DATA: a frame to keep.
+        if el.ready_state() < 2 || el.video_width() == 0 || el.video_height() == 0 {
+            return false;
+        }
+        let (w, h) = (f64::from(el.video_width()), f64::from(el.video_height()));
+        let k = (MOST / w).min(MOST / h).min(1.0);
+        let (cw, ch) = ((w * k).round() as u32, (h * k).round() as u32);
+        if (canvas.width(), canvas.height()) != (cw, ch) {
+            canvas.set_width(cw);
+            canvas.set_height(ch);
+        }
+        use wasm_bindgen::JsCast;
+        if let Ok(Some(ctx)) = canvas.get_context("2d")
+            && let Ok(ctx) = ctx.dyn_into::<web_sys::CanvasRenderingContext2d>()
+        {
+            return ctx
+                .draw_image_with_html_video_element_and_dw_and_dh(&el, 0.0, 0.0, f64::from(cw), f64::from(ch))
+                .is_ok();
+        }
+        false
+    };
+    // One copy for the seeks of a frame: dragging along the seek bar seeks again and again. The
+    // frame of the new place may come a few frames after the seek ends: looked for until then.
+    let hold_due = StoredValue::new(false);
+    fn hold_on(hold_due: StoredValue<bool>, hold_frame: impl Fn() -> bool + Copy + 'static, tries: u32) {
+        request_animation_frame(move || {
+            if hold_frame() || tries == 0 {
+                hold_due.try_set_value(false);
+            } else {
+                hold_on(hold_due, hold_frame, tries - 1);
+            }
+        });
+    }
+    let hold_next_frame = move || {
+        if hold_due.try_get_value() == Some(false) {
+            hold_due.try_set_value(true);
+            hold_on(hold_due, hold_frame, 10);
+        }
+    };
+    let settle = move |_| {
+        watch.update_value(Watch::settle);
+        hold_frame();
+    };
+    // The first frame, kept at once: a seek of its own (going on from where it stopped) or by the
+    // keys comes before any press.
+    let first_frame = move |_| {
+        hold_frame();
+    };
     let moved = move |_| {
         if let Some(el) = player.get_untracked() {
             let at = el.current_time();
@@ -417,14 +498,21 @@ pub(super) fn VideoCard(file: Attachment) -> impl IntoView {
             .filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)))
             .collect();
         if let Some(at) = resume.try_update_value(|r| r.go(&seekable, monotonic_ms())).flatten() {
+            hold_frame();
             el.set_current_time(at);
         }
     };
     let seeking = move |_| {
         watch.update_value(Watch::settle);
         resume.update_value(Resume::seeking);
+        // Counted from the place it seeks to: one that never ends ends the video.
+        if let Some(el) = player.get_untracked() {
+            watch_play(el);
+        }
     };
     let seeked = move |_| {
+        // The frame of the new place, once it shows.
+        hold_next_frame();
         let Some(el) = player.get_untracked() else { return };
         resume.update_value(|r| r.seeked(el.current_time()));
         // Playing on from there.
@@ -508,7 +596,10 @@ pub(super) fn VideoCard(file: Attachment) -> impl IntoView {
                         .into_any()
                     }
                     Stage::Playing => view! {
+                        <canvas node_ref=held class="video-held" aria-hidden="true"></canvas>
                         <video node_ref=player src=address.get_untracked() controls autoplay playsinline
+                            on:pointerdown=move |_| { hold_frame(); } on:keydown=move |_| { hold_frame(); }
+                            on:loadeddata=first_frame
                             preload="auto" on:loadedmetadata=loaded on:error=stopped on:ended=ended
                             on:playing=playing on:waiting=playing on:timeupdate=moved on:pause=settle
                             on:seeking=seeking
@@ -612,7 +703,6 @@ mod tests {
     fn seen(at: f64) -> Seen {
         Seen {
             paused: false,
-            seeking: false,
             ended: false,
             at,
             visible: true,
@@ -635,10 +725,6 @@ mod tests {
         for still in [
             Seen {
                 paused: true,
-                ..seen(12.7)
-            },
-            Seen {
-                seeking: true,
                 ..seen(12.7)
             },
             Seen {
