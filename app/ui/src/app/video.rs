@@ -254,7 +254,7 @@ impl Resume {
 }
 
 /// The time to count intervals by, in milliseconds: not moved by the system clock.
-fn monotonic_ms() -> f64 {
+pub(super) fn monotonic_ms() -> f64 {
     web_sys::window()
         .and_then(|w| w.performance())
         .map_or_else(js_sys::Date::now, |p| p.now())

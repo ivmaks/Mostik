@@ -28,6 +28,7 @@ mod preferences;
 mod profile;
 mod rail;
 mod scheduled;
+mod screen_hold;
 mod sidebar;
 mod sight;
 mod state;
@@ -180,6 +181,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         sent_aside: RwSignal::new(None),
         chat_tab: RwSignal::new(ChatTab::Messages),
         win_w,
+        screen_held: RwSignal::new(false),
         pane_w,
         pane_full,
         browsing: RwSignal::new(false),
@@ -471,7 +473,8 @@ pub fn App() -> impl IntoView {
     // Dragging the sidebar and thread borders.
     let drag_to = move |x: f64| {
         let Some(drag) = c.dragging.get_untracked() else { return };
-        let total = window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0);
+        // The width the views have: the window's, or the one they keep a moment after full screen.
+        let total = c.win_w.get_untracked();
         match drag {
             Drag::Sidebar => c.sidebar_w.set((x - RAIL_W).clamp(SIDEBAR_RANGE.0, SIDEBAR_RANGE.1)),
             Drag::Thread => {
@@ -673,10 +676,8 @@ pub fn App() -> impl IntoView {
         ops::read_end(c);
         ops::recount_soon(c);
     });
-    scoped_window_listener(ev::resize, move |_| {
-        c.ctx_menu.set(None);
-        c.win_w.set(window_width());
-    });
+    scoped_window_listener(ev::resize, move |_| c.ctx_menu.set(None));
+    screen_hold::follow_window_size(c);
 
     if live {
         ops::subscribe(c);
