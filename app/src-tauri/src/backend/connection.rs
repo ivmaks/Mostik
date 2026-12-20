@@ -126,10 +126,23 @@ fn store_unavailable(error: String) -> String {
 /// that matches nobody.
 pub(crate) const UNKNOWN_ME: &str = "me";
 
+/// Whether `id` names an account: a Telemost user id (as the text of a mention has one), not the
+/// stand-in [`UNKNOWN_ME`], an empty or nil one, or anything else Telemost may send in its place.
+pub(crate) fn known_account(id: &str) -> bool {
+    mostik_core::markup::is_guid(id) && id.bytes().any(|b| b != b'0' && b != b'-')
+}
+
 /// Makes `live` the connection and starts its work: the heartbeat (once per run) and the service
 /// chats, which also catches up on their changes made while offline. `false` when session
-/// `generation` has ended meanwhile.
-async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live) -> bool {
+/// `generation` has ended meanwhile. The files the UI may save and play are those of its account
+/// from then on: of `messages` (its snapshot), and of the messages pushed while it connected.
+async fn install(
+    app: &AppHandle,
+    state: &AppState,
+    generation: u64,
+    live: Live,
+    messages: &[mostik_core::Message],
+) -> bool {
     // Chats left while offline (on another device): the grants of them end (see below).
     let known: Option<std::collections::BTreeSet<String>> =
         live.shared.lock().ok().map(|sh| sh.titles.keys().cloned().collect());
@@ -149,9 +162,17 @@ async fn install(app: &AppHandle, state: &AppState, generation: u64, live: Live)
             super::files::end_session(state);
             super::plugins::end_account(app);
         }
+        // The videos of the account before stop, and their addresses go: also when neither account
+        // was named, for then the two connections may be two people (see `files::Owner`).
+        super::video::switch(slot.as_ref().map(|l| l.owner()).as_ref(), &live.owner());
         if let Some(known) = &known {
             super::plugins::keep_chats(app, Some(generation), |c| known.contains(c));
         }
+        // Only a connection that is made changes whose the files are: one that closed at once has
+        // no say over those of the account before.
+        // The files known first, the connection's list after, as everywhere: a push that finds the
+        // list gone waits for the files to be this connection's.
+        super::files::install_files(&state.known_files, &live.shared, &live.owner(), messages);
         // A call opened under another account is not this one's to show or invite to.
         crate::call::note_account(app, super::call_owner(&live));
         *slot = Some(live.clone());
@@ -272,12 +293,13 @@ pub async fn logout(app: AppHandle, state: tauri::State<'_, AppState>) -> Result
 /// accepts; the caller has started a new generation already, so the work of the old one stops.
 /// What the session holds in memory goes: the connection (returned, for a sign-out to reach
 /// Yandex ID with its cookies), the call and its browser profile with the cookies, the voice
-/// player, the incoming ring, the files the user allowed for sending and saving, the people
-/// fetched and the chats plugins were allowed to read.
+/// player, the addresses videos play from, the incoming ring, the files the user allowed for
+/// sending and saving, the people fetched and the chats plugins were allowed to read.
 async fn end_session(app: &AppHandle, state: &AppState) -> Option<Arc<Live>> {
     // The plugins' grants first, before anything is waited for.
     super::plugins::end_session(state);
     super::voice::forget();
+    super::video::forget();
     let live = state.live.lock().await.take();
     super::files::end_session(state);
     call::shutdown_session(app).await;
@@ -354,7 +376,7 @@ async fn connect(
     match connect_probed(app, state, jar, generation).await {
         Ok((snapshot, live)) => {
             let connection = number_of(&live.shared);
-            if !install(app, state, generation, live).await {
+            if !install(app, state, generation, live, &snapshot.messages).await {
                 return Ok(Boot::NeedLogin { reason: None });
             }
             // The UI starts afresh with this chat list: nothing in it is news to notify of.
@@ -458,7 +480,7 @@ async fn reconnect(app: &AppHandle, state: &AppState, generation: u64) -> bool {
             Ok((_, live)) if live.xiva.is_closed() => eprintln!("reconnect: the new connection closed at once"),
             Ok((snapshot, live)) => {
                 let shared = live.shared.clone();
-                if !install(app, state, generation, live).await {
+                if !install(app, state, generation, live, &snapshot.messages).await {
                     return false;
                 }
                 emit_live(app, number_of(&shared), LiveEvent::Connection { online: true });
@@ -570,7 +592,11 @@ async fn whoami(xiva: &XivaClient, probe: &mut Value) -> Value {
         let who = xiva.call("whoami", &json!({ "RequestId": request_id() }), 10).await;
         attempts.push(who.as_ref().map(shape).unwrap_or_else(err_json));
         match who {
-            Ok(v) if v.pointer("/UserInfo/Guid").and_then(Value::as_str).is_some() => {
+            Ok(v)
+                if v.pointer("/UserInfo/Guid")
+                    .and_then(Value::as_str)
+                    .is_some_and(known_account) =>
+            {
                 probe["ws_whoami"] = json!(attempts);
                 return v;
             }
@@ -592,13 +618,6 @@ async fn connect_probed(
     let mut probe = json!({ "client": identity::ua_suffix() });
     let result = connect_inner(app, state, jar, generation, &mut probe).await;
     write_probe(app, "probe.json", &probe);
-    // Checked under the lock: a sign-out renews the session first and clears the files after.
-    if let Ok((snapshot, _)) = &result
-        && let Ok(mut known) = state.known_files.lock()
-        && state.session.is_current(generation)
-    {
-        known.note(&snapshot.me, &snapshot.messages);
-    }
     if let Ok((snapshot, _)) = &result {
         super::calls::with_calls(state, generation, |known| known.adopt(&snapshot.me));
         super::calls::note_calls(state, generation, &snapshot.me, &snapshot.messages, false);
@@ -659,6 +678,7 @@ async fn connect_inner(
 
     let shared = Arc::new(StdMutex::new(Shared {
         connection: CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1,
+        early_files: Some(Vec::new()),
         ..Shared::default()
     }));
     let (handler_app, handler_shared, diag) = (app.clone(), shared.clone(), state.diag_events.clone());
@@ -688,9 +708,15 @@ async fn connect_inner(
 
     // Without `whoami` every direct chat would show its first member, often yourself: take the
     // GUID from the chat IDs and the name, photo and organization from the directory instead.
-    let (who, known_me) = match who.pointer("/UserInfo/Guid").and_then(Value::as_str).map(str::to_owned) {
+    // An empty or strange ID names nobody: then the history says who it is, if it can.
+    let guid = who
+        .pointer("/UserInfo/Guid")
+        .and_then(Value::as_str)
+        .filter(|g| known_account(g))
+        .map(str::to_owned);
+    let (who, known_me) = match guid {
         Some(guid) => (who, Some(UserId(guid))),
-        None => match convert::own_guid(&list) {
+        None => match convert::own_guid(&list).filter(|me| known_account(&me.0)) {
             Some(me) => {
                 let profile = web.rpc("get_users_data", json!({ "guids": [me.0] })).await;
                 probe["me_fallback"] = profile.as_ref().map(shape).unwrap_or_else(err_json);
@@ -884,6 +910,7 @@ async fn connect_inner(
             web,
             xiva,
             me: me_id,
+            session: generation,
             user_agent: ua,
             service_id: page.service_id,
             scheduling: page.scheduling,

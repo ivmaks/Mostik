@@ -8,6 +8,7 @@ pub mod convert;
 pub mod diag;
 pub mod endpoints;
 pub mod identity;
+pub mod media;
 pub mod net;
 pub mod passport;
 pub mod rpc;

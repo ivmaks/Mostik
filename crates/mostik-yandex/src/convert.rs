@@ -251,6 +251,26 @@ fn attachment(kind: AttachmentKind, v: &Value) -> Option<Attachment> {
         size: n(info, &["Size"]).unwrap_or(0),
         width: count32(n(v, &["Width"]).unwrap_or(0)),
         height: count32(n(v, &["Height"]).unwrap_or(0)),
+        video: (kind == AttachmentKind::File).then(|| video_hint(v)).flatten(),
+    })
+}
+
+/// The longest video the hint of a file may say: a day.
+const MAX_VIDEO_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// `MiscFile.PreviewHint.VideoPreview` of a file, as the web client reads it: the size of the
+/// picture and the length. Its `BlurHash` (a ThumbHash in fact) is not used.
+fn video_hint(file: &Value) -> Option<VideoHint> {
+    // Only a hint that is one: `null` or anything else does not make a file a video.
+    let hint = file.pointer("/PreviewHint/VideoPreview").filter(|h| h.is_object())?;
+    Some(VideoHint {
+        width: count32(n(hint, &["Width"]).unwrap_or(0)),
+        height: count32(n(hint, &["Height"]).unwrap_or(0)),
+        // A 64-bit number may come as a string, as protobuf JSON writes one.
+        duration_ms: n(hint, &["DurationMs"])
+            .or_else(|| s(hint, &["DurationMs"])?.parse().ok())
+            .unwrap_or(0)
+            .min(MAX_VIDEO_MS),
     })
 }
 
@@ -2794,6 +2814,43 @@ mod tests {
                 );
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The hint of a video file, as the web client sends it, comes with the file; an image or a
+    /// file without one has none.
+    #[test]
+    fn a_video_file_keeps_its_hint() {
+        let message = |file: Value| {
+            let v = json!({"ClientMessage": {"Plain": {"ChatId": "c", "MiscFile": file}},
+                "ServerMessageInfo": {"Timestamp": 1, "From": {"Guid": "u"}}});
+            match from_push(&v, None) {
+                Some(LiveEvent::Upsert { message, .. }) => message.attachments.into_iter().next().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let video = message(json!({"FileInfo": {"Id2": "disk/v1", "Name": "clip.mp4", "Size": 5000},
+            "PreviewHint": {"VideoPreview": {"Width": 1920, "Height": 1080, "DurationMs": 61_500,
+                "BlurHash": "AAAA"}}}));
+        assert_eq!(
+            video.video,
+            Some(VideoHint {
+                width: 1920,
+                height: 1080,
+                duration_ms: 61_500
+            })
+        );
+        let as_string = message(json!({"FileInfo": {"Id2": "disk/v1", "Name": "clip.mp4"},
+            "PreviewHint": {"VideoPreview": {"Width": 4, "Height": 3, "DurationMs": "1000000000000"}}}));
+        assert_eq!(as_string.video.map(|v| v.duration_ms), Some(MAX_VIDEO_MS));
+        let plain = message(json!({"FileInfo": {"Id2": "disk/f1", "Name": "clip.mp4"}}));
+        assert_eq!(plain.video, None);
+        let other_hint = message(json!({"FileInfo": {"Id2": "disk/f1", "Name": "a.pdf"}, "PreviewHint": {}}));
+        assert_eq!(other_hint.video, None);
+        for not_one in [json!(null), json!("video"), json!(5), json!([])] {
+            let file = message(json!({"FileInfo": {"Id2": "disk/f1", "Name": "a.pdf"},
+                "PreviewHint": {"VideoPreview": not_one}}));
+            assert_eq!(file.video, None, "{not_one}");
         }
     }
 

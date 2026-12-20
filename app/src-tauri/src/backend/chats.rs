@@ -472,7 +472,7 @@ pub async fn search_messages(
     if query.trim().is_empty() {
         drop_deleted(&live, &mut found.messages).await;
     }
-    note_files(&state, &live.me, &found.messages);
+    note_files(&state, &live, &found.messages);
     Ok(found)
 }
 

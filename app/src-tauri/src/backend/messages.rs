@@ -137,7 +137,7 @@ pub async fn history(
     // files are of no use.
     if !spare {
         prefetch_previews(live.clone(), &data.messages);
-        note_files(&state, &live.me, &data.messages);
+        note_files(&state, &live, &data.messages);
         note_calls(&state, session, &live.me, &data.messages, false);
     }
     let peer_seen = match thread {

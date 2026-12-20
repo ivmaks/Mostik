@@ -40,6 +40,7 @@ permissions = [
   "allow-send-files",
   "allow-cancel-upload",
   "allow-cancel-download",
+  "allow-video-address",
   "allow-play-voice",
   "allow-stop-voice",
   "allow-user-profile",

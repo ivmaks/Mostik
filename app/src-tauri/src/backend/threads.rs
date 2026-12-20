@@ -63,7 +63,7 @@ fn remember_threads(state: &AppState, live: &Live, v: &Value) -> (Vec<mostik_cor
         sh.joined.retain(|k| !listed.contains(k));
         sh.followed = listed;
     }
-    note_files(state, &live.me, threads.iter().map(|t| &t.parent));
+    note_files(state, live, threads.iter().map(|t| &t.parent));
     (threads, users)
 }
 
