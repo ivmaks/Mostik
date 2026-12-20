@@ -651,7 +651,12 @@ pub(super) fn ChannelDetailsDialog() -> impl IntoView {
     let members: RwSignal<Vec<ChatMember>> = RwSignal::new(vec![]);
     let members_loaded = RwSignal::new(None::<usize>);
     // The members show their presence, as people in the sidebar do: their dots follow the snapshot.
-    Effect::new(move |_| members.with(|m| ops::show_members(c, m.iter().map(|x| profile_face(&x.profile)).collect())));
+    // Only while their tab is open: reading about the channel asks Telemost about nobody.
+    Effect::new(move |_| {
+        let shown = matches!(tab.get(), DetailsTab::Members | DetailsTab::AddPeople);
+        let people = members.with(|m| m.iter().filter(|_| shown).map(|x| profile_face(&x.profile)).collect());
+        ops::show_members(c, people);
+    });
     on_cleanup(move || ops::show_members(c, vec![]));
     let confirm_leave = RwSignal::new(false);
     // The member list as it was left in this chat (a profile opened from it, then another chat):
