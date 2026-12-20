@@ -696,10 +696,10 @@ pub fn settle(c: Ctx, chat: &ChatId, payload_id: &str, text: &str) {
     }
     let key = DraftKey::Chat(chat.clone());
     let draft = drafts::get(c, &key);
-    if !draft
+    if draft
         .schedule_retry
         .as_ref()
-        .is_some_and(|attempt| attempt.payload(0) == payload_id)
+        .is_none_or(|attempt| attempt.payload(0) != payload_id)
     {
         return;
     }
