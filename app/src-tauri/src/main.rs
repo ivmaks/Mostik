@@ -266,6 +266,15 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         let _ = window.maximize();
     }
     webview::harden(&window);
+    // Its page crashed: Mostik starts anew, the backend's connection, attachments and sign-in being
+    // that page's (see `webview::watch_crash`).
+    #[cfg(target_os = "linux")]
+    {
+        let app = window.app_handle().clone();
+        webview::watch_crash(&window, move || {
+            update::relaunch_after_crash(&app, || webview::restart_allowed(&app))
+        });
+    }
     webview::forget_site_data(&window, webview::SiteData::Cookies);
     Ok(())
 }

@@ -786,6 +786,20 @@ fn cancel_startup(state: &CallState) -> Option<imp::Handle> {
     state.starting.lock().ok()?.as_mut()?.call_off()
 }
 
+/// Whether a call is open or opening: a restart would end it, for the person called too.
+#[cfg(target_os = "linux")]
+pub fn in_call(app: &AppHandle) -> bool {
+    let state = app.state::<CallState>();
+    // One being opened holds this, the person maybe rung already; and held, it keeps one from
+    // going from opening to open between the two looks below.
+    let Ok(_opening) = state.opening.try_lock() else {
+        return true;
+    };
+    let active = state.active.lock().map_or(true, |a| a.is_some());
+    let starting = state.starting.lock().map_or(true, |s| s.is_some());
+    active || starting
+}
+
 /// Ends the open call, so that the meeting sees the user leave, and removes what it left on disk, the
 /// browser profile with the session cookies. Returns when that is done and a call with a person is
 /// ended for them too, within a few seconds.
