@@ -321,6 +321,9 @@ fn main() {
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();
+    // So does this, for the page's JavaScriptCore.
+    #[cfg(target_os = "linux")]
+    webview::calm_wasm_tiers();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
     let context = tauri::generate_context!();

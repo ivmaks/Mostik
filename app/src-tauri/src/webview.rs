@@ -21,6 +21,21 @@ pub fn devtools_enabled() -> bool {
     cfg!(debug_assertions) && std::env::var(DEVTOOLS_ENV).is_ok_and(|v| v == "1")
 }
 
+/// WebAssembly of the interface compiled in one tier only (BBQ), unless the user's environment says
+/// otherwise. Each tier-up of WebKit's JavaScriptCore suspends the page's thread with a signal whose
+/// handler leaves `errno` set, and one that lands inside GLib's `g_check_setuid`, which WebKitGTK runs as
+/// a video starts (its media session on D-Bus), makes GLib abort the page: the window stays with
+/// nothing in it. With one tier the signals are a few thousand times fewer. Before any thread starts.
+#[cfg(target_os = "linux")]
+pub fn calm_wasm_tiers() {
+    for (key, value) in [("JSC_useWasmIPInt", "false"), ("JSC_useOMGJIT", "false")] {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: called at the start of `main`, before Tauri or anything else starts a thread.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+}
+
 /// Sets up the menu and developer tools of a window. Called for every created window.
 pub fn harden<R: Runtime>(window: &WebviewWindow<R>) {
     let devtools = devtools_enabled();
@@ -259,6 +274,25 @@ mod imp {
 
     pub fn harden(pw: &PlatformWebview, devtools: bool) {
         let view = pw.inner();
+        // The page's process gone (WebKit or a library under it crashed, see `calm_wasm_tiers`): the
+        // page is loaded again instead of a window left with nothing in it, the app keeps its session.
+        // Not again and again within a few seconds: a page that crashes as it loads would never stop.
+        let reloaded = std::cell::Cell::new(None::<std::time::Instant>);
+        view.connect_web_process_terminated(move |view, reason| {
+            eprintln!("the page's process ended: {reason:?}");
+            if reason == webkit2gtk::WebProcessTerminationReason::TerminatedByApi {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if reloaded
+                .get()
+                .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(10))
+            {
+                return;
+            }
+            reloaded.set(Some(now));
+            view.reload();
+        });
         if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_enable_developer_extras(devtools);
         }
