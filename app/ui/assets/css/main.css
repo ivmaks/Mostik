@@ -171,7 +171,7 @@
 
 .msg { position: relative; padding: 8px 20px; }
 .msg.grouped { padding-top: 2px; padding-bottom: 2px; }
-.msg:hover { background: var(--bg-hover); }
+.msg[data-hover] { background: var(--bg-hover); }
 .msg.mention-me { background: var(--mention-bg); box-shadow: inset 2px 0 0 var(--mention-bar); }
 .msg.important { background: var(--important-bg); }
 
@@ -228,7 +228,7 @@
   color: var(--text-muted);
   visibility: hidden;
 }
-.msg:hover .msg-hover-time { visibility: visible; }
+.msg[data-hover] .msg-hover-time { visibility: visible; }
 .msg-hover-time:hover, .msg-time:hover { text-decoration: underline; }
 
 .msg-content { flex: 1; min-width: 0; }
@@ -299,7 +299,7 @@
 .reaction .emoji { font-size: 15px; line-height: 1; }
 .reaction .count { font-weight: 700; color: var(--text); }
 .reaction.add { padding: 0 6px; color: var(--text-muted); visibility: hidden; }
-.msg:hover .reaction.add { visibility: visible; }
+.msg[data-hover] .reaction.add { visibility: visible; }
 
 .thread-summary {
   width: min(600px, 100%);
@@ -337,7 +337,7 @@
   background: var(--bg);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 }
-.msg:hover .msg-actions { display: flex; }
+.msg[data-hover] .msg-actions { display: flex; }
 .msg-actions button {
   width: 32px;
   height: 32px;
@@ -616,7 +616,7 @@ button.out-cancel:hover .out-ring-x { stroke: var(--text-strong); }
 .thread-replies { margin-top: 2px; font-size: 12px; }
 .thread-replies.unread { font-weight: 700; }
 .msg-fork { visibility: hidden; margin-top: 2px; padding: 0; background: none; border: none; color: var(--link); font: inherit; font-size: 12px; cursor: pointer; }
-.msg:hover .msg-fork, .msg-fork:focus-visible { visibility: visible; }
+.msg[data-hover] .msg-fork, .msg-fork:focus-visible { visibility: visible; }
 .conv-stop { margin-left: 4px; }
 .agent-answer.coming .plugin-offer-text { max-height: 200px; }
 /* A command or a program on one line in its box, cut at its start (the folders): its end, the program and what

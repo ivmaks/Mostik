@@ -14,6 +14,7 @@ mod file_kind;
 mod files;
 mod fit_name;
 mod hint_card;
+mod hover;
 mod info_sign;
 mod menus;
 mod message;
@@ -492,6 +493,8 @@ pub fn App() -> impl IntoView {
             }
         }
     };
+    // The row under the pointer is lit (see `hover`).
+    hover::follow_pointer();
     // Listen to both pointer and mouse events: some environments send only one kind.
     scoped_window_listener(ev::pointermove, move |e| {
         drag_to(e.client_x() as f64);
