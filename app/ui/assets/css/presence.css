@@ -53,6 +53,9 @@
 .status-preset { display: flex; align-items: center; gap: 12px; padding: 6px 8px; border-radius: 6px; text-align: left; }
 .status-preset:hover { background: var(--bg-hover); }
 .preset-clear { color: var(--text-muted); }
+/* A long word from "Recent" wraps instead of widening the dialog. */
+.status-preset > span { min-width: 0; overflow-wrap: anywhere; }
+.status-preset > .preset-emoji, .status-preset > .preset-clear { flex: none; }
 .preset-emoji { font-size: 18px; width: 22px; text-align: center; }
 
 /* Status in the rail, as in Slack: an emoji badge above the avatar, together one capsule. */
