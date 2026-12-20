@@ -292,24 +292,26 @@ fn remember_status(list: &mut Vec<RecentStatus>, status: RecentStatus) {
     list.truncate(RECENT_KEPT);
 }
 
-/// In how many seconds a status clears with `when` at `now`: `moment` for a date or a deadline kept
-/// as it is, `relative` for the rest of the list, `None` only with "Don't clear". A deadline that has
-/// come, or a date with no such time (`moment` is `None`), is an error, not a status that never clears.
-fn clearing_seconds(
+/// When a status clears with `when` saved at `now`: at `moment` for a date or a deadline kept as it
+/// is, `relative` seconds on for the rest of the list, `None` only with "Don't clear". A moment, not
+/// seconds: a deadline saved again as it is stays the same to the microsecond, and so does its end in
+/// the text. A deadline that has come, or a date with no such time (`moment` is `None`), is an error,
+/// not a status that never clears.
+fn clearing_deadline(
     when: Clearing,
     moment: Option<Timestamp>,
     now: Timestamp,
     relative: impl FnOnce(ClearAfter) -> u64,
-) -> Result<Option<u64>, ()> {
+) -> Result<Option<Timestamp>, ()> {
     match when {
         Clearing::After(ClearAfter::Never) => Ok(None),
-        Clearing::At(_) | Clearing::After(ClearAfter::Date) => match moment.map(|t| seconds_to(t, now)) {
-            Some(0) | None => Err(()),
-            seconds => Ok(seconds),
+        Clearing::At(_) | Clearing::After(ClearAfter::Date) => match moment {
+            Some(t) if t > now => Ok(Some(t)),
+            _ => Err(()),
         },
         Clearing::After(after) => match relative(after) {
             0 => Err(()),
-            seconds => Ok(Some(seconds)),
+            seconds => Ok(Some(now + seconds * 1_000_000)),
         },
     }
 }
@@ -320,20 +322,20 @@ fn too_long(text: &str) -> bool {
     text.trim().encode_utf16().count() > ops::STATUS_MAX_CHARS
 }
 
-/// Why a status cannot be saved, with `seconds` till it clears ([`clearing_seconds`]): too long, or a
+/// Why a status cannot be saved, with the `deadline` it clears at ([`clearing_deadline`]): too long, or a
 /// deadline that has come or a time there is not (`no_such_time`). Also during a pause, with the
 /// list locked: the status would go with no deadline at all. Taking it off needs none.
 fn save_blocked(
     empty: bool,
     too_long: bool,
-    seconds: Result<Option<u64>, ()>,
+    deadline: Result<Option<Timestamp>, ()>,
     no_such_time: bool,
 ) -> Option<&'static str> {
     if empty {
         None
     } else if too_long {
         Some(tr().status_too_long)
-    } else if seconds.is_ok() {
+    } else if deadline.is_ok() {
         None
     } else if no_such_time {
         Some(tr().clear_no_such_time)
@@ -600,14 +602,14 @@ pub(super) fn StatusDialog() -> impl IntoView {
     };
     let empty = move || emoji.get().trim().is_empty() && text.get().trim().is_empty();
     let too_long = move || text.with(|t| too_long(t));
-    // In how many seconds the status chosen clears at `now`, `None` with "Don't clear"; an error for
-    // a deadline that has come or a time there is not.
-    let seconds_at = move |now: Timestamp| clearing_seconds(clear.get(), moment(), now, |after| after.seconds(now));
-    let blocked_by = move |seconds: Result<Option<u64>, ()>| {
+    // When the status chosen clears if saved at `now`, `None` with "Don't clear"; an error for a
+    // deadline that has come or a time there is not.
+    let deadline_at = move |now: Timestamp| clearing_deadline(clear.get(), moment(), now, |after| after.seconds(now));
+    let blocked_by = move |deadline: Result<Option<Timestamp>, ()>| {
         let no_such_time = clear.get() == Clearing::After(ClearAfter::Date) && picked().is_none();
-        save_blocked(empty(), too_long(), seconds, no_such_time)
+        save_blocked(empty(), too_long(), deadline, no_such_time)
     };
-    let blocked = move || blocked_by(seconds_at(now()));
+    let blocked = move || blocked_by(deadline_at(now()));
     // The status is on its way: the dialog closes once Telemost has it, and stays with what the user
     // wrote and why if it refuses.
     let sending = RwSignal::new(false);
@@ -620,7 +622,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
             // Counted once, at one moment, and checked and sent as counted: the clock of the
             // button ticks once a second.
             let now = ops::now_mcs();
-            let counted = untrack(|| seconds_at(now));
+            let counted = untrack(|| deadline_at(now));
             if sending.get_untracked() || untrack(|| blocked_by(counted)).is_some() {
                 return;
             }
@@ -637,8 +639,8 @@ pub(super) fn StatusDialog() -> impl IntoView {
             });
             // A status taken off has nothing to clear. During a pause a deadline that has come
             // means no deadline of its own: it would have gone without the pause.
-            let seconds = match (&status, counted) {
-                (Some(_), Ok(seconds)) => seconds,
+            let deadline = match (&status, counted) {
+                (Some(_), Ok(deadline)) => deadline,
                 _ => None,
             };
             let moment = untrack(moment);
@@ -678,9 +680,9 @@ pub(super) fn StatusDialog() -> impl IntoView {
             refused.set(None);
             // Into "Recent" once Telemost has it: a status it refused was not set.
             let change = if chosen {
-                ops::StatusChange::Chosen(status, seconds)
+                ops::StatusChange::Chosen(status, deadline)
             } else {
-                ops::StatusChange::Custom(status, seconds)
+                ops::StatusChange::Custom(status, deadline)
             };
             ops::set_status_then(c, change, now, move |result| {
                 // The dialog may have been closed meanwhile.
@@ -1018,7 +1020,11 @@ mod tests {
                 in_meeting: false,
                 until: None,
             };
-            ops::send_now(&mut s, ops::StatusChange::Custom(Some(lunch), Some(30 * 60)), at(15, 0));
+            ops::send_now(
+                &mut s,
+                ops::StatusChange::Custom(Some(lunch), Some(at(15, 30))),
+                at(15, 0),
+            );
             ops::send_now(
                 &mut s,
                 ops::StatusChange::Availability(Availability::DoNotDisturb, Some(50 * 60)),
@@ -1031,9 +1037,9 @@ mod tests {
             let opened = ops::opened(&own(&s).unwrap(), sent.as_ref(), true, at(15, 29)).unwrap();
             assert_eq!((opened.text.as_str(), opened.until), ("Обед", Some(at(15, 30))));
             let now = at(15, 31);
-            let seconds = clearing_seconds(Clearing::At(at(15, 30)), Some(at(15, 30)), now, |_| 0);
-            assert_eq!(save_blocked(false, false, seconds, false), Some(tr().clear_in_past));
-            assert_eq!(save_blocked(true, false, seconds, false), None);
+            let deadline = clearing_deadline(Clearing::At(at(15, 30)), Some(at(15, 30)), now, |_| 0);
+            assert_eq!(save_blocked(false, false, deadline, false), Some(tr().clear_in_past));
+            assert_eq!(save_blocked(true, false, deadline, false), None);
             let (_, status, until) = ops::send_now(&mut s, ops::StatusChange::Custom(None, None), now);
             assert_eq!((status, until), (None, Some(at(16, 0))));
             let resumed = ops::send_now(
@@ -1089,16 +1095,16 @@ mod tests {
         );
         let now = at(15, 0);
         let when = own_clearing(ClearAfter::Min30, None).unwrap();
-        let seconds = clearing_seconds(when, None, now, |after| after.seconds(now));
-        assert_eq!(seconds, Ok(Some(30 * 60)));
-        assert_eq!(save_blocked(false, false, seconds, false), None);
+        let deadline = clearing_deadline(when, None, now, |after| after.seconds(now));
+        assert_eq!(deadline, Ok(Some(at(15, 30))));
+        assert_eq!(save_blocked(false, false, deadline, false), None);
         let lunch = CustomStatus {
             emoji: "🍔".into(),
             text: "Обед".into(),
             in_meeting: false,
             until: None,
         };
-        let (a, status, until) = ops::send_now(&mut s, ops::StatusChange::Custom(Some(lunch), seconds.unwrap()), now);
+        let (a, status, until) = ops::send_now(&mut s, ops::StatusChange::Chosen(Some(lunch), deadline.unwrap()), now);
         assert_eq!(
             (a, status.unwrap().until, until),
             (Availability::DoNotDisturb, Some(at(15, 30)), Some(at(16, 0)))
@@ -1154,11 +1160,11 @@ mod tests {
             } else {
                 Clearing::After(ClearAfter::Never)
             };
-            let seconds = clearing_seconds(when, None, now, |after| after.seconds(now)).unwrap();
+            let deadline = clearing_deadline(when, None, now, |after| after.seconds(now)).unwrap();
             let change = if chosen {
-                ops::StatusChange::Chosen(Some(on_the_road(None)), seconds)
+                ops::StatusChange::Chosen(Some(on_the_road(None)), deadline)
             } else {
-                ops::StatusChange::Custom(Some(on_the_road(None)), seconds)
+                ops::StatusChange::Custom(Some(on_the_road(None)), deadline)
             };
             ops::send_now(&mut s, change, now);
             let resumed = ops::send_now(
@@ -1187,11 +1193,11 @@ mod tests {
             at(15, 0),
         );
         let when = Clearing::After(ClearAfter::Never);
-        let seconds = clearing_seconds(when, None, at(15, 1), |after| after.seconds(at(15, 1))).unwrap();
-        assert_eq!(seconds, None);
+        let deadline = clearing_deadline(when, None, at(15, 1), |after| after.seconds(at(15, 1))).unwrap();
+        assert_eq!(deadline, None);
         ops::send_now(
             &mut s,
-            ops::StatusChange::Chosen(Some(on_the_road(None)), seconds),
+            ops::StatusChange::Chosen(Some(on_the_road(None)), deadline),
             at(15, 1),
         );
         assert_eq!(own(&s).unwrap().until, None);
@@ -1230,13 +1236,13 @@ mod tests {
         let text = without_told_end(&opened.text, told.end(), false);
         assert_eq!(text, body);
         let now = at(14, 0);
-        let seconds = clearing_seconds(when, Some(at(15, 30)), now, |_| 0).unwrap();
+        let deadline = clearing_deadline(when, Some(at(15, 30)), now, |_| 0).unwrap();
         let saved = CustomStatus {
             emoji: "🚗".into(),
             text: text.to_owned(),
             ..on_the_road(None)
         };
-        let (_, sent, _) = ops::send_now(&mut s, ops::StatusChange::Custom(Some(saved), seconds), now);
+        let (_, sent, _) = ops::send_now(&mut s, ops::StatusChange::Custom(Some(saved), deadline), now);
         let sent = sent.unwrap();
         assert_eq!(sent.text.matches('(').count(), 1);
         let record = ops::sent_status().unwrap();
@@ -1252,7 +1258,7 @@ mod tests {
                     text: again.text,
                     ..sent
                 }),
-                Some(3 * 3600 - 5 * 60),
+                Some(at(17, 0)),
             ),
             at(14, 5),
         );
@@ -1281,7 +1287,7 @@ mod tests {
                 format!("{t}")
             }
         };
-        let change = ops::StatusChange::Chosen(Some(first), Some((nine - set) / 1_000_000));
+        let change = ops::StatusChange::Chosen(Some(first), Some(nine));
         let (_, sent, _) = ops::send_now_with(&mut s, change, set, words_on_20);
         assert_eq!(sent.unwrap().text, format!("{body} (до 21 дек. 09:00)"));
         // 21 Dec, another computer: no record.
@@ -1304,7 +1310,7 @@ mod tests {
             text: text.to_owned(),
             ..on_the_road(None)
         };
-        let change = ops::StatusChange::Custom(Some(emoji), Some((nine - now) / 1_000_000));
+        let change = ops::StatusChange::Custom(Some(emoji), Some(nine));
         let (_, sent, _) = ops::send_now_with(&mut s, change, now, words_on_21);
         let sent = sent.unwrap();
         assert_eq!(sent.text, format!("{body} (до 09:00)"));
@@ -1315,7 +1321,7 @@ mod tests {
                 text: again.text,
                 ..sent
             }),
-            Some((noon - at(24 + 8, 5)) / 1_000_000),
+            Some(noon),
         );
         let (_, sent, _) = ops::send_now_with(&mut s, change, at(24 + 8, 5), words_on_21);
         assert_eq!(sent.unwrap().text, format!("{body} (до 12:00)"));
@@ -1627,23 +1633,74 @@ mod tests {
     fn a_deadline_that_has_come_is_not_never() {
         let hour = |_| 3600;
         let at = Clearing::At(10_000_000);
-        assert_eq!(clearing_seconds(at, Some(10_000_000), 10_000_000, hour), Err(()));
-        assert_eq!(clearing_seconds(at, Some(10_000_000), 9_999_999, hour), Ok(Some(1)));
-        let date = Clearing::After(ClearAfter::Date);
-        assert_eq!(clearing_seconds(date, Some(5_000_000), 9_000_000, hour), Err(()));
-        assert_eq!(clearing_seconds(date, None, 0, hour), Err(()));
+        assert_eq!(clearing_deadline(at, Some(10_000_000), 10_000_000, hour), Err(()));
         assert_eq!(
-            clearing_seconds(Clearing::After(ClearAfter::Hour1), None, 0, hour),
-            Ok(Some(3600))
+            clearing_deadline(at, Some(10_000_000), 9_999_999, hour),
+            Ok(Some(10_000_000))
+        );
+        let date = Clearing::After(ClearAfter::Date);
+        assert_eq!(clearing_deadline(date, Some(5_000_000), 9_000_000, hour), Err(()));
+        assert_eq!(clearing_deadline(date, None, 0, hour), Err(()));
+        assert_eq!(
+            clearing_deadline(Clearing::After(ClearAfter::Hour1), None, 0, hour),
+            Ok(Some(3_600_000_000))
         );
         assert_eq!(
-            clearing_seconds(Clearing::After(ClearAfter::Today), None, 0, |_| 0),
+            clearing_deadline(Clearing::After(ClearAfter::Today), None, 0, |_| 0),
             Err(())
         );
         assert_eq!(
-            clearing_seconds(Clearing::After(ClearAfter::Never), None, 0, hour),
+            clearing_deadline(Clearing::After(ClearAfter::Never), None, 0, hour),
             Ok(None)
         );
+    }
+
+    /// Regression: "Обед" for 30 minutes saved at 10:18:29.5 told "(до 10:48)", and saved again as it
+    /// is "(до 10:49)": the deadline went as whole seconds counted up, a fraction of a second on.
+    #[test]
+    fn a_deadline_saved_again_as_it_is_keeps_its_end() {
+        let mut s = mostik_core::mock::demo(0);
+        s.paused = None;
+        *own_status(&mut s) = None;
+        // To the nearest minute, as the text tells it.
+        let words = |t: Timestamp| format!("до {}", (t + MINUTE / 2) / MINUTE);
+        let set = at(10, 18) + 29_500_000;
+        let when = own_clearing(ClearAfter::Min30, None).unwrap();
+        let deadline = clearing_deadline(when, None, set, |after| after.seconds(set)).unwrap();
+        assert_eq!(deadline, Some(set + 30 * MINUTE));
+        let lunch = CustomStatus {
+            emoji: "🍔".into(),
+            text: "Обед".into(),
+            in_meeting: false,
+            until: None,
+        };
+        let (_, sent, _) = ops::send_now_with(
+            &mut s,
+            ops::StatusChange::Chosen(Some(lunch.clone()), deadline),
+            set,
+            words,
+        );
+        let told = sent.unwrap().text;
+        assert_eq!(told, format!("Обед (до {})", at(10, 48) / MINUTE));
+        let mut now = set;
+        for _ in 0..3 {
+            now += 700_300;
+            // Telemost counts the deadline from its own clock, a little on: past half a minute.
+            if let Some(until) = own_status(&mut s).as_mut().and_then(|st| st.until.as_mut()) {
+                *until += 900_000;
+            }
+            let current = own_status(&mut s).clone().unwrap();
+            let opened = ops::opened(&current, ops::sent_status().as_ref(), false, now).unwrap();
+            assert_eq!((opened.text.as_str(), opened.until), ("Обед", deadline));
+            let kept = clearing_deadline(Clearing::At(opened.until.unwrap()), opened.until, now, |_| 0).unwrap();
+            assert_eq!(kept, deadline);
+            let again = CustomStatus {
+                text: opened.text,
+                ..lunch.clone()
+            };
+            let (_, sent, _) = ops::send_now_with(&mut s, ops::StatusChange::Custom(Some(again), kept), now, words);
+            assert_eq!(sent.unwrap().text, told);
+        }
     }
 
     /// "Recent" keeps its choice only for the current status saved as it opened or during a pause;

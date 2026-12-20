@@ -507,12 +507,13 @@ pub fn refresh_me(c: Ctx) {
 /// Telemost has one duration for availability, the custom status and a notification pause.
 pub enum StatusChange {
     Availability(Availability, Option<u64>),
-    /// A status of the dialog, clearing in so many seconds. During a pause the same status keeps its
-    /// own deadline: the user could not choose another.
-    Custom(Option<CustomStatus>, Option<u64>),
+    /// A status of the dialog, clearing at a deadline: the moment itself, not seconds, so that a
+    /// deadline saved again as it is stays the same, and its end in the text too. During a pause the
+    /// same status keeps its own deadline: the user could not choose another.
+    Custom(Option<CustomStatus>, Option<Timestamp>),
     /// [`Self::Custom`] with a deadline the user chose, with a suggestion, "Recent" or the list: it
     /// has that one, also during a pause.
-    Chosen(Option<CustomStatus>, Option<u64>),
+    Chosen(Option<CustomStatus>, Option<Timestamp>),
 }
 
 impl StatusChange {
@@ -539,8 +540,7 @@ impl StatusChange {
                 let until = seconds.map(deadline).or_else(|| status.as_ref()?.until);
                 (availability, status, until)
             }
-            Self::Custom(mut status, seconds) | Self::Chosen(mut status, seconds) => {
-                let until = seconds.map(deadline);
+            Self::Custom(mut status, until) | Self::Chosen(mut status, until) => {
                 // A status past its own deadline is gone: one set again has the dialog's deadline.
                 let old = me
                     .and_then(|u| u.status.as_ref())
@@ -660,6 +660,9 @@ const SENT_KEY: &str = "mostik.status.sent";
 /// How far Telemost's echo may put the deadline off the one sent: it counts from its own clock.
 const ECHO_SLACK: Timestamp = 5_000_000;
 
+/// How much later still: the seconds sent are whole, counted up from the deadline recorded.
+const COUNTED_UP: Timestamp = 1_000_000;
+
 impl SentStatus {
     /// Whether `st` is this status: the same emoji and text sent, and a deadline that agrees. During
     /// a pause (`paused`) Telemost tells none; otherwise one set elsewhere with the same text and
@@ -667,7 +670,7 @@ impl SentStatus {
     pub fn agrees(&self, st: &CustomStatus, paused: bool) -> bool {
         let deadline = match (st.until, self.until) {
             (None, None) => true,
-            (Some(a), Some(b)) => a.abs_diff(b) <= ECHO_SLACK,
+            (Some(a), Some(b)) => b.saturating_sub(ECHO_SLACK) <= a && a <= b + ECHO_SLACK + COUNTED_UP,
             (None, Some(_)) => paused,
             (Some(_), None) => false,
         };
@@ -1073,29 +1076,38 @@ mod tests {
         let now = 100_000_000;
         let end = now + 3_600_000_000;
         s.paused = Some(Pause { until: Some(end) });
-        for (st, seconds) in [(status.clone(), None), (status.clone(), Some(1800)), (None, None)] {
-            let (a, saved, until) = StatusChange::Custom(st.clone(), seconds).resolve(&s, now, None);
+        for (st, deadline) in [
+            (status.clone(), None),
+            (status.clone(), Some(now + 1_800_000_000)),
+            (None, None),
+        ] {
+            let (a, saved, until) = StatusChange::Custom(st.clone(), deadline).resolve(&s, now, None);
             assert_eq!(a, Availability::DoNotDisturb);
             assert_eq!(remaining(until.unwrap(), now), 3600);
             assert_eq!(saved, st);
         }
         s.users.iter_mut().find(|u| u.id == s.me).unwrap().availability = Availability::DoNotDisturb;
-        let (a, _, until) = StatusChange::Custom(status.clone(), Some(1800)).resolve(&s, end, None);
+        let (a, _, until) = StatusChange::Custom(status.clone(), Some(end + 1_800_000_000)).resolve(&s, end, None);
         assert_eq!(a, Availability::Default);
         assert_eq!(until, Some(end + 1_800_000_000));
         s.paused = Some(Pause { until: None });
-        assert_eq!(StatusChange::Custom(status, Some(1800)).resolve(&s, now, None).2, None);
+        assert_eq!(
+            StatusChange::Custom(status, Some(now + 1_800_000_000))
+                .resolve(&s, now, None)
+                .2,
+            None
+        );
     }
 
     #[test]
     fn saving_during_a_pause_then_resuming_uses_only_the_status_timer() {
         let four_hours = Some(14_400_000_000);
-        for (original, edit_text, edit_emoji, seconds, expected) in [
+        for (original, edit_text, edit_emoji, deadline, expected) in [
             (None, false, false, None, None),
             (four_hours, false, false, None, four_hours),
             (None, true, false, None, None),
             (four_hours, true, false, None, None),
-            (four_hours, false, true, Some(3600), Some(3_700_000_000)),
+            (four_hours, false, true, Some(3_700_000_000), Some(3_700_000_000)),
         ] {
             let mut s = mostik_core::mock::demo(0);
             s.paused = Some(Pause {
@@ -1114,7 +1126,7 @@ mod tests {
                 edited.emoji = "🏖".into();
             }
             let (availability, status, until) =
-                StatusChange::Custom(Some(edited), seconds).resolve(&s, 100_000_000, None);
+                StatusChange::Custom(Some(edited), deadline).resolve(&s, 100_000_000, None);
             assert_eq!(availability, Availability::DoNotDisturb);
             assert_eq!(until, Some(1_800_000_000));
             let mut echo = PresenceInfo {
@@ -1141,7 +1153,7 @@ mod tests {
     fn changing_availability_sends_only_the_time_left_on_the_status() {
         let mut s = mostik_core::mock::demo(0);
         let status = s.user(&s.me).unwrap().status.clone();
-        let (_, timed, end) = StatusChange::Custom(status, Some(3600)).resolve(&s, 0, None);
+        let (_, timed, end) = StatusChange::Custom(status, Some(3_600_000_000)).resolve(&s, 0, None);
         s.users.iter_mut().find(|u| u.id == s.me).unwrap().status = timed;
         for a in [Availability::Away, Availability::Default] {
             let now = 600_000_000;
@@ -1164,7 +1176,7 @@ mod tests {
         for seconds in [None, Some(4 * 3600), Some(60)] {
             let mut s = mostik_core::mock::demo(0);
             let original = s.user(&s.me).unwrap().status.clone();
-            let (_, status, end) = StatusChange::Custom(original, seconds).resolve(&s, 0, None);
+            let (_, status, end) = StatusChange::Custom(original, seconds.map(|d| d * 1_000_000)).resolve(&s, 0, None);
             s.users.iter_mut().find(|u| u.id == s.me).unwrap().status = status;
             let (availability, status, until) =
                 StatusChange::Availability(Availability::DoNotDisturb, Some(1800)).resolve(&s, 0, None);
@@ -1226,7 +1238,7 @@ mod tests {
         s.paused = None;
         me(&mut s).availability = Availability::Default;
         let hour = 3_600_000_000;
-        let (_, status, _) = StatusChange::Custom(Some(lunch("Обед (до 15:30)")), Some(16 * 3600)).resolve(&s, 0, None);
+        let (_, status, _) = StatusChange::Custom(Some(lunch("Обед (до 15:30)")), Some(16 * hour)).resolve(&s, 0, None);
         let mut st = status.unwrap();
         tell_until(&mut st, Some("до 20 дек. 09:00"));
         assert_eq!(st.text, "Обед (до 15:30) (до 20 дек. 09:00)");
@@ -1242,7 +1254,7 @@ mod tests {
         let Opened { text, until, .. } = opened(&current, Some(&sent), false, 10 * hour).unwrap();
         assert_eq!((text.as_str(), until), ("Обед (до 15:30)", Some(16 * hour)));
         let (_, status, _) =
-            StatusChange::Custom(Some(lunch(&text)), Some(6 * 3600)).resolve(&s, 10 * hour, Some(&sent));
+            StatusChange::Custom(Some(lunch(&text)), Some(16 * hour)).resolve(&s, 10 * hour, Some(&sent));
         let mut again = status.unwrap();
         tell_until(&mut again, Some("until 4:00 PM"));
         assert_eq!(again.text, "Обед (до 15:30) (until 4:00 PM)");
@@ -1389,7 +1401,9 @@ mod tests {
         let text = |until, paused| opened(&at(until), Some(&sent), paused, 0).unwrap().text;
         assert_eq!(text(Some(own + ECHO_SLACK), false), "Обед");
         assert_eq!(text(Some(own - ECHO_SLACK), false), "Обед");
-        assert_eq!(text(Some(own + ECHO_SLACK + 1), false), "Обед (до 01:00)");
+        assert_eq!(text(Some(own + ECHO_SLACK + COUNTED_UP), false), "Обед");
+        assert_eq!(text(Some(own + ECHO_SLACK + COUNTED_UP + 1), false), "Обед (до 01:00)");
+        assert_eq!(text(Some(own - ECHO_SLACK - 1), false), "Обед (до 01:00)");
         assert_eq!(text(None, false), "Обед (до 01:00)");
         assert_eq!(text(None, true), "Обед");
         // A record with no deadline is of a status with none.
@@ -1467,7 +1481,7 @@ mod tests {
                 let mut s = fresh();
                 send_now(
                     &mut s,
-                    StatusChange::Custom(Some(lunch("Обед")), Some(minutes * 60)),
+                    StatusChange::Custom(Some(lunch("Обед")), Some(at(15, 0) + minutes * 60_000_000)),
                     at(15, 0),
                 );
                 send_now(
@@ -1509,7 +1523,7 @@ mod tests {
             let long = "я".repeat(95);
             send_now(
                 &mut s,
-                StatusChange::Custom(Some(lunch(&long)), Some(30 * 60)),
+                StatusChange::Custom(Some(lunch(&long)), Some(at(15, 30))),
                 at(15, 0),
             );
             assert_eq!(
@@ -1592,7 +1606,7 @@ mod tests {
         let mut s = fresh();
         let (_, sent, _) = send_now(
             &mut s,
-            StatusChange::Custom(Some(lunch("Дом")), Some(9 * 3600)),
+            StatusChange::Custom(Some(lunch("Дом")), Some(at(24, 0))),
             at(15, 0),
         );
         let sent = sent.unwrap();
@@ -1649,7 +1663,7 @@ mod tests {
         let mut s = fresh();
         send_now(
             &mut s,
-            StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+            StatusChange::Custom(Some(lunch("Обед")), Some(at(15, 30))),
             at(15, 0),
         );
         let before = sent_status().unwrap();
@@ -1698,7 +1712,7 @@ mod tests {
         let mut s = fresh();
         let (_, status, _) = send_now(
             &mut s,
-            StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+            StatusChange::Custom(Some(lunch("Обед")), Some(at(15, 30))),
             at(15, 0),
         );
         let status = status.unwrap();
@@ -1749,7 +1763,7 @@ mod tests {
             let mut s = fresh();
             send_now(
                 &mut s,
-                StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+                StatusChange::Custom(Some(lunch("Обед")), Some(at(15, 30))),
                 at(15, 0),
             );
             info.status_unknown = false;
@@ -1769,7 +1783,7 @@ mod tests {
                 let mut s = fresh();
                 send_now(
                     &mut s,
-                    StatusChange::Custom(Some(lunch("Обед")), Some(30 * 60)),
+                    StatusChange::Custom(Some(lunch("Обед")), Some(at(15, 30))),
                     at(15, 0),
                 );
                 send_now(
@@ -1810,7 +1824,7 @@ mod tests {
             let long = "я".repeat(95);
             send_now(
                 &mut s,
-                StatusChange::Custom(Some(lunch(&long)), Some(30 * 60)),
+                StatusChange::Custom(Some(lunch(&long)), Some(at(15, 30))),
                 at(15, 0),
             );
             assert!(sent_status().is_some());
