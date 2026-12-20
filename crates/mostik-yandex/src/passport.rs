@@ -13,7 +13,7 @@ use reqwest::header::{COOKIE, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 
 use crate::endpoints::{is_stand_url, service_host, service_url, stand_origin, web_origin};
 use crate::session::CookieJar;
-use crate::web::WebError;
+use crate::web::{SendRetrying, WebError};
 
 /// Yandex ID sign-out page.
 const LOGOUT_PAGE: &str = "https://passport.yandex.ru/passport";
@@ -73,7 +73,7 @@ pub async fn logout(jar: &CookieJar, user_agent: &str) -> Result<(), WebError> {
             .header(COOKIE, jar.header_for(&host, url.path()))
             .header(USER_AGENT, user_agent)
             .header(REFERER, format!("{}/", web_origin()))
-            .send()
+            .send_retrying()
             .await?;
         for header in resp.headers().get_all(SET_COOKIE) {
             if let Ok(header) = header.to_str() {
