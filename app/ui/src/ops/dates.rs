@@ -452,11 +452,18 @@ pub fn jump_to_recent(c: Ctx) {
 }
 
 /// A message is being sent to the feed of chat `chat`: it shows at the bottom, with the latest
-/// messages, so a stretch open there gives way to them.
+/// messages, so a stretch open there gives way to them, and so does a jump on its way in the chat
+/// open (to a date, a message or the place left): it would take the feed back up.
 pub(super) fn to_recent_for(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) {
-    if thread.is_none() && detached(c, chat) {
-        jump_to_recent(c);
+    if thread.is_some() || c.current.with_untracked(|open| open != chat) {
+        return;
     }
+    if detached(c, chat) {
+        jump_to_recent(c);
+    } else {
+        cancel(c);
+    }
+    super::chats::drop_jump_to(c, chat);
 }
 
 /// Loads the next newer page of the stretch open in the current chat, as the user scrolls down to

@@ -54,6 +54,8 @@ use crate::{bridge, folders, hidden, ops, order, storage};
 // Paths the rest of the UI uses as `crate::app::…`.
 pub(crate) use avatar::{Avatar, display_title};
 pub(crate) use downloads::progress as download_progress;
+#[cfg(test)]
+pub(crate) use feed::just_sent;
 pub(crate) use field::{place_caret, selection, wrap_selection};
 pub(crate) use org::current_org;
 pub use org::org_key;
@@ -168,6 +170,7 @@ pub(crate) fn new_ctx(live: bool, win_w: f64, now: f64) -> Ctx {
         highlight: RwSignal::new(None),
         kept_unread: RwSignal::new(Default::default()),
         forwarding: RwSignal::new(None),
+        sent_aside: RwSignal::new(None),
         chat_tab: RwSignal::new(ChatTab::Messages),
         win_w,
         pane_w,

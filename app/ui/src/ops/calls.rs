@@ -389,7 +389,7 @@ pub(super) fn invite_done(tag: &InviteTag) {
 }
 
 /// One more thing of "Invite" `batch` is over. Once all are, its failures, said by now, are
-/// forgotten, and so are its messages (see [`super::messages::invitations_over`]).
+/// forgotten.
 fn batch_step_over(batch: u64) {
     let over = PENDING.with_borrow_mut(|p| {
         let Some(left) = p.get_mut(&batch) else { return false };
@@ -402,7 +402,6 @@ fn batch_step_over(batch: u64) {
     });
     if over {
         FAILURES.with_borrow_mut(|all| all.remove(&batch));
-        super::messages::invitations_over(batch);
     }
 }
 

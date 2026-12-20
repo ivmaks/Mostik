@@ -113,6 +113,9 @@ pub struct Ctx {
     pub kept_unread: RwSignal<crate::ops::KeptUnread>,
     /// Message being forwarded (the "Forward message" dialog).
     pub forwarding: RwSignal<Option<Message>>,
+    /// The last message the user began to send from this window outside the queue to a feed or thread on
+    /// screen (see `ops::sent_aside`): that goes to the bottom as it goes, as for one sent from the field.
+    pub sent_aside: RwSignal<Option<crate::ops::Aside>>,
     /// The tab of the chat header that is open.
     pub chat_tab: RwSignal<ChatTab>,
     /// The window's width, in pixels.

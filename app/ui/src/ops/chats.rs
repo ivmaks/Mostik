@@ -292,7 +292,7 @@ pub(super) fn switch_to(c: Ctx, id: ChatId, record: bool) {
         super::threads::drop_jump();
     }
     // A jump on its way to another chat is dropped by going here (`end_jump` below).
-    if JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|j| *j != id)) {
+    if JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|(j, _)| *j != id)) {
         JUMP_TO.with_borrow_mut(|j| *j = None);
     }
     // The chat opens at its latest messages, as in Slack, whatever date it was jumped to: the date
@@ -759,7 +759,7 @@ pub(super) fn jump_or(
     // Another message, in this chat too: what was on its way to the user is for nobody any more.
     super::calls::moved_on();
     // On its way, it takes the place of where the user left the chat: that is not gone back to.
-    JUMP_TO.with_borrow_mut(|j| *j = Some(chat.clone()));
+    let jump = jump_begins(&chat);
     let same = c.current.get_untracked() == chat;
     // A date left open in another chat closes (a safeguard: a thread from "Threads" closes it
     // too): the jump here would take its place, and its stretch would stay glued to the latest
@@ -788,8 +788,7 @@ pub(super) fn jump_or(
     let shown = chat.clone();
     let not_there = missing.clone();
     let show = move || {
-        JUMP_TO.with_borrow_mut(|j| *j = None);
-        c.line_awaited.notify();
+        jump_over(c, jump);
         let Some(parent) = thread_parent else {
             if c.pane_full.get_untracked() {
                 // A pane over the whole chat (a narrow window) would hide the message.
@@ -811,10 +810,7 @@ pub(super) fn jump_or(
         );
     };
     // The bar over the list looks again: nothing was seen while the jump was on its way.
-    let given_up = move || {
-        JUMP_TO.with_borrow_mut(|j| *j = None);
-        c.line_awaited.notify();
-    };
+    let given_up = move || jump_over(c, jump);
     // A message already there needs no request: offline it would only fail.
     if !load && (!c.live || in_feed(c, &chat, target)) {
         super::dates::drop_jump(c);
@@ -858,8 +854,40 @@ thread_local! {
     /// The jumps to a message made, by number, and whether the last one shows its message in the
     /// thread pane (a reply, or the parent of the thread opened for it) rather than in the feed.
     static JUMP: std::cell::RefCell<(u64, Option<Thread>)> = const { std::cell::RefCell::new((0, None)) };
-    /// The chat a jump to a message is on its way to: where the user left it waits.
-    static JUMP_TO: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
+    /// The chat a jump to a message is on its way to, with the number of that jump: where the user left it
+    /// waits.
+    static JUMP_TO: std::cell::RefCell<Option<(ChatId, u64)>> = const { std::cell::RefCell::new(None) };
+    /// The jumps to a message asked for: the end of one dropped meanwhile is not that of the next.
+    static JUMPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A jump to a message of chat `chat` is on its way: returns its number, for its end to be told from that of
+/// another one ([`jump_over`]).
+fn jump_begins(chat: &ChatId) -> u64 {
+    let jump = JUMPS.get() + 1;
+    JUMPS.set(jump);
+    JUMP_TO.with_borrow_mut(|j| *j = Some((chat.clone(), jump)));
+    jump
+}
+
+/// Jump `jump` to a message is over, shown or given up: if it is still the one on its way, nothing waits for
+/// it any more, and the bar over the list looks again (nothing was seen while it was on its way).
+fn jump_over(c: Ctx, jump: u64) {
+    JUMP_TO.with_borrow_mut(|j| {
+        if j.as_ref().is_some_and(|(_, n)| *n == jump) {
+            *j = None;
+        }
+    });
+    c.line_awaited.notify();
+}
+
+/// A message is sent to the feed of chat `id`: a jump to a message on its way there is dropped (see
+/// `dates::to_recent_for`), and nothing waits for it any more.
+pub(super) fn drop_jump_to(c: Ctx, id: &ChatId) {
+    if jump_pending(id) {
+        JUMP_TO.with_borrow_mut(|j| *j = None);
+        c.line_awaited.notify();
+    }
 }
 
 /// The number of the last jump to a message ([`jump_to_message`]) and whether its message shows in
@@ -877,7 +905,7 @@ pub fn jump_thread() -> Option<Thread> {
 /// Whether a jump to a message of chat `id` is on its way: it takes the place of where the user left
 /// the chat.
 pub fn jump_pending(id: &ChatId) -> bool {
-    JUMP_TO.with_borrow(|j| j.as_ref() == Some(id))
+    JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|(chat, _)| chat == id))
 }
 
 /// Whether a latest page has taken the place of the history of chat `id` since this was last asked.
@@ -1171,7 +1199,7 @@ impl Front {
     }
 
     /// Whether the messages of chat `chat`, or of its thread `thread`, are on screen with nothing over them.
-    fn shows(&self, chat: &ChatId, thread: Option<Timestamp>) -> bool {
+    pub(super) fn shows(&self, chat: &ChatId, thread: Option<Timestamp>) -> bool {
         self.chat == *chat && thread.map_or_else(|| self.shown(), |parent| self.thread == Some(parent))
     }
 
@@ -1493,6 +1521,28 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message sent to the feed gives up the jump to a message on its way there at once: nothing waits for it
+    /// any more. The end of a jump given up, coming late, leaves the next one on its way.
+    #[test]
+    fn a_message_sent_gives_up_the_jump_to_a_message() {
+        let c = crate::ops::test_ctx();
+        let (a, b) = (ChatId("a".into()), ChatId("b".into()));
+        c.current.set(a.clone());
+        let first = jump_begins(&a);
+        super::super::dates::to_recent_for(c, &b, None);
+        super::super::dates::to_recent_for(c, &a, Some(5));
+        assert!(jump_pending(&a));
+        super::super::dates::to_recent_for(c, &a, None);
+        assert!(!jump_pending(&a));
+        // The next jump; the first one's end comes late.
+        let second = jump_begins(&a);
+        assert_ne!(first, second);
+        jump_over(c, first);
+        assert!(jump_pending(&a));
+        jump_over(c, second);
+        assert!(!jump_pending(&a));
+    }
 
     #[test]
     fn a_late_history_does_not_replace_a_live_receipt() {
