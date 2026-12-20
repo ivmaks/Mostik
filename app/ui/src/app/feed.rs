@@ -202,6 +202,9 @@ pub(super) fn MessageList() -> impl IntoView {
     // The stretch of history open is the one opened for the place left, not a date the user picked:
     // where they scroll in it is kept, for coming back to it the same way.
     let resumed = StoredValue::new(false);
+    // The places of a day asked for (see `place_day`), by number: a message the user sends meanwhile takes the
+    // list to the bottom, and the day is not gone to after it.
+    let placing = StoredValue::new(0u64);
     // The list has been cut short for a jump (see `lost_place`): it is not where the user is till the jump
     // scrolls it, or turns out not to (see `settle`).
     let adrift = StoredValue::new(false);
@@ -449,34 +452,17 @@ pub(super) fn MessageList() -> impl IntoView {
         ops::keep_feed_spot(&c.current.get_untracked(), spot);
     });
     on_cleanup(move || ops::unmeasured(measure));
-    // A message the user has just sent takes the list to the bottom, wherever it was scrolled,
-    // as in Slack: otherwise it would land below the view. Not a newer page of a stretch of
-    // history, nor the latest messages it joins, that end with one of the user's own: the list
-    // would jump from where it is read to their end. Nor an invitation to a call, which "Invite"
-    // of the call window sends in the background.
-    Effect::new(move |seen: Option<(Option<Timestamp>, bool)>| {
-        let me = c.snap.with_untracked(|s| s.me.clone());
-        let detached = stretch.get();
-        let last = messages.with(|list| list.last().map(|m| (m.ts, m.author == me)));
-        let newest = last.map(|(ts, _)| ts);
-        if let (Some((Some(before), false)), false, Some((ts, true))) = (seen, detached, last)
-            && ts > before
-            && !ops::is_invitation(&c.current.get_untracked(), ts)
-        {
-            stick.set(true);
-        }
-        (newest, detached)
-    });
-    // A message with files the user has just sent shows at the end at once: it takes the list to
-    // the bottom too, and the list keeps its place while it changes.
+    // A message the user sends from this window, with files or not, shows at the end at once. It takes
+    // the list to the bottom, wherever it was scrolled, as in Slack, and the list keeps its place while
+    // it changes. So does one sent again after it failed, and one forwarded to the chat open or sent
+    // from an agent's dialog, which shows once it has gone. Not a message of the user's from another
+    // device, nor a scheduled one that Telemost sends: the list stays where it is read, as for those of
+    // others. Nor an invitation to a call, which "Invite" of the call window sends in the background.
     let outgoing = Memo::new(move |_| {
         let id = c.current.get();
-        let sending = c.outbox.with(|o| {
-            o.iter()
-                .filter(|m| m.chat == id && m.thread.is_none() && !m.is_invitation())
-                .map(|m| (m.id.clone(), m.failed.is_some()))
-                .collect::<Vec<_>>()
-        });
+        let sending = c
+            .outbox
+            .with(|o| c.sent_aside.with(|a| ops::on_their_way(o, a.as_ref(), &id, None)));
         (id, sending)
     });
     Effect::new(move |seen: Option<Sending>| {
@@ -488,6 +474,7 @@ pub(super) fn MessageList() -> impl IntoView {
             }
             resuming.set_value(None);
             waiting.set_value(false);
+            placing.update_value(|n| *n += 1);
             stick.set(true);
         }
         now
@@ -551,9 +538,10 @@ pub(super) fn MessageList() -> impl IntoView {
             list_ref: NodeRef<html::Div>,
             ts: Timestamp,
             tries: u32,
+            still: impl Fn() -> bool + Copy + 'static,
             done: impl Fn(&web_sys::Element, Timestamp) + Copy + 'static,
         ) {
-            let Some(el) = list_ref.try_get_untracked().flatten() else {
+            let Some(el) = list_ref.try_get_untracked().flatten().filter(|_| still()) else {
                 return;
             };
             // The message itself, once the list shows it; a list that does not (a line the feed
@@ -561,12 +549,18 @@ pub(super) fn MessageList() -> impl IntoView {
             if row_offset(&el, ts).is_some() {
                 done(&el, ts);
             } else if tries < 30 {
-                request_animation_frame(move || go(list_ref, ts, tries + 1, done));
+                request_animation_frame(move || go(list_ref, ts, tries + 1, still, done));
             } else if let Some(row_ts) = first_row_from(&el, ts) {
                 done(&el, row_ts);
             }
         }
+        let number = placing.get_value();
+        // Still the place asked for: no message sent since.
+        let still = move || placing.try_get_value() == Some(number);
         let done = move |el: &web_sys::Element, row_ts: Timestamp| {
+            if !still() {
+                return;
+            }
             let Ok(Some(row)) = el.query_selector(&format!(".msg[data-ts=\"{row_ts}\"]")) else {
                 return;
             };
@@ -581,7 +575,7 @@ pub(super) fn MessageList() -> impl IntoView {
             // There already, the list sends no scroll event to tell where it is.
             remember(el);
         };
-        request_animation_frame(move || go(list_ref, ts, 0, done));
+        request_animation_frame(move || go(list_ref, ts, 0, still, done));
     };
     Effect::new(move |_| {
         let Some((chat, place)) = c.place.get() else { return };
@@ -589,6 +583,8 @@ pub(super) fn MessageList() -> impl IntoView {
             return;
         }
         c.place.set(None);
+        // Nor is a day asked for before gone to after this one.
+        placing.update_value(|n| *n += 1);
         // A place asked for takes that of the place left.
         resuming.set_value(None);
         waiting.set_value(false);
@@ -1006,10 +1002,18 @@ pub(super) fn MessageList() -> impl IntoView {
 /// A chat and the messages on their way to it: their numbers and whether they have failed.
 type Sending = (ChatId, Vec<(String, bool)>);
 
-/// Whether the user has sent one more message to the chat open, going from `was` to `now`: not as they go to
-/// another chat with messages of its own on their way.
-fn just_sent(was: &Sending, now: &Sending) -> bool {
-    was.0 == now.0 && now.1.iter().any(|(id, _)| !was.1.iter().any(|(old, _)| old == id))
+/// Whether the user has sent one more message from this window to the chat or thread `K` open, going
+/// from `was` to `now`, or sent a failed one again: not as they go to another one with messages of its
+/// own on their way.
+pub(crate) fn just_sent<K: PartialEq>(was: &(K, Vec<(String, bool)>), now: &(K, Vec<(String, bool)>)) -> bool {
+    was.0 == now.0
+        && now
+            .1
+            .iter()
+            .any(|(id, failed)| match was.1.iter().find(|(old, _)| old == id) {
+                Some((_, failed_before)) => *failed_before && !failed,
+                None => true,
+            })
 }
 
 /// Whether the line "New" of `list` is in its view.
@@ -1735,8 +1739,8 @@ mod tests {
         });
     }
 
-    /// A message on its way to the chat open is the user's to see at the bottom; those of another chat they
-    /// go to were sent before, and one that fails or goes leaves the list where it is.
+    /// A message on its way to the chat open is the user's to see at the bottom, and so is one sent again;
+    /// those of another chat they go to were sent before, and one that fails or goes leaves the list where it is.
     #[test]
     fn a_message_sent_to_the_open_chat_takes_the_list_to_the_bottom() {
         let sending = |chat: &str, ids: &[(&str, bool)]| {
@@ -1749,6 +1753,12 @@ mod tests {
         assert!(!just_sent(&one, &sending("a", &[("1", true)])));
         assert!(!just_sent(&one, &sending("a", &[])));
         assert!(!just_sent(&one, &sending("b", &[("3", false)])));
+        // Sent again after it failed.
+        assert!(just_sent(&sending("a", &[("1", true)]), &one));
+        // So for a thread: not as the user goes to another one.
+        let going = |thread: Timestamp| (Some(thread), vec![("4".to_owned(), false)]);
+        assert!(just_sent(&(Some(1), vec![]), &going(1)));
+        assert!(!just_sent(&(Some(1), vec![]), &going(2)));
     }
 
     /// A date closed leaves the user where it was; one left with its chat does not.

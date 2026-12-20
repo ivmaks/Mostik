@@ -35,10 +35,10 @@ pub use chats::{
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
 pub use links::{JoinOffer, join_offered, joining_link, message_link, open_url};
 pub use messages::{
-    EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete, detach_file,
-    drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, is_invitation, mark_unread,
-    picked_error, pin_message, remove_failed_file, retry_upload, send, start_reply, toggle_important, toggle_reaction,
-    typing, upload_progress,
+    Aside, EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete,
+    detach_file, drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, mark_unread, on_their_way,
+    picked_error, pin_message, remove_failed_file, retry_upload, send, sent_aside, start_reply, toggle_important,
+    toggle_reaction, typing, upload_progress,
 };
 pub use nav::{
     Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,

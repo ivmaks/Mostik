@@ -136,7 +136,7 @@ fn handle_event(c: Ctx, ev: LiveEvent) {
                     super::scheduled::settle(c, &message.chat_id, &payload, &message.text);
                 }
                 let key = crate::app::drafts::DraftKey::field(message.chat_id.clone(), message.thread_parent);
-                super::messages::acknowledge(c, &key, &payload, message.ts);
+                super::messages::acknowledge(c, &key, &payload);
             }
             upsert_pushed(c, message, author, changed)
         }
