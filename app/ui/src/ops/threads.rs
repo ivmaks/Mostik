@@ -124,6 +124,7 @@ pub(super) fn forget_loaded(c: Ctx) {
 /// Chat `id` is gone with its messages: nothing of its threads is loaded, and none is followed.
 pub(super) fn forget_chat(c: Ctx, id: &ChatId) {
     forget_threads(c, |(chat, _)| chat == id);
+    super::thread_faces::forget_chat(c, id);
     GONE.with_borrow_mut(|gone| *gone.entry(id.clone()).or_default() += 1);
     c.threads.try_maybe_update(|list| {
         let before = list.len();
@@ -974,7 +975,7 @@ impl Asked {
     }
 
     async fn answer(&self, (chat, parent): &Thread) -> Result<HistoryPage, String> {
-        bridge::history(&chat.0, self.page, Some(*parent), None).await
+        bridge::history(&chat.0, self.page, Some(*parent), None, false).await
     }
 
     /// Whether the connection the page was asked for over is still there. The answer is not taken
@@ -1117,12 +1118,17 @@ async fn load_latest_replies(c: Ctx, thread: Thread, by_user: bool) {
     let opened = LATEST
         .with_borrow_mut(|l| l.remove(&thread))
         .map_or(opened, |load| load.opened);
+    let failed_page = page.is_err();
     match page {
-        Ok(page) => take_latest(c, thread, &asked, page, opened),
+        Ok(page) => take_latest(c, thread.clone(), &asked, page, opened),
         // Nothing is missing: a thread is opened to write its first reply too, and what Telemost
         // answers for one that is not there yet may be no page.
         Err(e) if !has_replies(c, &thread) => leptos::logging::warn!("thread: {e}"),
         Err(e) => failed(c, tr().err_thread, e),
+    }
+    // The faces under its message waited for this page.
+    if failed_page {
+        super::thread_faces::reconsider(c, &thread);
     }
     done.finish();
 }

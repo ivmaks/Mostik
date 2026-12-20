@@ -92,7 +92,7 @@ fn read_revision(chat: &ChatId) -> (u64, u64) {
 /// History can carry older counters than a push that arrived during the request.
 pub(super) async fn history_with_reads(c: Ctx, id: &ChatId, request: Page) -> Result<bridge::HistoryPage, String> {
     let revision = read_revision(id);
-    let mut page = bridge::history(&id.0, request, None, None).await?;
+    let mut page = bridge::history(&id.0, request, None, None, false).await?;
     protect_reads(c, id, revision, &mut page);
     Ok(page)
 }
@@ -242,6 +242,7 @@ pub(super) fn is_deleted(deleted: &Deleted, m: &Message) -> bool {
 /// Adds the messages of a history page that are not there yet, and the people it names. Not those of
 /// a chat the user has left meanwhile.
 pub(super) fn add_page(c: Ctx, users: Vec<User>, mut messages: Vec<Message>) {
+    super::thread_faces::pages_came(&messages);
     c.snap.with_untracked(|s| messages.retain(|m| !departed(s, &m.chat_id)));
     c.deleted.with_untracked(|deleted| {
         c.snap
@@ -426,7 +427,7 @@ pub(super) async fn load_latest(c: Ctx, id: &ChatId) {
         let had = feed_now(c, id);
         let mark = reactions_mark();
         let revision = read_revision(id);
-        let page = bridge::history(&id.0, Page::Latest, None, None).await;
+        let page = bridge::history(&id.0, Page::Latest, None, None, false).await;
         let answer = LATEST_LOADS.with_borrow_mut(|l| match l.get_mut(id) {
             Some(load) if load.number == number => {
                 if load.connection == CONNECTION.get() {
@@ -624,6 +625,7 @@ fn apply_latest(
             if read {
                 super::unread::keep(c, (id.clone(), None));
             }
+            super::thread_faces::pages_came(&page.messages);
             c.snap.update(|s| {
                 s.learn_users(page.users);
                 if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
@@ -1293,7 +1295,7 @@ pub async fn pinned_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option
 /// Message `ts` of chat `id` as Telemost has it, if it does.
 async fn ask_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option<Message>, String> {
     // One record, the latest before one past its time: the message itself, if it is still there.
-    let page = bridge::history(&id.0, Page::Before(ts.saturating_add(1)), None, Some(1)).await?;
+    let page = bridge::history(&id.0, Page::Before(ts.saturating_add(1)), None, Some(1), false).await?;
     if !page.users.is_empty() {
         c.snap.try_maybe_update(|s| (s.learn_users(page.users), ()));
     }

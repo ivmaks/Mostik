@@ -141,12 +141,14 @@ pub enum Page {
     After(Timestamp),
 }
 
-/// A history page; `limit` makes it shorter than the app's page (see [`cmd::HistoryArgs`]).
+/// A history page; `limit` makes it shorter than the app's page, `spare` says it can wait (see
+/// [`cmd::HistoryArgs`]).
 pub async fn history(
     chat_id: &str,
     page: Page,
     thread: Option<Timestamp>,
     limit: Option<u32>,
+    spare: bool,
 ) -> Result<HistoryPage, String> {
     let (before, after) = match page {
         Page::Latest => (None, None),
@@ -159,6 +161,7 @@ pub async fn history(
         after,
         thread,
         limit,
+        spare,
     };
     call::<cmd::History>(args).await
 }

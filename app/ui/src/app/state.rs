@@ -57,6 +57,11 @@ pub struct Ctx {
     pub loading_older: RwSignal<std::collections::HashSet<ChatId>>,
     /// Which replies of the threads opened are loaded, and which of them the pane shows.
     pub thread_pages: RwSignal<HashMap<crate::ops::Thread, crate::ops::ThreadPages>>,
+    /// Who replied in the threads of the feed, as pages of their latest replies told
+    /// ([`crate::ops::want_faces`]).
+    pub found_faces: RwSignal<HashMap<crate::ops::Thread, crate::ops::FoundFaces>>,
+    /// The loaded replies of the threads of the chat open, by the parent ([`crate::ops::reply_index`]).
+    pub reply_index: Memo<HashMap<Timestamp, Vec<crate::ops::Reply>>>,
     /// The open thread whose pane is to go to where it is to show ([`crate::ops::thread_spot`]), the
     /// replies being there now.
     pub thread_place: RwSignal<Option<crate::ops::Thread>>,

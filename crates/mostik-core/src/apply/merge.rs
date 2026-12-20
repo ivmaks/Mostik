@@ -132,8 +132,10 @@ pub fn merge_page(
                 if known.important != before.important {
                     m.important = known.important;
                 }
-                // A thread begun or grown meanwhile: its summary came with the reply.
-                if known.thread != before.thread {
+                // A thread begun or grown meanwhile: its summary came with the reply. Who replied,
+                // learned meanwhile without a reply, goes with the page's summary (`keep_known`).
+                let summary = |t: &Option<ThreadSummary>| t.as_ref().map(|t| (t.reply_count, t.last_reply_ts));
+                if summary(&known.thread) != summary(&before.thread) {
                     m.thread = known.thread;
                 }
                 m
@@ -291,6 +293,35 @@ mod tests {
         // A length Telemost told stays.
         let told = ended(130_000_000, Some(5));
         assert_eq!(length(with_call_length(told, Some(&meeting("room", true)))), Some(5));
+    }
+
+    /// A thread that only learned who replied while the page was on its way takes the page's count and
+    /// last reply, which may be newer, with the people known; one grown meanwhile keeps its own.
+    #[test]
+    fn a_page_takes_the_thread_count_unless_a_reply_came_on_its_way() {
+        let with = |t: ThreadSummary| Message {
+            thread: Some(t),
+            ..m(10, "parent")
+        };
+        let had: HashMap<_, _> = [(10, with(thread(3, 50, &[])))].into();
+        let out = merge_page(
+            vec![with(thread(4, 60, &[]))],
+            None,
+            vec![with(thread(3, 50, &["anna", "boris"]))],
+            &had,
+            &Default::default(),
+            &[],
+        );
+        assert_eq!(out[0].thread, Some(thread(4, 60, &["anna", "boris"])));
+        let out = merge_page(
+            vec![with(thread(4, 60, &[]))],
+            None,
+            vec![with(thread(5, 70, &["vera"]))],
+            &had,
+            &Default::default(),
+            &[],
+        );
+        assert_eq!(out[0].thread, Some(thread(5, 70, &["vera"])));
     }
 
     /// The page replaces what was there, but what came or changed while it was on its way stays,
