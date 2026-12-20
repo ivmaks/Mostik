@@ -21,11 +21,84 @@ pub fn devtools_enabled() -> bool {
     cfg!(debug_assertions) && std::env::var(DEVTOOLS_ENV).is_ok_and(|v| v == "1")
 }
 
+/// WebAssembly of the interface compiled in one tier only (BBQ), unless the user's environment says
+/// otherwise. Each tier-up of WebKit's JavaScriptCore suspends the page's thread with a signal whose
+/// handler leaves `errno` set, and one that lands inside GLib's `g_check_setuid`, which WebKitGTK runs as
+/// a video starts (its media session on D-Bus), makes GLib abort the page: the window stays with
+/// nothing in it. On the stand that came 2 runs in 3 by the fifth video; with one tier there were none
+/// in 30 videos, and from the second video of a run on no signal near its start (the first still
+/// compiles what it calls). Before any thread starts.
+/// Not when the user sets any option of JavaScriptCore: with the JIT off, say, no tier would be
+/// left and JSC would stop the page.
+#[cfg(target_os = "linux")]
+pub fn calm_wasm_tiers() {
+    if std::env::vars_os().any(|(key, _)| {
+        let key = key.to_string_lossy();
+        key.starts_with("JSC_") || key.starts_with("JavaScriptCore")
+    }) {
+        return;
+    }
+    for (key, value) in [("JSC_useWasmIPInt", "false"), ("JSC_useOMGJIT", "false")] {
+        // SAFETY: called at the start of `main`, before Tauri or anything else starts a thread.
+        unsafe { std::env::set_var(key, value) };
+    }
+}
+
+/// What a window does when its page's process dies (WebKit or a library under it crashed, see
+/// `calm_wasm_tiers`): `restart` starts Mostik anew if it may (the main window, see `main.rs`), else
+/// the page is loaded again, not again within a few seconds, instead of a window left with nothing
+/// in it.
+#[cfg(target_os = "linux")]
+pub fn watch_crash<R: Runtime>(window: &WebviewWindow<R>, restart: impl Fn() -> bool + Send + 'static) {
+    if let Err(e) = window.with_webview(move |pw| imp::on_crash(&pw, restart)) {
+        eprintln!("could not watch the window's page process: {e}");
+    }
+}
+
+/// How long after a restart for a crashed page another one is not made: a page that crashes as it
+/// starts would restart Mostik without end.
+#[cfg(target_os = "linux")]
+const RESTART_PAUSE: u64 = 120;
+
+/// Whether Mostik may start anew for a crashed page: not within [`RESTART_PAUSE`] seconds of the last
+/// time, as the profile's data tells (one per profile), nor when it cannot tell.
+#[cfg(target_os = "linux")]
+pub fn restart_allowed<R: Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    use tauri::Manager;
+    let Ok(dir) = app.path().app_data_dir() else {
+        return false;
+    };
+    let file = dir.join("page-crashed");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = match std::fs::read_to_string(&file) {
+        // Unreadable as a time, it may be one written just now.
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(at) => Some(at),
+            Err(_) => return false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Unread, it may be a restart just now.
+        Err(_) => return false,
+    };
+    // One from the future (the clock set back) does not count.
+    if last.is_some_and(|at| at <= now && now - at < RESTART_PAUSE) {
+        return false;
+    }
+    std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, now.to_string()).is_ok()
+}
+
 /// Sets up the menu and developer tools of a window. Called for every created window.
 pub fn harden<R: Runtime>(window: &WebviewWindow<R>) {
     let devtools = devtools_enabled();
     if let Err(e) = window.with_webview(move |pw| imp::harden(&pw, devtools)) {
         eprintln!("could not set up the window context menu: {e}");
+    }
+    // The main window restarts Mostik instead (see `main.rs`).
+    #[cfg(target_os = "linux")]
+    if window.label() != "main" {
+        watch_crash(window, || false);
     }
 }
 
@@ -255,6 +328,27 @@ mod imp {
             A::InspectElement => devtools,
             _ => false,
         }
+    }
+
+    /// The page's process gone: `restart` starts Mostik anew if it may (see `recover_from_crash`),
+    /// else the page is loaded again, not again within a few seconds.
+    pub fn on_crash(pw: &PlatformWebview, restart: impl Fn() -> bool + 'static) {
+        let reloaded = std::cell::Cell::new(None::<std::time::Instant>);
+        pw.inner().connect_web_process_terminated(move |view, reason| {
+            eprintln!("the page's process ended: {reason:?}");
+            if reason == webkit2gtk::WebProcessTerminationReason::TerminatedByApi || restart() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if reloaded
+                .get()
+                .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(10))
+            {
+                return;
+            }
+            reloaded.set(Some(now));
+            view.reload();
+        });
     }
 
     pub fn harden(pw: &PlatformWebview, devtools: bool) {

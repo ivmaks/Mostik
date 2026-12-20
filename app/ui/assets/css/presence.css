@@ -52,6 +52,13 @@
 .status-presets { display: flex; flex-direction: column; }
 .status-preset { display: flex; align-items: center; gap: 12px; padding: 6px 8px; border-radius: 6px; text-align: left; }
 .status-preset:hover { background: var(--bg-hover); }
+/* "Recent", as in Slack: a row's × takes it out of the list, shown while the row is pointed at. */
+.recent-row { position: relative; display: flex; align-items: center; }
+.recent-row .status-preset { flex: 1; min-width: 0; padding-right: 36px; }
+.recent-remove { position: absolute; right: 4px; color: var(--text-muted); opacity: 0; }
+.recent-row:hover .recent-remove, .recent-remove:focus-visible { opacity: 1; }
+.recent-remove:hover { color: var(--text); }
+.recent-row .recent-remove:disabled { visibility: hidden; }
 .preset-clear { color: var(--text-muted); }
 /* A long word from "Recent" wraps instead of widening the dialog. */
 .status-preset > span { min-width: 0; overflow-wrap: anywhere; }

@@ -266,6 +266,15 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         let _ = window.maximize();
     }
     webview::harden(&window);
+    // Its page crashed: Mostik starts anew, the backend's connection, attachments and sign-in being
+    // that page's (see `webview::watch_crash`).
+    #[cfg(target_os = "linux")]
+    {
+        let app = window.app_handle().clone();
+        webview::watch_crash(&window, move || {
+            update::relaunch_after_crash(&app, || webview::restart_allowed(&app))
+        });
+    }
     webview::forget_site_data(&window, webview::SiteData::Cookies);
     Ok(())
 }
@@ -321,6 +330,9 @@ fn main() {
     // Before Tauri starts any thread: it sets an environment variable for enchant.
     #[cfg(target_os = "linux")]
     spelling::install();
+    // So does this, for the page's JavaScriptCore.
+    #[cfg(target_os = "linux")]
+    webview::calm_wasm_tiers();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
     let context = tauri::generate_context!();
