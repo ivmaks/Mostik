@@ -18,6 +18,64 @@ use crate::endpoints::{
 use crate::rpc::{FORM_FIELD, RpcRequest};
 use crate::session::CookieJar;
 
+/// Pauses before each new try of a request whose connection could not be made (see
+/// [`SendRetrying`]): on a flaky network (a router that refuses one new connection in several with
+/// "No route to host") a single failed connect would fail a video seek, a file or a chat request.
+const CONNECT_RETRIES: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
+
+/// How soon a connection that could not be made must have failed to be tried again: the network
+/// refusing it at once (no route for a moment), not a wait that took a time limit of the request
+/// (each try would take it whole once more).
+const QUICK_FAILURE: Duration = Duration::from_secs(2);
+
+/// Whether a request that failed after `took` goes again ([`SendRetrying`]).
+fn again_after(e: &reqwest::Error, took: Duration) -> bool {
+    e.is_connect() && took < QUICK_FAILURE
+}
+
+/// Sends a request again when its connection could not be made at once: it never reached the
+/// server, so it goes again whatever it is, a POST too. Only a request that can be copied (not a
+/// streamed body).
+pub(crate) trait SendRetrying {
+    fn send_retrying(self) -> impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>> + Send;
+}
+
+impl SendRetrying for reqwest::RequestBuilder {
+    async fn send_retrying(self) -> Result<reqwest::Response, reqwest::Error> {
+        let mut builder = self;
+        for pause in CONNECT_RETRIES {
+            let again = builder.try_clone();
+            let sent = std::time::Instant::now();
+            match builder.send().await {
+                Err(e) if again_after(&e, sent.elapsed()) && again.is_some() => {
+                    tokio::time::sleep(pause).await;
+                    builder = again.unwrap_or_else(|| unreachable!());
+                }
+                done => return done,
+            }
+        }
+        builder.send().await
+    }
+}
+
+/// [`SendRetrying`] for a request built anew for each try (a multipart form is not copied).
+pub(crate) async fn send_rebuilt(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    for pause in CONNECT_RETRIES {
+        let sent = std::time::Instant::now();
+        match build().send().await {
+            Err(e) if again_after(&e, sent.elapsed()) => tokio::time::sleep(pause).await,
+            done => return done,
+        }
+    }
+    build().send().await
+}
+
 /// HTTP transport error.
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
@@ -385,7 +443,7 @@ impl WebClient {
                 .get(url.clone())
                 .headers(self.headers(&host, url.path()))
                 .timeout(PAGE_TIMEOUT)
-                .send()
+                .send_retrying()
                 .await?;
             let status = resp.status();
             self.page_hops.push(format!("{} {host}{}", status.as_u16(), url.path()));
@@ -414,7 +472,7 @@ impl WebClient {
             .http
             .post(service_url(CSRF_URL).as_ref())
             .headers(self.headers(service_host("messenger.360.yandex.ru"), "/csrf-token/"))
-            .send()
+            .send_retrying()
             .await?;
         let status = resp.status();
         let wait = retry_after(resp.headers());
@@ -562,7 +620,7 @@ impl WebClient {
                 .get(url.clone())
                 .headers(headers)
                 .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .send();
+                .send_retrying();
             let resp = tokio::time::timeout(stall, request)
                 .await
                 .map_err(|_| WebError::Stalled)??;
@@ -587,6 +645,8 @@ impl WebClient {
                 .and_then(unsatisfied_size);
             return Err(WebError::OutOfRange(total));
         }
+        // A gateway's 5xx is a moment's: the caller may ask again.
+        check_server("file", status)?;
         if !status.is_success() {
             return Err(WebError::BadResponse(format!("file: HTTP {status}")));
         }
@@ -655,7 +715,7 @@ impl WebClient {
                 .headers(headers)
                 .body(reqwest::Body::wrap(body))
                 .timeout(transfer_timeout(bytes.len() as u64))
-                .send()
+                .send_retrying()
                 .await?;
             let status = resp.status();
             let body = response_text(resp, UPLOAD_LIMIT).await?;
@@ -861,7 +921,7 @@ impl WebClient {
             .headers(headers)
             .body(body)
             .timeout(transfer_timeout(size - from))
-            .send()
+            .send_retrying()
             .await
             .map_err(reqwest::Error::without_url)?;
         disk_logged(resp.status(), "put");
@@ -881,7 +941,7 @@ impl WebClient {
             .head(url)
             .headers(self.anonymous_headers())
             .timeout(RPC_TIMEOUT)
-            .send()
+            .send_retrying()
             .await
             .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
@@ -921,7 +981,7 @@ impl WebClient {
                 .headers(self.anonymous_headers())
                 .body(Vec::new())
                 .timeout(left.min(RPC_TIMEOUT))
-                .send()
+                .send_retrying()
                 .await
                 .map_err(|e| WebError::from(e.without_url()))
                 .and_then(|resp| {
@@ -1037,7 +1097,6 @@ impl WebClient {
                     method: method.to_owned(),
                 })?,
             };
-            let form = reqwest::multipart::Form::new().text(FORM_FIELD, request.to_owned());
             let mut headers = self.headers(service_host("messenger.360.yandex.ru"), "/api/");
             if let Ok(v) = HeaderValue::from_str(&csrf) {
                 headers.insert("X-CSRF-TOKEN", v);
@@ -1048,14 +1107,14 @@ impl WebClient {
             {
                 headers.insert("X-Origin-Service-ID", v);
             }
-            let resp = self
-                .http
-                .post(service_url(API_URL).as_ref())
-                .headers(headers)
-                .multipart(form)
-                .timeout(RPC_TIMEOUT)
-                .send()
-                .await?;
+            let resp = send_rebuilt(|| {
+                self.http
+                    .post(service_url(API_URL).as_ref())
+                    .headers(headers.clone())
+                    .multipart(reqwest::multipart::Form::new().text(FORM_FIELD, request.to_owned()))
+                    .timeout(RPC_TIMEOUT)
+            })
+            .await?;
             let status = resp.status();
             let wait = retry_after(resp.headers());
             if status == StatusCode::UNAUTHORIZED {
@@ -1896,6 +1955,39 @@ mod tests {
         for write in ["create_chat", "set_bucket", "leave", "create_meeting", "activate_chat"] {
             assert!(!super::reads_only(write), "{write}");
         }
+    }
+
+    /// A connection that cannot be made is tried again: the request never reached the server. One
+    /// that is made and answered is not; nor one that cannot be made at all, after the tries.
+    #[tokio::test]
+    async fn a_request_whose_connection_failed_is_sent_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        // Nothing listens at first: "connection refused", as a flaky router's "No route to host".
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let resp = http.get(&url).send_retrying().await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+        // Never there: the error after the tries, a connect error.
+        let started = std::time::Instant::now();
+        let err = send_rebuilt(|| http.post(&url).body("x")).await.unwrap_err();
+        assert!(err.is_connect());
+        assert!(started.elapsed() >= Duration::from_millis(800));
     }
 
     use super::*;

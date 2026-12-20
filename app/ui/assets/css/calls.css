@@ -103,7 +103,7 @@
 }
 /* A muted chat with unread messages: a grey dot in place of the count it does not get. */
 .sb-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: 0.8; }
-.sb-row:hover .sb-close { display: grid; }
+.sb-row[data-hover] .sb-close { display: grid; }
 .window.chat-dragging .sb-close { display: none; }
 .sb-close:hover { opacity: 1; background: rgba(var(--chrome-ink), 0.16); }
 .sb-draft-count { margin-left: auto; display: flex; align-items: center; gap: 4px; font-size: 12px; opacity: 0.8; }
@@ -119,7 +119,7 @@
   border-radius: 8px;
   text-align: left;
 }
-.dm-row:hover { background: var(--sidebar-hover); }
+.dm-row[data-hover] { background: var(--sidebar-hover); }
 .dm-row.selected { background: var(--sidebar-selected); color: #fff; }
 .dm-row.unread .dm-name, .dm-row.unread .dm-preview { color: var(--chrome-strong); font-weight: 900; }
 .dm-body { flex: 1; min-width: 0; display: flex; flex-direction: column; }

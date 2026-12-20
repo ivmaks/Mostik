@@ -44,6 +44,22 @@ pub fn calm_wasm_tiers() {
     }
 }
 
+/// The page composited by WebKit's previous compositor (TextureMapper), not by Skia, unless the
+/// user's environment says otherwise. In WebKitGTK 2.54 a video frame composited on its own takes
+/// the damage of a part of the page that has just changed (a row lit under the pointer, its ×)
+/// before the new look of that part is painted: one buffer of the compositor gets it old, the other
+/// new, and the part blinks with each frame of the video until it changes again (WebKit bugs 328488,
+/// 330337; fixed on main by 330123, not in 2.54). WebKit after 2.54 has no other compositor and does
+/// not read the variable. Before any thread starts.
+#[cfg(target_os = "linux")]
+pub fn steady_compositor() {
+    const VAR: &str = "WEBKIT_USE_SKIA_FOR_COMPOSITION";
+    if std::env::var_os(VAR).is_none() {
+        // SAFETY: called at the start of `main`, before Tauri or anything else starts a thread.
+        unsafe { std::env::set_var(VAR, "0") };
+    }
+}
+
 /// What a window does when its page's process dies (WebKit or a library under it crashed, see
 /// `calm_wasm_tiers`): `restart` starts Mostik anew if it may (the main window, see `main.rs`), else
 /// the page is loaded again, not again within a few seconds, instead of a window left with nothing

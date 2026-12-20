@@ -52,6 +52,147 @@ const RESUMES: u32 = 3;
 /// rather than leave the player waiting.
 static REFUSALS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+/// How much of what a transfer read last is kept with it when the player leaves it (see [`Parked`]):
+/// WebKit asks again before where it closed the connection, by what its buffers held: some hundred
+/// kilobytes on a slow network, up to some 9 MB on a fast one.
+const PARKED_BYTES: usize = 10 * 1024 * 1024;
+
+/// How long a transfer the player left waits for it to come back (see [`Parked`]).
+const PARKED_FOR: Duration = Duration::from_secs(20);
+
+/// How many transfers are kept at most: one for each video playing.
+const PARKED_MOST: usize = 3;
+
+/// How long a request waits for the transfer of its video going on to be parked, and how often it
+/// looks: WebKit asks again a few milliseconds before that transfer sees its connection closed.
+const PARK_WAIT: Duration = Duration::from_millis(40);
+const PARK_LOOK: Duration = Duration::from_millis(5);
+
+/// How many requests of each video address are being answered (see [`Answering`]).
+static ANSWERING: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+/// A request of a video address being answered, counted while it lives.
+struct Answering(String);
+
+impl Answering {
+    fn new(token: &str) -> Self {
+        if let Ok(mut all) = ANSWERING.lock() {
+            *all.entry(token.to_owned()).or_default() += 1;
+        }
+        Self(token.to_owned())
+    }
+
+    /// Whether another request of `token` than the one asking is being answered.
+    fn others(token: &str) -> bool {
+        ANSWERING.lock().is_ok_and(|all| all.get(token).is_some_and(|&n| n > 1))
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if let Ok(mut all) = ANSWERING.lock()
+            && let Some(n) = all.get_mut(&self.0)
+        {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Looks for a parked transfer with `look` (`Some` once it has decided) as long as another
+/// transfer of the video may still be parked (`busy`), [`PARK_WAIT`] at most.
+async fn wait_parked<T>(mut look: impl FnMut() -> Option<Option<T>>, busy: impl Fn() -> bool) -> Option<T> {
+    let until = tokio::time::Instant::now() + PARK_WAIT;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        if !busy() || tokio::time::Instant::now() >= until {
+            return None;
+        }
+        tokio::time::sleep(PARK_LOOK).await;
+    }
+}
+
+/// A transfer of the storage the player has left, kept a while for it to come back. WebKit takes a
+/// video by `Range` requests and, its buffer full, closes the connection and asks again from about
+/// there a few seconds later: each time anew from the storage that is a new connection, a wait of
+/// up to a second, and on a flaky network a new chance to fail. Asked again from within what was
+/// kept, the same transfer goes on.
+struct Parked<P> {
+    part: P,
+    /// Where in the file the next byte of `part` is.
+    pos: u64,
+    /// The last bytes `part` gave, ending at `pos`: [`PARKED_BYTES`] at most.
+    kept: std::collections::VecDeque<bytes::Bytes>,
+    kept_len: usize,
+    total: u64,
+    /// The `Content-Type` of the answers.
+    kind: String,
+    since: std::time::Instant,
+}
+
+impl<P> Parked<P> {
+    /// Whether it gives the bytes from `from` on: fresh, `from` within what it kept and before the
+    /// end of the file (a range past it is the player's own business).
+    fn gives(&self, from: u64) -> bool {
+        self.since.elapsed() < PARKED_FOR
+            && from <= self.pos
+            && from < self.total
+            && self.pos - from <= self.kept_len as u64
+    }
+
+    /// The bytes it kept from `from` on (see [`Parked::gives`]).
+    fn kept_from(&self, from: u64) -> Vec<bytes::Bytes> {
+        let mut skip = (self.pos - self.kept_len as u64).abs_diff(from) as usize;
+        let mut out = Vec::new();
+        for chunk in &self.kept {
+            if skip >= chunk.len() {
+                skip -= chunk.len();
+                continue;
+            }
+            out.push(chunk.slice(skip..));
+            skip = 0;
+        }
+        out
+    }
+}
+
+/// The last bytes a transfer read, for [`Parked`].
+#[derive(Default)]
+struct Kept {
+    chunks: std::collections::VecDeque<bytes::Bytes>,
+    len: usize,
+}
+
+impl Kept {
+    fn push(&mut self, chunk: bytes::Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.len += chunk.len();
+        self.chunks.push_back(chunk);
+        // The oldest bytes go past [`PARKED_BYTES`], a piece cut where it falls.
+        while self.len > PARKED_BYTES
+            && let Some(front) = self.chunks.front_mut()
+        {
+            let over = self.len - PARKED_BYTES;
+            if over >= front.len() {
+                self.len -= front.len();
+                self.chunks.pop_front();
+            } else {
+                *front = front.slice(over..);
+                self.len -= over;
+            }
+        }
+    }
+}
+
+/// The transfers left by the player, by the token of their video.
+static PARKED: LazyLock<Mutex<HashMap<String, Parked<FilePart>>>> = LazyLock::new(Mutex::default);
+
 /// The addresses given and what stops the transfers of them.
 struct Registry {
     videos: Mutex<Videos>,
@@ -105,6 +246,11 @@ impl Registry {
         videos.order.push_back(token.clone());
         let over = videos.order.len().saturating_sub(KEPT);
         let old: Vec<String> = videos.order.drain(..over).collect();
+        if !old.is_empty()
+            && let Ok(mut parked) = PARKED.lock()
+        {
+            parked.retain(|t, _| !old.contains(t));
+        }
         for t in old {
             videos.tokens.remove(&t);
         }
@@ -137,6 +283,19 @@ impl Registry {
     fn switch(&self, before: Option<&Owner>, after: &Owner) {
         if before.is_some_and(|before| before != after) {
             self.forget();
+            if let Ok(mut parked) = PARKED.lock() {
+                parked.clear();
+            }
+        }
+    }
+
+    /// Runs `keep` under the lock [`Registry::forget`] clears under, while `token` is still given:
+    /// what it keeps for the token is not kept past a sign-out.
+    fn while_given(&self, token: &str, keep: impl FnOnce()) {
+        if let Ok(videos) = self.videos.lock()
+            && videos.tokens.contains_key(token)
+        {
+            keep();
         }
     }
 
@@ -149,6 +308,9 @@ impl Registry {
 /// The session ended: no video address works any longer, and the videos playing stop.
 pub(super) fn forget() {
     VIDEOS.forget();
+    if let Ok(mut parked) = PARKED.lock() {
+        parked.clear();
+    }
 }
 
 /// A connection of `after` replaces one of `before` (see [`Registry::switch`]).
@@ -481,6 +643,7 @@ async fn serve(app: &AppHandle, stream: TcpStream, port: u16) {
     };
     // Before the token is looked up: addresses forgotten after it stop this transfer.
     let stop = VIDEOS.watch();
+    let _answering = Answering::new(&request.token);
     let state = app.state::<AppState>();
     let progress = Progress::default();
     let mut storage = Storage {
@@ -524,19 +687,35 @@ async fn answer<S: Source, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     timeout: Duration,
     progress: &Progress,
 ) {
+    // The player gone, the transfer is told so: it ends where it is, kept for the player's coming
+    // back when it may be (see `Parked`), not dropped here with the part of the storage.
+    let (left, gone) = tokio::sync::watch::channel(false);
+    let watching = async {
+        closed(reader).await;
+        let _ = left.send(true);
+        std::future::pending::<()>().await;
+    };
     tokio::select! {
         _ = stop.changed() => {}
-        () = closed(reader) => {
-            // Who ends a transfer before its end, and where: the player (a seek, its buffer full),
-            // not this server.
-            let (at, end) = (progress.at.load(Ordering::Relaxed), progress.end());
-            if end.is_none_or(|end| at < end) {
-                let label = progress.label.lock().map(|l| l.clone()).unwrap_or_default();
-                let asked = progress.asked.lock().map(|a| a.clone()).unwrap_or_default();
-                eprintln!("video {label}: the player closed the connection at {at} of {end:?} (asked {asked:?})");
-            }
-        }
-        () = relay(source, request, writer, timeout, progress) => {}
+        () = watching => {}
+        () = relay(source, request, writer, timeout, progress, gone) => {}
+    }
+}
+
+/// Ends once the player has closed the connection (see [`answer`]); never when nothing tells.
+async fn player_left(gone: &mut tokio::sync::watch::Receiver<bool>) {
+    if gone.wait_for(|g| *g).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Logs where the player left a transfer short of its end: the player (a seek, its buffer full),
+/// not this server.
+fn log_left(label: &str, progress: &Progress) {
+    let (at, end) = (progress.at.load(Ordering::Relaxed), progress.end());
+    if end.is_none_or(|end| at < end) {
+        let asked = progress.asked.lock().map(|a| a.clone()).unwrap_or_default();
+        eprintln!("video {label}: the player closed the connection at {at} of {end:?} (asked {asked:?})");
     }
 }
 
@@ -584,6 +763,12 @@ trait Source {
     fn kind(&self, stored: &str) -> String;
     /// How the video is named in the log.
     fn label(&self) -> &str;
+    /// The transfer the player left a moment ago that gives the bytes from `from` on ([`Parked`]).
+    async fn take_parked(&mut self, _from: u64) -> Option<Parked<Self::Part>> {
+        None
+    }
+    /// Keeps a transfer the player left ([`Parked`]).
+    fn park(&mut self, _parked: Parked<Self::Part>) {}
 }
 
 /// A part of a video as it comes ([`FilePart`]).
@@ -629,8 +814,70 @@ impl Source for Storage<'_> {
     type Part = FilePart;
 
     async fn open(&mut self, range: Option<ByteRange>) -> Result<FilePart, Refused> {
+        let (live, video, limit) = self.video().await?;
+        live.web
+            .file_part(&video.file_id, range, limit)
+            .await
+            .map_err(Refused::Storage)
+    }
+
+    fn kind(&self, stored: &str) -> String {
+        video_type(&self.name, stored)
+    }
+
+    fn label(&self) -> &str {
+        &self.file
+    }
+
+    async fn take_parked(&mut self, from: u64) -> Option<Parked<FilePart>> {
+        // The address, the session, the message and how large the file may be are checked as for
+        // a new request.
+        let (_, _, limit) = self.video().await.ok()?;
+        let asked = std::time::Instant::now();
+        let token = self.token.clone();
+        let look = || {
+            let mut parked = PARKED.lock().ok()?;
+            parked.retain(|_, p| p.since.elapsed() < PARKED_FOR);
+            match parked.get(&token) {
+                Some(p) if p.gives(from) && p.total <= limit => Some(parked.remove(&token)),
+                // Parked since this request came, and not with these bytes.
+                Some(p) if p.since >= asked => Some(None),
+                _ => None,
+            }
+        };
+        wait_parked(look, || Answering::others(&self.token)).await
+    }
+
+    fn park(&mut self, parked: Parked<FilePart>) {
+        VIDEOS.while_given(&self.token, || {
+            if let Ok(mut all) = PARKED.lock() {
+                all.retain(|_, p| p.since.elapsed() < PARKED_FOR);
+                all.remove(&self.token);
+                while all.len() >= PARKED_MOST {
+                    let oldest = all.iter().min_by_key(|(_, p)| p.since).map(|(t, _)| t.clone());
+                    oldest.map(|t| all.remove(&t));
+                }
+                all.insert(self.token.clone(), parked);
+            }
+        });
+        // Not come back for: the transfer goes, and its connection to the storage with it.
+        tauri::async_runtime::spawn(async {
+            tokio::time::sleep(PARKED_FOR + Duration::from_millis(100)).await;
+            if let Ok(mut all) = PARKED.lock() {
+                all.retain(|_, p| p.since.elapsed() < PARKED_FOR);
+            }
+        });
+    }
+}
+
+impl Storage<'_> {
+    /// The connection, the video of the address and how large a file of it may be, as long as the
+    /// address, the session, the account and the message of the file are still there.
+    async fn video(&mut self) -> Result<(std::sync::Arc<super::Live>, Video, u64), Refused> {
         let state = self.state;
-        let live = live(state).await.map_err(|_| Refused::Gone)?;
+        // The connection of the moment, also while its push socket reconnects: the storage does not
+        // need it, and a video asked for more meanwhile would be told it is gone.
+        let live = state.live.lock().await.clone().ok_or(Refused::Gone)?;
         let owner = live.owner();
         if !state.session.is_current(live.session) {
             return Err(Refused::Gone);
@@ -645,23 +892,12 @@ impl Source for Storage<'_> {
             .and_then(|known| known.rule(&owner, &video.file_id, &video.name))
             .ok_or(Refused::Gone)?;
         self.file = id_pattern(&video.file_id);
-        self.name = video.name;
+        self.name.clone_from(&video.name);
         // For the log, before the storage is waited for.
         if let Ok(mut label) = self.progress.label.lock() {
             self.file.clone_into(&mut label);
         }
-        live.web
-            .file_part(&video.file_id, range, rule.limit)
-            .await
-            .map_err(Refused::Storage)
-    }
-
-    fn kind(&self, stored: &str) -> String {
-        video_type(&self.name, stored)
-    }
-
-    fn label(&self) -> &str {
-        &self.file
+        Ok((live, video, rule.limit))
     }
 }
 
@@ -709,16 +945,29 @@ async fn write_counted<W: AsyncWrite + Unpin>(
         .unwrap_or(Err(Unwritten::Stalled))
 }
 
+/// How long after a request to the storage that did not get there the one more goes (see `relay`).
+const RETRY_AFTER: Duration = Duration::from_millis(300);
+
+/// A request to the storage that did not get there or found it busy (the network for a moment, a
+/// gateway's 5xx, no byte for a while): worth one more.
+fn passing(refused: &Refused) -> bool {
+    matches!(
+        refused,
+        Refused::Storage(WebError::Http(_) | WebError::Net(_) | WebError::Unavailable { .. } | WebError::Stalled)
+    )
+}
+
 /// Answers `request` with the video of `source`, to `out`: `206` for a range, `200` for the
 /// whole file, the bytes asked for as they come, and not one more than the answer says. What the
 /// storage gives short of them (a part broken off, or shorter than asked) is asked for again from
-/// where it stopped.
+/// where it stopped. `gone` tells that the player has closed the connection.
 async fn relay<S: Source, W: AsyncWrite + Unpin>(
     source: &mut S,
     request: &Request,
     out: &mut W,
     timeout: Duration,
     progress: &Progress,
+    mut gone: tokio::sync::watch::Receiver<bool>,
 ) {
     // HEAD says what a GET of the whole file would: its `Range` is not heeded, as HTTP says.
     let asked = if request.head_only {
@@ -736,7 +985,30 @@ async fn relay<S: Source, W: AsyncWrite + Unpin>(
     if let Ok(mut asked) = progress.asked.lock() {
         request.range.clone().unwrap_or_default().clone_into(&mut asked);
     }
-    let mut part = match source.open(asked).await {
+    // WebKit back from about where it left a transfer: the same one goes on (see `Parked`). A
+    // request to the end of the file: a range with no end, or the whole file (its first request).
+    let open_ended = !request.head_only && matches!(asked, None | Some(ByteRange::From { to: None, .. }));
+    if open_ended && let Some(parked) = source.take_parked(start).await {
+        return relay_parked(source, request, out, timeout, progress, start, parked, gone).await;
+    }
+    // The player gone before the storage answers: nothing to give, and nothing to keep.
+    let mut opened = tokio::select! {
+        () = player_left(&mut gone) => return log_left(source.label(), progress),
+        o = source.open(asked) => o,
+    };
+    // A request to the storage that did not get there or found it busy (the network for a moment,
+    // a gateway): once more, the player having got nothing yet. Each seek asks anew, and one such
+    // moment would end the video.
+    if opened.as_ref().is_err_and(passing) {
+        opened = tokio::select! {
+            () = player_left(&mut gone) => return log_left(source.label(), progress),
+            o = async {
+                tokio::time::sleep(RETRY_AFTER).await;
+                source.open(asked).await
+            } => o,
+        };
+    }
+    let part = match opened {
         Ok(p) => p,
         Err(refused) => {
             let (status, extra) = match refused {
@@ -757,7 +1029,7 @@ async fn relay<S: Source, W: AsyncWrite + Unpin>(
             return;
         }
     };
-    let mut total = part.total();
+    let total = part.total();
     let answer = Answer::to(asked, part.first(), part.length(), total);
     let kind = source.kind(part.kind());
     eprintln!(
@@ -771,37 +1043,218 @@ async fn relay<S: Source, W: AsyncWrite + Unpin>(
     if write(out, answer.head(&kind).as_bytes(), timeout).await.is_err() || request.head_only {
         return;
     }
-    let mut end = answer.end();
-    progress.at.store(answer.first, Ordering::Relaxed);
+    let end = answer.end();
+    // Kept for the player's coming back only of an answer to the end of a file of known size.
+    let parkable = open_ended && total.is_some() && end == total;
+    pump(
+        source,
+        out,
+        timeout,
+        progress,
+        gone,
+        Pumping {
+            part,
+            first: answer.first,
+            end,
+            total,
+            kind,
+            parkable,
+            kept: Kept::default(),
+            pos: None,
+        },
+    )
+    .await;
+}
+
+/// What [`pump`] goes on with.
+struct Pumping<P> {
+    part: P,
+    /// The first byte of the answer.
+    first: u64,
+    end: Option<u64>,
+    total: Option<u64>,
+    kind: String,
+    /// Whether the transfer is parked when the player leaves it.
+    parkable: bool,
+    kept: Kept,
+    /// Where in the file the next byte of `part` is, when it was taken parked.
+    pos: Option<u64>,
+}
+
+/// Answers a request taken by a parked transfer (see [`Parked`]): the bytes it kept from `from` on,
+/// then on with it.
+#[allow(clippy::too_many_arguments)]
+async fn relay_parked<S: Source, W: AsyncWrite + Unpin>(
+    source: &mut S,
+    request: &Request,
+    out: &mut W,
+    timeout: Duration,
+    progress: &Progress,
+    from: u64,
+    parked: Parked<S::Part>,
+    mut gone: tokio::sync::watch::Receiver<bool>,
+) {
+    let total = parked.total;
+    let answer = Answer::to(
+        asked_range(request.range.as_deref()),
+        from,
+        Some(total - from),
+        Some(total),
+    );
+    eprintln!(
+        "video {} from {} ({:?} of {total} bytes), {}, went on",
+        source.label(),
+        answer.first,
+        answer.length,
+        parked.kind
+    );
+    if write(out, answer.head(&parked.kind).as_bytes(), timeout).await.is_err() {
+        source.park(parked);
+        return;
+    }
+    progress.at.store(from, Ordering::Relaxed);
+    progress.end.store(total.saturating_add(1), Ordering::Relaxed);
+    let mut kept = Kept::default();
+    for chunk in &parked.kept {
+        kept.push(chunk.clone());
+    }
+    for chunk in parked.kept_from(from) {
+        let written = tokio::select! {
+            biased;
+            () = player_left(&mut gone) => Err(Unwritten::Gone),
+            w = write_counted(out, &chunk, timeout, progress) => w,
+        };
+        if written.is_err() {
+            log_left(source.label(), progress);
+            source.park(Parked {
+                kept: kept.chunks,
+                kept_len: kept.len,
+                since: std::time::Instant::now(),
+                ..parked
+            });
+            return;
+        }
+    }
+    let Parked { part, pos, kind, .. } = parked;
+    pump(
+        source,
+        out,
+        timeout,
+        progress,
+        gone,
+        Pumping {
+            part,
+            first: from,
+            end: Some(total),
+            total: Some(total),
+            kind,
+            parkable: true,
+            kept,
+            pos: Some(pos),
+        },
+    )
+    .await;
+}
+
+/// Gives the bytes of `p.part` to the player until the end of the answer, asking the storage for
+/// the rest of a part broken off or shorter than asked; a transfer the player leaves is parked
+/// when it may be ([`Parked`]).
+async fn pump<S: Source, W: AsyncWrite + Unpin>(
+    source: &mut S,
+    out: &mut W,
+    timeout: Duration,
+    progress: &Progress,
+    mut gone: tokio::sync::watch::Receiver<bool>,
+    p: Pumping<S::Part>,
+) {
+    let Pumping {
+        mut part,
+        first,
+        mut end,
+        mut total,
+        kind,
+        parkable,
+        mut kept,
+        pos,
+    } = p;
+    // Of a parked transfer the player has had the bytes it kept already.
+    progress.at.store(pos.unwrap_or(first), Ordering::Relaxed);
     progress
         .end
         .store(end.map_or(0, |e| e.saturating_add(1)), Ordering::Relaxed);
     // Where the bytes have got to, how many times the rest was asked for since one came, and how
     // many bytes of a whole file sent for the rest have gone already.
-    let (mut at, mut tries, mut skip) = (answer.first, 0, 0u64);
+    let (mut at, mut tries, mut skip) = (pos.unwrap_or(first), 0, 0u64);
+    // Where in the file the next byte of the part is, for parking.
+    let mut upstream = pos.unwrap_or(first);
     loop {
-        match part.next().await {
+        let next = tokio::select! {
+            biased;
+            () = player_left(&mut gone) => None,
+            n = part.next() => Some(n),
+        };
+        // Not kept while the start of a whole file sent for the rest is still read past: its part is
+        // behind where the transfer is.
+        let Some(next) = next else {
+            log_left(source.label(), progress);
+            if parkable
+                && skip == 0
+                && let Some(total) = total
+            {
+                source.park(Parked {
+                    part,
+                    pos: upstream,
+                    kept: kept.chunks,
+                    kept_len: kept.len,
+                    total,
+                    kind,
+                    since: std::time::Instant::now(),
+                });
+            }
+            return;
+        };
+        match next {
             Ok(Some(mut chunk)) => {
                 let past = skip.min(chunk.len() as u64);
                 skip -= past;
                 chunk = chunk.slice(past as usize..);
+                // Not a byte past the end, also of a whole file of unknown size sent for the rest.
                 if let Some(end) = end {
-                    chunk.truncate(end.saturating_sub(at).min(chunk.len() as u64) as usize);
+                    chunk.truncate(end.saturating_sub(upstream).min(chunk.len() as u64) as usize);
                 }
                 if chunk.is_empty() {
                     continue;
                 }
+                upstream += chunk.len() as u64;
+                if parkable {
+                    kept.push(chunk.clone());
+                }
                 tries = 0;
                 // The player went (a seek, the message scrolled away): it wants them no longer. Or
                 // it stopped taking them: the video did not come.
-                let written = write_counted(out, &chunk, timeout, progress).await;
+                let written = tokio::select! {
+                    biased;
+                    () = player_left(&mut gone) => Err(Unwritten::Gone),
+                    w = write_counted(out, &chunk, timeout, progress) => w,
+                };
                 at = progress.at.load(Ordering::Relaxed);
                 match written {
                     Err(Unwritten::Gone) => {
-                        eprintln!(
-                            "video {}: the player closed the connection at {at} of {end:?}",
-                            source.label()
-                        );
+                        log_left(source.label(), progress);
+                        if parkable
+                            && skip == 0
+                            && let Some(total) = total
+                        {
+                            source.park(Parked {
+                                part,
+                                pos: upstream,
+                                kept: kept.chunks,
+                                kept_len: kept.len,
+                                total,
+                                kind,
+                                since: std::time::Instant::now(),
+                            });
+                        }
                         return;
                     }
                     Err(Unwritten::Stalled) => {
@@ -837,7 +1290,27 @@ async fn relay<S: Source, W: AsyncWrite + Unpin>(
             from: at,
             to: end.map(|e| e - 1),
         };
-        part = match source.open(Some(rest)).await {
+        let opened = loop {
+            let opened = tokio::select! {
+                biased;
+                () = player_left(&mut gone) => return log_left(source.label(), progress),
+                o = source.open(Some(rest)) => o,
+            };
+            match &opened {
+                Err(refused) if passing(refused) && tries < RESUMES => {
+                    eprintln!("video {}: {refused:?}, at {at}, asked again", source.label());
+                    tries += 1;
+                    tokio::select! {
+                        biased;
+                        () = player_left(&mut gone) => return log_left(source.label(), progress),
+                        () = tokio::time::sleep(RETRY_AFTER) => {}
+                    }
+                }
+                _ => break opened,
+            }
+        };
+        // What was kept goes on with the rest: it ends where the rest begins.
+        part = match opened {
             Ok(p) if p.total().is_some() && total.is_some() && p.total() != total => {
                 eprintln!(
                     "video {}: the file is of another size ({:?}), at {at}",
@@ -849,11 +1322,13 @@ async fn relay<S: Source, W: AsyncWrite + Unpin>(
             // The same file, from where it stopped.
             Ok(p) if p.first() == at => {
                 skip = 0;
+                upstream = at;
                 p
             }
             // A whole file of unknown size instead: what has gone of it is read past.
             Ok(p) if p.first() == 0 && p.length().is_none() => {
                 skip = at;
+                upstream = at;
                 p
             }
             Ok(p) => {
@@ -1032,7 +1507,7 @@ mod tests {
     }
 
     /// How the fake storage answers a request.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum Storing {
         /// The bytes asked for, at most this many, of a file of the size said or not.
         Part {
@@ -1046,6 +1521,8 @@ mod tests {
         /// A file of another size.
         Resized(u64),
         Fails,
+        /// Busy for a moment (a gateway's 5xx).
+        Busy,
         TooLarge,
         Gone,
         /// Never answers.
@@ -1060,6 +1537,9 @@ mod tests {
         asked: Vec<Option<ByteRange>>,
         /// Set when the part read last is dropped: its reading stopped.
         dropped: Arc<AtomicBool>,
+        parked: Option<Parked<FakePart>>,
+        /// The player leaves as the storage is asked this many times.
+        leave_at: Option<(usize, tokio::sync::watch::Sender<bool>)>,
     }
 
     impl Fake {
@@ -1073,6 +1553,8 @@ mod tests {
                 answers: answers.iter().copied().collect(),
                 asked: Vec::new(),
                 dropped: Arc::default(),
+                parked: None,
+                leave_at: None,
             }
         }
     }
@@ -1130,6 +1612,11 @@ mod tests {
 
         async fn open(&mut self, range: Option<ByteRange>) -> Result<FakePart, Refused> {
             self.asked.push(range);
+            if let Some((at, left)) = &self.leave_at
+                && *at == self.asked.len()
+            {
+                let _ = left.send(true);
+            }
             let storing = self.answers.pop_front().unwrap_or(Storing::Part {
                 most: usize::MAX,
                 sized: true,
@@ -1167,7 +1654,11 @@ mod tests {
                     ..part(bytes, Some(size))
                 }),
                 Storing::Resized(other) => Ok(part(bytes, Some(other))),
-                Storing::Fails => Err(Refused::Storage(WebError::BadResponse("file: HTTP 502".into()))),
+                Storing::Fails => Err(Refused::Storage(WebError::BadResponse("file: HTTP 404".into()))),
+                Storing::Busy => Err(Refused::Storage(WebError::Unavailable {
+                    method: "file".into(),
+                    status: 503,
+                })),
                 Storing::TooLarge => Ok(FakePart {
                     then: Some(WebError::TooLarge(5)),
                     ..part(&bytes[..2], Some(size))
@@ -1192,6 +1683,14 @@ mod tests {
         fn label(&self) -> &str {
             "f"
         }
+
+        async fn take_parked(&mut self, from: u64) -> Option<Parked<FakePart>> {
+            self.parked.take_if(|p| p.gives(from))
+        }
+
+        fn park(&mut self, parked: Parked<FakePart>) {
+            self.parked = Some(parked);
+        }
     }
 
     fn request(head_only: bool, range: Option<&str>) -> Request {
@@ -1200,6 +1699,11 @@ mod tests {
             token: "t".into(),
             range: range.map(str::to_owned),
         }
+    }
+
+    /// A player that does not leave: nothing tells it has.
+    fn staying() -> tokio::sync::watch::Receiver<bool> {
+        tokio::sync::watch::channel(false).1
     }
 
     /// The head and the body of the answer to a request with `range` (`head_only`: a `HEAD`).
@@ -1211,11 +1715,217 @@ mod tests {
             &mut out,
             Duration::from_secs(5),
             &Progress::default(),
+            staying(),
         )
         .await;
         let out = String::from_utf8(out).unwrap();
         let (head, body) = out.split_once("\r\n\r\n").unwrap();
         (head.to_owned(), body.to_owned())
+    }
+
+    /// A player that closes the connection after `body` bytes of the answer.
+    struct Leaving {
+        out: Vec<u8>,
+        body: usize,
+        in_body: bool,
+    }
+
+    impl tokio::io::AsyncWrite for Leaving {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.in_body {
+                self.out.extend_from_slice(buf);
+                self.in_body = self.out.windows(4).any(|w| w == b"\r\n\r\n");
+                return std::task::Poll::Ready(Ok(buf.len()));
+            }
+            if self.body == 0 {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = buf.len().min(self.body);
+            self.body -= n;
+            self.out.extend_from_slice(&buf[..n]);
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Asks for `range` with a player that leaves after `body` bytes of the answer.
+    async fn ask_leaving(fake: &mut Fake, range: &str, body: usize) {
+        let mut out = Leaving {
+            out: Vec::new(),
+            body,
+            in_body: false,
+        };
+        relay(
+            fake,
+            &request(false, Some(range)),
+            &mut out,
+            Duration::from_secs(5),
+            &Progress::default(),
+            staying(),
+        )
+        .await;
+    }
+
+    fn twenty_k() -> Vec<u8> {
+        (0..20_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// WebKit leaves a transfer and asks again from about where it left: the same transfer goes on,
+    /// the storage not asked again; from elsewhere, or later, it is.
+    #[tokio::test]
+    async fn a_transfer_the_player_left_goes_on_when_it_comes_back() {
+        let file = twenty_k();
+        let mut fake = Fake::of(file.clone(), &[]);
+        ask_leaving(&mut fake, "bytes=0-", 5000).await;
+        let parked = fake.parked.as_ref().expect("parked");
+        assert_eq!((parked.pos, parked.kept_len), (8192, 8192));
+        // A little before where it left.
+        let (head, body) = ask_bytes(&mut fake, "bytes=4900-").await;
+        assert!(
+            head.starts_with("HTTP/1.1 206") && head.contains("Content-Range: bytes 4900-19999/20000"),
+            "{head}"
+        );
+        assert_eq!(body, file[4900..]);
+        assert_eq!(fake.asked.len(), 1);
+        // Past where it got to: a new request.
+        let mut fake = Fake::of(file.clone(), &[]);
+        ask_leaving(&mut fake, "bytes=0-", 5000).await;
+        let (_, body) = ask_bytes(&mut fake, "bytes=9000-").await;
+        assert_eq!(body, file[9000..]);
+        assert_eq!(fake.asked.len(), 2);
+        // Too late: a new request.
+        let mut fake = Fake::of(file.clone(), &[]);
+        ask_leaving(&mut fake, "bytes=0-", 5000).await;
+        if let Some(p) = fake.parked.as_mut() {
+            p.since -= PARKED_FOR;
+        }
+        let (_, body) = ask_bytes(&mut fake, "bytes=100-").await;
+        assert_eq!(body, file[100..]);
+        assert_eq!(fake.asked.len(), 2);
+        // A range with an end is not kept; one left again is.
+        let mut fake = Fake::of(file.clone(), &[]);
+        ask_leaving(&mut fake, "bytes=0-9999", 5000).await;
+        assert!(fake.parked.is_none());
+        ask_leaving(&mut fake, "bytes=0-", 5000).await;
+        ask_leaving(&mut fake, "bytes=5000-", 6000).await;
+        let parked = fake.parked.as_ref().expect("parked again");
+        assert!(parked.pos >= 11_000 && parked.gives(11_000), "{}", parked.pos);
+        let (_, body) = ask_bytes(&mut fake, "bytes=11000-").await;
+        assert_eq!(body, file[11000..]);
+        assert_eq!(fake.asked.len(), 2);
+    }
+
+    /// A request looks for the transfer of its video going on to be parked a moment, not while
+    /// nothing else of the video is answered, nor once it has decided.
+    #[tokio::test]
+    async fn a_request_waits_a_moment_for_the_transfer_left_to_be_parked() {
+        let start = tokio::time::Instant::now();
+        let mut looks = 0;
+        let found = wait_parked(
+            || {
+                looks += 1;
+                (looks == 3).then_some(Some(7))
+            },
+            || true,
+        )
+        .await;
+        assert_eq!((found, looks), (Some(7), 3));
+        assert!(start.elapsed() < PARK_WAIT);
+        // Nothing else answered: at once.
+        let start = tokio::time::Instant::now();
+        assert_eq!(wait_parked(|| None::<Option<u8>>, || false).await, None);
+        assert!(start.elapsed() < PARK_LOOK);
+        // Decided: none.
+        assert_eq!(wait_parked(|| Some(None::<u8>), || true).await, None);
+        // Never: no longer than the wait.
+        let start = tokio::time::Instant::now();
+        assert_eq!(wait_parked(|| None::<Option<u8>>, || true).await, None);
+        assert!(start.elapsed() >= PARK_WAIT && start.elapsed() < PARK_WAIT * 3);
+    }
+
+    /// A whole file sent for the rest of a part broken off is read past up to where the transfer is:
+    /// the player gone meanwhile, the transfer is not kept, its part being behind where it is.
+    #[tokio::test]
+    async fn a_transfer_left_while_a_whole_file_is_read_past_is_not_kept() {
+        let mut fake = Fake::new(&[Storing::Broken(6), Storing::Unsized]);
+        let (left, gone) = tokio::sync::watch::channel(false);
+        fake.leave_at = Some((2, left));
+        let mut out = Vec::new();
+        relay(
+            &mut fake,
+            &request(false, Some("bytes=0-")),
+            &mut out,
+            Duration::from_secs(5),
+            &Progress::default(),
+            gone,
+        )
+        .await;
+        assert!(fake.parked.is_none());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.ends_with("\r\n\r\n012345"), "{out}");
+        assert_eq!(fake.asked, [from(0, None), from(6, Some(9))]);
+    }
+
+    /// The bytes kept are cut at [`PARKED_BYTES`], also within a piece.
+    #[test]
+    fn no_more_is_kept_than_the_limit() {
+        let mut kept = Kept::default();
+        let piece = bytes::Bytes::from(vec![1u8; PARKED_BYTES / 2 + 1]);
+        kept.push(piece.clone());
+        kept.push(piece.clone());
+        kept.push(bytes::Bytes::from_static(b"end"));
+        assert_eq!(kept.len, PARKED_BYTES);
+        assert_eq!(kept.chunks.iter().map(bytes::Bytes::len).sum::<usize>(), PARKED_BYTES);
+        assert_eq!(kept.chunks.back().map(|c| &c[..]), Some(&b"end"[..]));
+    }
+
+    /// A transfer left at the end of the file does not take a request past it: that is told `416`
+    /// as ever.
+    #[tokio::test]
+    async fn a_transfer_left_at_the_end_does_not_answer_past_it() {
+        let file = twenty_k();
+        let mut fake = Fake::of(file.clone(), &[]);
+        ask_leaving(&mut fake, "bytes=0-", 19_999).await;
+        let parked = fake.parked.as_ref().expect("parked");
+        assert_eq!(parked.pos, 20_000);
+        assert!(parked.gives(19_999) && !parked.gives(20_000));
+        let mut kept = Kept::default();
+        kept.push(bytes::Bytes::new());
+        assert!(kept.chunks.is_empty());
+    }
+
+    /// The head and the body bytes of the answer to `range`.
+    async fn ask_bytes(fake: &mut Fake, range: &str) -> (String, Vec<u8>) {
+        let mut out = Vec::new();
+        relay(
+            fake,
+            &request(false, Some(range)),
+            &mut out,
+            Duration::from_secs(5),
+            &Progress::default(),
+            staying(),
+        )
+        .await;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8(out[..split].to_vec()).unwrap(),
+            out[split + 4..].to_vec(),
+        )
     }
 
     fn part(most: usize) -> Storing {
@@ -1350,6 +2060,25 @@ mod tests {
         assert_eq!(fake.asked.len(), 1);
     }
 
+    /// Regression: a seek whose request to the storage did not get there ended the video ("network:
+    /// error sending request"). It is asked once more; a second failure is told.
+    #[tokio::test]
+    async fn a_request_that_did_not_get_there_is_asked_once_more() {
+        let mut fake = Fake::new(&[Storing::Busy]);
+        let (head, body) = ask(&mut fake, false, Some("bytes=2-")).await;
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert_eq!(body, "23456789");
+        assert_eq!(fake.asked.len(), 2);
+        let mut fake = Fake::new(&[Storing::Busy, Storing::Busy]);
+        let (head, _) = ask(&mut fake, false, None).await;
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        assert_eq!(fake.asked.len(), 2);
+        // A refusal is not asked again.
+        let mut fake = Fake::new(&[Storing::Fails]);
+        ask(&mut fake, false, None).await;
+        assert_eq!(fake.asked.len(), 1);
+    }
+
     #[tokio::test]
     async fn what_the_storage_fails_the_player_is_told() {
         let mut fake = Fake::new(&[Storing::Fails]);
@@ -1378,7 +2107,7 @@ mod tests {
 
     /// Reads the head of the answer from `client` and a few bytes of the body, then stops reading;
     /// returns them.
-    async fn read_a_little(client: &mut tokio::io::DuplexStream) -> Vec<u8> {
+    async fn read_a_little(client: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
         let mut got = Vec::new();
         let mut buf = [0u8; 512];
         while !got.windows(4).any(|w| w == b"\r\n\r\n") || got.len() < 600 {
@@ -1395,7 +2124,14 @@ mod tests {
         let (mut client, mut out) = tokio::io::duplex(8 * 1024 + 100);
         let whole = request(false, None);
         let progress = Progress::default();
-        let relay = relay(&mut fake, &whole, &mut out, Duration::from_millis(100), &progress);
+        let relay = relay(
+            &mut fake,
+            &whole,
+            &mut out,
+            Duration::from_millis(100),
+            &progress,
+            staying(),
+        );
         let ((), mut got) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(relay, read_a_little(&mut client))
         })
@@ -1465,13 +2201,15 @@ mod tests {
     #[tokio::test]
     async fn a_player_gone_stops_the_reading_of_the_storage() {
         // The storage has not answered yet, or reads past the bytes before a far range of a
-        // whole file it sent: the player closes the connection before a byte comes.
-        for storing in [Storing::Silent, Storing::Slow] {
+        // whole file it sent: the player closes the connection before a byte comes. A part come
+        // is kept for its coming back, not read on.
+        for storing in [Storing::Silent, Storing::Slow, part(usize::MAX)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
-            let mut fake = Fake::of(vec![7; 1 << 20], &[storing]);
+            // Larger than the room of the connection: the player leaves a transfer going on.
+            let mut fake = Fake::of(vec![7; 32 << 20], &[storing]);
             let (_registry, stop) = {
                 let registry = Registry::default();
                 let stop = registry.watch();
@@ -1489,13 +2227,25 @@ mod tests {
                 &progress,
             );
             let close = async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let mut client = client;
+                if matches!(storing, Storing::Part { .. }) {
+                    read_a_little(&mut client).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 drop(client);
             };
             let ((), ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(work, close) })
                 .await
                 .unwrap();
-            assert!(fake.dropped.load(Ordering::SeqCst));
+            match storing {
+                Storing::Silent => assert!(fake.dropped.load(Ordering::SeqCst)),
+                _ => {
+                    let parked = fake.parked.as_ref().unwrap_or_else(|| panic!("{storing:?} not parked"));
+                    let from = parked.pos - parked.kept_len as u64;
+                    assert!(from >= 900_000 && parked.gives(from), "{storing:?}: {from}");
+                }
+            }
         }
     }
 
@@ -1664,6 +2414,7 @@ mod tests {
             &mut out,
             Duration::from_secs(5),
             &progress,
+            staying(),
         )
         .await;
         let out = String::from_utf8(out).unwrap();

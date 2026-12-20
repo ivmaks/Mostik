@@ -94,7 +94,7 @@
 .sb-find-clear:hover { background: var(--chrome-strong); }
 /* "Join" at the right of a channel found beyond the sidebar. */
 .sb-join { margin-left: auto; font-size: 12px; font-weight: 600; color: rgba(var(--chrome-ink), 0.6); }
-.sb-row:hover .sb-join { color: var(--chrome-strong); }
+.sb-row[data-hover] .sb-join { color: var(--chrome-strong); }
 .sb-find-empty { padding: 8px 24px; color: rgba(var(--chrome-ink), 0.6); font-size: 14px; }
 
 .sb-quick { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid rgba(var(--chrome-ink), 0.08); }
@@ -180,13 +180,13 @@
 }
 /* Chats sit a little to the right of their section header, as in Slack, so the headers stand out. */
 .sb-section .sb-row { padding-left: 26px; }
-.sb-row:hover { background: var(--sidebar-hover); }
+.sb-row[data-hover] { background: var(--sidebar-hover); }
 .sb-row.ctx:not(.selected) { background: var(--sidebar-hover); }
 .sb-row.selected { background: var(--sidebar-selected); color: #fff; }
 .sb-row.unread { color: var(--chrome-strong); font-weight: 900; }
 .sb-row.muted { opacity: 0.55; }
 .window.chat-dragging { cursor: grabbing; user-select: none; }
-.window.chat-dragging .sb-row:hover:not(.selected) { background: transparent; }
+.window.chat-dragging .sb-row[data-hover]:not(.selected) { background: transparent; }
 .sb-row.dragging { opacity: 0.4; }
 .sb-row.drop-before { box-shadow: 0 -2px 0 var(--accent-blue); }
 .sb-row.drop-after { box-shadow: 0 2px 0 var(--accent-blue); }
