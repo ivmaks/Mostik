@@ -291,6 +291,37 @@ fn forget_status(list: &mut Vec<RecentStatus>, emoji: &str, text: &str) {
     list.retain(|s| (s.emoji.as_str(), s.text.as_str()) != (emoji, text));
 }
 
+/// The emoji and text of a status taken out of "Recent", and the number of that taking out.
+type Forgotten = (String, String, u64);
+
+thread_local! {
+    /// The statuses taken out of "Recent", after the number of the last taking out: a save that
+    /// began before one and is told done after it does not bring the status back.
+    static FORGOTTEN: std::cell::RefCell<(u64, Vec<Forgotten>)> = Default::default();
+}
+
+/// The number of the last taking out of "Recent", for [`forgotten_since`].
+fn forget_count() -> u64 {
+    FORGOTTEN.with_borrow(|f| f.0)
+}
+
+/// Notes that the status of `emoji` and `text` was taken out of "Recent" now.
+fn note_forgotten(emoji: &str, text: &str) {
+    FORGOTTEN.with_borrow_mut(|(count, list)| {
+        *count += 1;
+        list.retain(|(e, t, _)| (e.as_str(), t.as_str()) != (emoji, text));
+        list.push((emoji.to_owned(), text.to_owned(), *count));
+    });
+}
+
+/// Whether `status` was taken out of "Recent" after taking out number `since`.
+fn forgotten_since(status: &RecentStatus, since: u64) -> bool {
+    FORGOTTEN.with_borrow(|(_, list)| {
+        list.iter()
+            .any(|(e, t, at)| *at > since && (e, t) == (&status.emoji, &status.text))
+    })
+}
+
 /// `status` goes first in "Recent", once, and the oldest beyond [`RECENT_KEPT`] go.
 fn remember_status(list: &mut Vec<RecentStatus>, status: RecentStatus) {
     list.retain(|s| (&s.emoji, &s.text) != (&status.emoji, &status.text));
@@ -627,6 +658,7 @@ pub(super) fn StatusDialog() -> impl IntoView {
         let mut list = recent_statuses();
         forget_status(&mut list, emoji, text);
         crate::storage::save(RECENT_KEY, &list);
+        note_forgotten(emoji, text);
         recent.update(|shown| forget_status(shown, emoji, text));
     };
     let save = {
@@ -697,7 +729,10 @@ pub(super) fn StatusDialog() -> impl IntoView {
             } else {
                 ops::StatusChange::Custom(status, deadline)
             };
+            // Taken out of "Recent" while on its way, it is not put back there.
+            let since = forget_count();
             ops::set_status_then(c, change, now, move |result| {
+                let entry = entry.filter(|e| !forgotten_since(e, since));
                 // The dialog may have been closed meanwhile.
                 sending.try_set(false);
                 match saved(result, entry, keeps) {
@@ -1781,11 +1816,25 @@ mod tests {
             status("🍔", "Обед"),
             status("🚗", "В дороге"),
             status("🍔", "Обед поздний"),
+            status("🥗", "Обед"),
         ];
         forget_status(&mut list, "🍔", "Обед");
-        assert_eq!(list, vec![status("🚗", "В дороге"), status("🍔", "Обед поздний")]);
+        assert_eq!(
+            list,
+            vec![
+                status("🚗", "В дороге"),
+                status("🍔", "Обед поздний"),
+                status("🥗", "Обед")
+            ]
+        );
         forget_status(&mut list, "🏠", "Дома");
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
+        // A save begun before the taking out does not bring the status back; one begun after does.
+        let since = forget_count();
+        note_forgotten("🚗", "В дороге");
+        assert!(forgotten_since(&status("🚗", "В дороге"), since));
+        assert!(!forgotten_since(&status("🍔", "Обед поздний"), since));
+        assert!(!forgotten_since(&status("🚗", "В дороге"), forget_count()));
     }
 
     #[test]

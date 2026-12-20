@@ -58,6 +58,7 @@
 .recent-remove { position: absolute; right: 4px; color: var(--text-muted); opacity: 0; }
 .recent-row:hover .recent-remove, .recent-remove:focus-visible { opacity: 1; }
 .recent-remove:hover { color: var(--text); }
+.recent-row .recent-remove:disabled { visibility: hidden; }
 .preset-clear { color: var(--text-muted); }
 /* A long word from "Recent" wraps instead of widening the dialog. */
 .status-preset > span { min-width: 0; overflow-wrap: anywhere; }
