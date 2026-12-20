@@ -35,6 +35,7 @@ mod timers;
 mod topbar;
 mod typing;
 mod unread;
+mod video;
 mod viewer;
 mod views;
 mod voice;

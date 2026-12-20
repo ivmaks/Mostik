@@ -892,6 +892,18 @@ pub struct Attachment {
     pub size: u64,
     pub width: u32,
     pub height: u32,
+    /// What the sender's app told of a video file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoHint>,
+}
+
+/// What the sender's app tells of a video file it sends (`PreviewHint.VideoPreview`): the size of
+/// its picture and how long it plays, 0 when not said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoHint {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
 }
 
 /// Person's profile from the organization directory (the "Profile" panel).
@@ -2537,6 +2549,7 @@ mod tests {
                 size: 1,
                 width: 0,
                 height: 0,
+                video: None,
             });
             m
         };

@@ -276,6 +276,15 @@ pub async fn show_saved_file(file_id: &str, name: &str) -> Result<(), String> {
     call::<cmd::ShowSavedFile>(args).await
 }
 
+/// The address video attachment `file_id` named `name` plays from in a `<video>`.
+pub async fn video_address(file_id: &str, name: &str) -> Result<String, String> {
+    let args = cmd::FileArgs {
+        file_id: file_id.into(),
+        name: name.into(),
+    };
+    call::<cmd::VideoAddress>(args).await
+}
+
 /// Attachment URL for `<img>`: the backend serves it over the `mostikfile` scheme.
 pub fn file_url(file_id: &str, size: Option<&str>) -> String {
     attachment_url("remote", file_id, size)

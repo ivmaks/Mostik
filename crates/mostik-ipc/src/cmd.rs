@@ -1155,6 +1155,8 @@ commands! {
     SendFiles = "send_files", SendFilesArgs => crate::SentFiles;
     /// Stops the upload of one file of a sending: the rest goes without it.
     CancelUpload = "cancel_upload", UploadFileArgs => ();
+    /// The address a video attachment plays from in the window (see `backend::video`).
+    VideoAddress = "video_address", FileArgs => String;
     /// Plays a voice message, stopping the one playing; returns its length in milliseconds.
     PlayVoice = "play_voice", VoiceArgs => u64;
     /// Stops the voice message playing; returns where it stopped, in milliseconds.

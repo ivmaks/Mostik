@@ -199,6 +199,7 @@ mod tests {
             size: 10,
             width: 0,
             height: 0,
+            video: None,
         };
         let template = s.messages[0].clone();
         let message = |chat: &ChatId, ts, attachments| Message {

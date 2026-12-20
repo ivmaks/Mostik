@@ -11,10 +11,8 @@ use super::Ctx;
 use crate::ops::document_visible;
 
 pub(super) fn visibility(c: Ctx) -> RwSignal<bool> {
-    let doc = document();
     let visible = RwSignal::new(document_visible());
-    let changed = Closure::<dyn Fn()>::new(move || {
-        let shown = document_visible();
+    on_visibility(move |shown| {
         if shown {
             c.typing.expire(js_sys::Date::now());
         }
@@ -22,6 +20,14 @@ pub(super) fn visibility(c: Ctx) -> RwSignal<bool> {
             visible.set(shown);
         }
     });
+    visible
+}
+
+/// Calls `changed` with whether the window is shown each time it is hidden or shown again, while
+/// the owner lives.
+pub(super) fn on_visibility(changed: impl Fn(bool) + 'static) {
+    let doc = document();
+    let changed = Closure::<dyn Fn()>::new(move || changed(document_visible()));
     if doc
         .add_event_listener_with_callback("visibilitychange", changed.as_ref().unchecked_ref())
         .is_ok()
@@ -32,7 +38,6 @@ pub(super) fn visibility(c: Ctx) -> RwSignal<bool> {
             let _ = doc.remove_event_listener_with_callback("visibilitychange", changed.as_ref().unchecked_ref());
         });
     }
-    visible
 }
 
 /// Updates immediately when enabled and cancels the interval when disabled or disposed.

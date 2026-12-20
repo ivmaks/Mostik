@@ -20,7 +20,7 @@ use super::chats::chat_info_raw;
 use super::connection::{probing, reconnect_loop};
 use super::notify::{Gap, may_ring, note_last, notify};
 use super::threads::{refresh_threads, reply_notifies_now};
-use super::{AppState, Live, Shared, emit_live, fill_profiles, live, note_files, service};
+use super::{AppState, Live, Shared, emit_live, fill_profiles, live, service};
 
 /// Socket events written to `probe-events.jsonl` per run.
 const MAX_DIAG_EVENTS: usize = 300;
@@ -79,11 +79,15 @@ pub(super) fn handle_incoming(
             if service::swallows(app, shared, &ev) {
                 return;
             }
+            // Its files may be saved and played: also of a user not named yet, and of a message that
+            // comes while the connection is made.
+            if let LiveEvent::Upsert { message, .. } = &ev {
+                let state = app.state::<AppState>();
+                super::files::note_pushed(&state, shared, generation, message);
+            }
             let forward = match (&ev, &me) {
                 (LiveEvent::Upsert { message, .. }, Some(me)) => {
-                    let state = app.state::<AppState>();
-                    note_files(&state, me, [message.as_ref()]);
-                    note_calls(&state, generation, me, [message.as_ref()], true);
+                    note_calls(&app.state::<AppState>(), generation, me, [message.as_ref()], true);
                     true
                 }
                 (LiveEvent::Meeting(meeting), Some(me)) => {

@@ -715,12 +715,16 @@ pub(super) fn human_size(bytes: u64) -> String {
 }
 
 /// The attachments of a message `from` its author at its time: pictures in a gallery (or as
-/// links), files as cards. A picture opens in the viewer, which pages through the message's pictures.
+/// links), videos with a player, files as cards. A picture opens in the viewer, which pages through
+/// the message's pictures.
 #[component]
 fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoView {
     let c = ctx();
     (!list.is_empty()).then(|| {
         let inline = c.settings.with_untracked(|s| s.inline_media);
+        // Videos follow the setting as it changes: a player is not left in a message after it is
+        // turned off. A memo of its own, so that other settings do not make the players anew.
+        let inline_videos = Memo::new(move |_| c.settings.with(|s| s.inline_media));
         let pictures: std::sync::Arc<[Shown]> = list
             .iter()
             .filter(|a| a.kind == AttachmentKind::Image)
@@ -793,20 +797,33 @@ fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoVie
                         </button>
                     }.into_any();
                 }
-                let file = a.clone();
-                let download = move |_| super::downloads::save(c, &file);
-                view! {
-                    <button class="file-card" title=tr().download on:click=download>
-                        <FileIcon name=a.name.clone()/>
-                        <span class="file-meta">
-                            <span class="file-name">{a.name.clone()}</span>
-                            <span class="file-size">{human_size(a.size)}</span>
-                        </span>
-                    </button>
-                }.into_any()
+                // A video plays in the message, as in Slack; with pictures shown as links, it is a file.
+                if super::video::is_video(&a) {
+                    return (move || if inline_videos.get() {
+                        view! { <super::video::VideoCard file=a.clone()/> }.into_any()
+                    } else {
+                        file_card(c, a.clone()).into_any()
+                    }).into_any();
+                }
+                file_card(c, a).into_any()
             }).collect_view()}
         }
     })
+}
+
+/// An attachment as a file: its icon, name and size; a press saves it.
+fn file_card(c: super::state::Ctx, a: Attachment) -> impl IntoView {
+    let file = a.clone();
+    let download = move |_| super::downloads::save(c, &file);
+    view! {
+        <button class="file-card" title=tr().download on:click=download>
+            <FileIcon name=a.name.clone()/>
+            <span class="file-meta">
+                <span class="file-name">{a.name.clone()}</span>
+                <span class="file-size">{human_size(a.size)}</span>
+            </span>
+        </button>
+    }
 }
 
 /// Reaction picker: the full list of Telemost reactions with search, like the emoji picker in Slack.
@@ -1035,6 +1052,7 @@ mod tests {
             size: 1,
             width: 0,
             height: 0,
+            video: None,
         }
     }
 

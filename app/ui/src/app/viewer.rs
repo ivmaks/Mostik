@@ -604,6 +604,7 @@ mod tests {
                 size: 1,
                 width: 10,
                 height: 10,
+                video: None,
             },
             from: None,
         }

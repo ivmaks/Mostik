@@ -37,6 +37,7 @@ pub mod report;
 pub mod scheduled;
 pub mod service;
 pub mod threads;
+pub mod video;
 pub mod voice;
 
 pub(crate) use calls::open_call;
@@ -75,6 +76,9 @@ struct Shared {
     /// The number of the connection.
     connection: u64,
     me: Option<UserId>,
+    /// The attachments of messages pushed before the connection is installed: the files known
+    /// (see [`files::KnownFiles`]) take them on with it. `None` once it is installed.
+    early_files: Option<Vec<mostik_core::Attachment>>,
     /// Notifications paused on every device ("Do not disturb"): none are shown meanwhile.
     paused: Option<mostik_core::Pause>,
     /// The last `(Timestamp, SeqNo)` per chat, for read markers.
@@ -236,11 +240,21 @@ pub struct Live {
     web: WebClient,
     xiva: XivaClient,
     me: UserId,
+    /// The session (see [`connection::Session`]) the connection was made for: once it has ended,
+    /// nothing is given out over it, also before the connection is taken down.
+    session: u64,
     user_agent: String,
     service_id: Option<String>,
     /// The organization's flag for scheduled messages, as the page has it.
     scheduling: Option<bool>,
     shared: Arc<StdMutex<Shared>>,
+}
+
+impl Live {
+    /// Whose the files of this connection are (see [`files::Owner`]).
+    fn owner(&self) -> files::Owner {
+        files::Owner::new(&self.me, self.shared.lock().map_or(0, |sh| sh.connection))
+    }
 }
 
 pub use mostik_ipc::cmd::{NotifyMode, TrayIcon};

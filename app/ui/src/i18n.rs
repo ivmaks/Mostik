@@ -258,6 +258,9 @@ pub struct Tr {
     pub mark_important: &'static str,
     pub unmark_important: &'static str,
     pub download: &'static str,
+    /// A video file in the feed: ▶ on its frame, and what it says when it cannot play.
+    pub play_video: &'static str,
+    pub video_not_played: &'static str,
     /// Image viewer: paging, zoom and rotation.
     pub prev_image: &'static str,
     pub next_image: &'static str,
@@ -1067,6 +1070,8 @@ pub static RU: Tr = Tr {
     mark_important: "Отметить как важное",
     unmark_important: "Снять отметку «Важное»",
     download: "Скачать",
+    play_video: "Воспроизвести видео",
+    video_not_played: "Не удалось воспроизвести видео: возможно, оборвалась связь или формат не поддерживается.",
     prev_image: "Предыдущая",
     next_image: "Следующая",
     zoom_in: "Увеличить",
@@ -1857,6 +1862,8 @@ pub static EN: Tr = Tr {
     mark_important: "Mark as important",
     unmark_important: "Remove “Important”",
     download: "Download",
+    play_video: "Play video",
+    video_not_played: "Couldn't play the video: the connection may have dropped, or its format isn't supported.",
     prev_image: "Previous",
     next_image: "Next",
     zoom_in: "Zoom in",

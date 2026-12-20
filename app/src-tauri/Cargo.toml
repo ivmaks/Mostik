@@ -32,6 +32,9 @@ tauri-build = { version = "2", features = [] }
 # Pasted files are shared, not copied, between the memory they are kept in and the upload.
 bytes = "1"
 futures-util = "0.3"
+# The request heads of the server that video attachments play from (see backend/video.rs). Already
+# in the tree through hyper.
+httparse = "1"
 imagesize = "0.13"
 # Custom emoji: still images are scaled down to 128 px and posted as PNG; a GIF goes as is, undecoded.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }

@@ -62,11 +62,124 @@ use mostik_ipc::{ATTACHMENTS_PER_MESSAGE, PickedFiles, SAVES_AT_ONCE};
 /// The attachments of the messages the UI got, by file id: their names and sizes as the messages
 /// give them. Only these are saved, under these names: a script in the window cannot have any
 /// file saved under any name, and a download cannot run much past the size the message says.
-/// They belong to one account: a late answer for an account signed out of does not mix in.
+/// They belong to one account, taken on when its connection is made (see [`KnownFiles::adopt`]): a
+/// late answer for another account, or of a session signed out of, does not mix in.
 #[derive(Default)]
 pub(super) struct KnownFiles {
-    owner: Option<UserId>,
+    owner: Option<Owner>,
     files: std::collections::HashMap<String, KnownFile>,
+}
+
+/// Whose files and videos are: an account or, for a user Telemost has not named
+/// ([`super::connection::UNKNOWN_ME`]), one connection alone. Two sign-ins that are both unnamed
+/// may be two people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Owner {
+    me: UserId,
+    connection: Option<u64>,
+}
+
+impl Owner {
+    /// The owner of what connection number `connection` of account `me` gets: an account not
+    /// known for sure (the stand-in `me`, an empty or strange ID) owns that connection alone.
+    pub(super) fn new(me: &UserId, connection: u64) -> Self {
+        Self {
+            me: me.clone(),
+            connection: (!super::connection::known_account(&me.0)).then_some(connection),
+        }
+    }
+
+    /// The owner of a message pushed over connection number `connection`, whose account is `me`
+    /// when known: before Telemost has named the user, the stand-in.
+    pub(super) fn of_push(me: Option<&UserId>, connection: u64) -> Self {
+        Self::new(me.unwrap_or(&UserId(super::connection::UNKNOWN_ME.into())), connection)
+    }
+}
+
+/// The most attachments of pushed messages a connection keeps while it is made.
+const EARLY_FILES: usize = 4096;
+
+/// Keeps the attachments of `message` pushed over a connection that is not installed yet in
+/// `early` (its [`Shared`] list); `false` when it is installed, and they go to the files known.
+fn keep_early(early: &mut Option<Vec<mostik_core::Attachment>>, message: &Message) -> bool {
+    let Some(early) = early else { return false };
+    let room = EARLY_FILES.saturating_sub(early.len());
+    early.extend(attachments_of([message]).take(room).cloned());
+    true
+}
+
+/// The attachments of `messages`, forwarded ones too.
+fn attachments_of<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+) -> impl Iterator<Item = &'a mostik_core::Attachment> {
+    messages.into_iter().flat_map(|m| {
+        m.attachments
+            .iter()
+            .chain(m.forwarded.iter().flat_map(|f| f.attachments.iter()))
+    })
+}
+
+/// Records the attachments of `message` pushed over the connection with list `shared` of session
+/// `session`: kept in the connection until it is installed, as the UI shows such messages once it
+/// has the snapshot.
+pub(super) fn note_pushed(state: &AppState, shared: &std::sync::Mutex<super::Shared>, session: u64, message: &Message) {
+    note_pushed_to(
+        &state.known_files,
+        shared,
+        || state.session.is_current(session),
+        message,
+    );
+}
+
+/// [`note_pushed`] to `known`, while `current` says the session goes on. Once the connection is
+/// installed, they are of its account as it is then, under the lock that found the list gone:
+/// not as the push found it, before Telemost named the user.
+fn note_pushed_to(
+    known: &std::sync::Mutex<KnownFiles>,
+    shared: &std::sync::Mutex<super::Shared>,
+    current: impl Fn() -> bool,
+    message: &Message,
+) {
+    let owner = {
+        let Ok(mut sh) = shared.lock() else { return };
+        if keep_early(&mut sh.early_files, message) {
+            return;
+        }
+        Owner::of_push(sh.me.as_ref(), sh.connection)
+    };
+    if let Ok(mut known) = known.lock()
+        && current()
+    {
+        known.note(&owner, [message]);
+    }
+}
+
+/// The connection of `owner` with list `shared` is installed: the files known are its, of
+/// `messages` (its snapshot) and of the messages pushed while it connected. The files known are
+/// locked first and the connection's list taken under them: a push that finds the list gone
+/// waits until they are this connection's.
+pub(super) fn install_files(
+    known: &std::sync::Mutex<KnownFiles>,
+    shared: &std::sync::Mutex<super::Shared>,
+    owner: &Owner,
+    messages: &[Message],
+) {
+    install_files_then(known, shared, owner, messages, || {});
+}
+
+/// [`install_files`], doing `taken` once the list is taken, before the files are taken over.
+fn install_files_then(
+    known: &std::sync::Mutex<KnownFiles>,
+    shared: &std::sync::Mutex<super::Shared>,
+    owner: &Owner,
+    messages: &[Message],
+    taken: impl FnOnce(),
+) {
+    if let Ok(mut known) = known.lock() {
+        let early = shared.lock().ok().and_then(|mut sh| sh.early_files.take());
+        taken();
+        known.take_over(owner, messages, early.unwrap_or_default());
+    }
 }
 
 #[derive(Default)]
@@ -78,25 +191,40 @@ struct KnownFile {
 
 /// What a save of a known file may do.
 #[derive(Debug, PartialEq)]
-struct SaveRule {
+pub(super) struct SaveRule {
     /// How many bytes the download may take.
-    limit: u64,
+    pub(super) limit: u64,
     /// Where it was saved already under that name.
     saved: Option<std::path::PathBuf>,
 }
 
 impl KnownFiles {
-    /// Records the attachments of `messages` of account `me`, forwarded ones too.
-    pub(super) fn note<'a>(&mut self, me: &UserId, messages: impl IntoIterator<Item = &'a Message>) {
-        if self.owner.as_ref() != Some(me) {
+    /// A connection of `owner` is made: the files of another one go.
+    pub(super) fn adopt(&mut self, owner: &Owner) {
+        if self.owner.as_ref() != Some(owner) {
             self.files.clear();
-            self.owner = Some(me.clone());
+            self.owner = Some(owner.clone());
         }
-        let attachments = messages.into_iter().flat_map(|m| {
-            m.attachments
-                .iter()
-                .chain(m.forwarded.iter().flat_map(|f| f.attachments.iter()))
-        });
+    }
+
+    /// The connection of `owner` is installed: the files are its, of `messages` (its snapshot)
+    /// and of `early` (of the messages pushed while it connected).
+    pub(super) fn take_over(&mut self, owner: &Owner, messages: &[Message], early: Vec<mostik_core::Attachment>) {
+        self.adopt(owner);
+        self.note(owner, messages);
+        self.note_attachments(owner, early.iter());
+    }
+
+    /// Records the attachments of `messages` of `owner`, forwarded ones too; nothing when the
+    /// files are another one's (an answer that comes late).
+    pub(super) fn note<'a>(&mut self, owner: &Owner, messages: impl IntoIterator<Item = &'a Message>) {
+        self.note_attachments(owner, attachments_of(messages));
+    }
+
+    fn note_attachments<'a>(&mut self, owner: &Owner, attachments: impl Iterator<Item = &'a mostik_core::Attachment>) {
+        if self.owner.as_ref() != Some(owner) {
+            return;
+        }
         for a in attachments {
             let known = self.files.entry(a.file_id.clone()).or_default();
             known.names.entry(a.name.clone()).or_default();
@@ -104,10 +232,10 @@ impl KnownFiles {
         }
     }
 
-    /// How file `id` named `name` may be saved for account `me`; `None` when no message of that
-    /// account has that file under that name.
-    fn rule(&self, me: &UserId, id: &str, name: &str) -> Option<SaveRule> {
-        if self.owner.as_ref() != Some(me) {
+    /// How file `id` named `name` may be saved for `owner`; `None` when no message of that account
+    /// has that file under that name.
+    pub(super) fn rule(&self, owner: &Owner, id: &str, name: &str) -> Option<SaveRule> {
+        if self.owner.as_ref() != Some(owner) {
             return None;
         }
         let known = self.files.get(id)?;
@@ -242,10 +370,24 @@ impl SavedFiles {
     }
 }
 
-/// Records the attachments of messages of account `me` handed to the UI: see [`KnownFiles`].
-pub(super) fn note_files<'a>(state: &AppState, me: &UserId, messages: impl IntoIterator<Item = &'a Message>) {
-    if let Ok(mut known) = state.known_files.lock() {
-        known.note(me, messages);
+/// Records the attachments of messages handed to the UI that came over `live`: see [`KnownFiles`].
+pub(super) fn note_files<'a>(state: &AppState, live: &Live, messages: impl IntoIterator<Item = &'a Message>) {
+    note_files_of(state, live.session, &live.owner(), messages);
+}
+
+/// Records the attachments of messages of `owner` in session `session` handed to the UI, unless
+/// the session has ended: checked under the lock, as a sign-out renews the session first and
+/// clears the files after.
+pub(super) fn note_files_of<'a>(
+    state: &AppState,
+    session: u64,
+    owner: &Owner,
+    messages: impl IntoIterator<Item = &'a Message>,
+) {
+    if let Ok(mut known) = state.known_files.lock()
+        && state.session.is_current(session)
+    {
+        known.note(owner, messages);
     }
 }
 
@@ -672,7 +814,7 @@ async fn save_file_as(
         .known_files
         .lock()
         .ok()
-        .and_then(|known| known.rule(&live.me, &file_id, &name))
+        .and_then(|known| known.rule(&live.owner(), &file_id, &name))
         .ok_or("not a file from a message")?;
     let before = rule
         .saved
@@ -742,7 +884,7 @@ pub async fn show_saved_file(
         .known_files
         .lock()
         .ok()
-        .and_then(|known| known.rule(&live.me, &file_id, &name))
+        .and_then(|known| known.rule(&live.owner(), &file_id, &name))
         .and_then(|rule| rule.saved)
         .filter(|p| p.is_file())
         .or_else(|| SavedFiles::load(&app).find(&live.me, &file_id, &name))
@@ -975,6 +1117,10 @@ pub(super) struct SelectedFile {
     pub(super) name: String,
     size: u64,
     modified: Option<std::time::SystemTime>,
+    /// Where it was picked from, and what tells it from another file put there since
+    /// ([`file_identity`]); `None` for one pasted, held in memory.
+    path: Option<std::path::PathBuf>,
+    identity: Option<(u64, u128)>,
     _slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
@@ -993,7 +1139,8 @@ pub(super) fn selection(state: &AppState, id: &str) -> Result<SelectedFile, Stri
         .ok_or_else(|| cmd::FILE_NOT_SELECTED.to_owned())
 }
 
-fn open_selection(path: &std::path::Path) -> Option<(PendingFile, SelectedFile)> {
+/// Opens a picked file for reading, and its metadata: only a plain file.
+fn open_picked(path: &std::path::Path) -> Option<(std::fs::File, std::fs::Metadata)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1004,6 +1151,43 @@ fn open_selection(path: &std::path::Path) -> Option<(PendingFile, SelectedFile)>
     }
     let file = options.open(path).ok()?;
     let meta = file.metadata().ok().filter(|m| m.is_file())?;
+    Some((file, meta))
+}
+
+/// What tells open file `file` (`meta`: its metadata) from another one at the same path: its
+/// device and inode, or on Windows its volume and 128-bit file id (the 64-bit index is not unique
+/// on ReFS); `None` when that cannot be told.
+fn file_identity(file: &std::fs::File, meta: &std::fs::Metadata) -> Option<(u64, u128)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        Some((meta.dev(), u128::from(meta.ino())))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
+        let _ = meta;
+        let mut info = FILE_ID_INFO::default();
+        let size = u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).ok()?;
+        // SAFETY: the file handle and the writable information of the size given live through the
+        // call.
+        unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size) }
+            .ok()?;
+        Some((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        None
+    }
+}
+
+fn open_selection(path: &std::path::Path) -> Option<(PendingFile, SelectedFile)> {
+    let (file, meta) = open_picked(path)?;
+    let identity = file_identity(&file, &meta);
     let name = path.file_name()?.to_string_lossy().into_owned();
     let modified = meta.modified().ok()?;
     let source = DiskFile::from_open(file, modified);
@@ -1027,6 +1211,8 @@ fn open_selection(path: &std::path::Path) -> Option<(PendingFile, SelectedFile)>
             name,
             size: meta.len(),
             modified: Some(modified),
+            path: Some(path.to_path_buf()),
+            identity,
             _slot: None,
         },
     ))
@@ -1160,6 +1346,8 @@ pub async fn keep_file(
                 name: file.name.clone(),
                 size: file.size,
                 modified: None,
+                path: None,
+                identity: None,
                 _slot: None,
             },
         );
@@ -1487,7 +1675,7 @@ async fn send_selected(
                 images.push(item);
                 image_paths.push(to_send[i].clone());
             }
-            Uploaded::File(payload, info) => files.push((to_send[i].clone(), payload, info)),
+            Uploaded::File(payload, info, hint) => files.push((to_send[i].clone(), payload, info, hint)),
             Uploaded::Cancelled => {}
         }
     }
@@ -1537,8 +1725,10 @@ async fn send_selected(
             paths: vec![],
         });
     }
-    for (path, payload, info) in files {
-        let msg = json!({ "Plain": { "ChatId": target, "PayloadId": payload, "MiscFile": { "FileInfo": info } } });
+    for (path, payload, info, hint) in files {
+        // A video goes with its size and length, as the web client sends one: the other clients show
+        // it with a player in a frame of its own proportions.
+        let msg = wire::file_message(&target, &payload, info, hint);
         let (notify, important) = how();
         queue.push(Queued {
             msg: wire::with_options(msg, notify, important),
@@ -1563,7 +1753,7 @@ async fn send_selected(
         &paths
     };
     forget_selections(state, finished);
-    note_files(state, &live.me, &sent.messages);
+    note_files(state, &live, &sent.messages);
     Ok(sent)
 }
 
@@ -1615,10 +1805,11 @@ async fn send_parts<'a, F: Future<Output = Result<Message, String>>>(
 /// How many files are uploaded at the same time.
 const UPLOAD_CONCURRENCY: usize = 3;
 
-/// An uploaded file: a gallery item for an image, or a payload ID and `FileInfo` for any other file.
+/// An uploaded file: a gallery item for an image, or a payload ID and `FileInfo` for any other file,
+/// with the `PreviewHint` of a video.
 enum Uploaded {
     Image(Value),
-    File(String, Value),
+    File(String, Value, Option<Value>),
     /// The user cancelled it: it is left out.
     Cancelled,
 }
@@ -1731,6 +1922,57 @@ async fn upload_tracked(app: AppHandle, upload: Option<String>, file: Upload) ->
 /// uploads it to the Messenger storage, or one over [`cmd::MAX_UPLOAD`] to Yandex Disk, telling
 /// `progress` how many of how many bytes have gone.
 async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>) -> Result<Uploaded, String> {
+    let is_video = mime_guess::from_path(&file.selected.name)
+        .first_or_octet_stream()
+        .type_()
+        == "video";
+    // The file's headers are read for the hint of a video alongside its upload, not before it:
+    // the upload neither waits for them nor goes still meanwhile.
+    let selected = file.selected.clone();
+    let hint = async move {
+        if is_video {
+            mostik_yandex::media::preview_hint(hint_source(&selected), selected.size).await
+        } else {
+            None
+        }
+    };
+    hinted(upload_file(file, progress), hint).await
+}
+
+/// What the headers of `selected` are read from for its hint: the file opened again by its path,
+/// with a cursor of its own, so a read that hangs (a network drive) holds nothing the upload
+/// reads with; and only while it is the file picked: the same file ([`file_identity`]), of its
+/// size and time. None when that cannot be told. One pasted is read in memory.
+async fn hint_source(selected: &SelectedFile) -> Option<DiskFile> {
+    if let DiskFile::Memory(_) = selected.source {
+        return Some(selected.source.clone());
+    }
+    let (path, identity) = (selected.path.clone()?, selected.identity?);
+    let (size, modified) = (selected.size, selected.modified?);
+    tokio::task::spawn_blocking(move || {
+        let (file, meta) = open_picked(&path)?;
+        let same = file_identity(&file, &meta) == Some(identity) && meta.len() == size;
+        (same && meta.modified().ok()? == modified).then(|| DiskFile::from_open(file, modified))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The upload `upload` of a file, with the hint `hint` gives it (`None`: none) once both are done;
+/// `hint` is held to its own time ([`mostik_yandex::media::HINT_TIME`]).
+async fn hinted(
+    upload: impl std::future::Future<Output = Result<Uploaded, String>>,
+    hint: impl std::future::Future<Output = Option<Value>>,
+) -> Result<Uploaded, String> {
+    let (uploaded, hint) = tokio::join!(upload, hint);
+    Ok(match uploaded? {
+        Uploaded::File(payload, info, _) => Uploaded::File(payload, info, hint),
+        other => other,
+    })
+}
+
+async fn upload_file(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>) -> Result<Uploaded, String> {
     let Upload {
         mut web,
         target,
@@ -1783,7 +2025,7 @@ async fn upload_one(file: Upload, progress: Arc<dyn Fn(u64, u64) + Send + Sync>)
     let info = wire::file_info(&id, name, size);
     Ok(match dims {
         Some((width, height)) => Uploaded::Image(wire::gallery_image(width, height, info)),
-        None => Uploaded::File(payload, info),
+        None => Uploaded::File(payload, info, None),
     })
 }
 
@@ -1871,7 +2113,7 @@ async fn upload_to_disk(
     let mut disk = carried(done, size, stamp);
     if let Some(id) = &disk.file_id {
         progress(size, size);
-        return Ok(Uploaded::File(payload, wire::disk_file_info(id, name, size)));
+        return Ok(Uploaded::File(payload, wire::disk_file_info(id, name, size), None));
     }
     let location = match disk.location.clone() {
         Some(location) => {
@@ -1964,7 +2206,7 @@ async fn upload_to_disk(
     };
     disk.file_id = Some(id.clone());
     step(disk);
-    Ok(Uploaded::File(payload, wire::disk_file_info(&id, name, size)))
+    Ok(Uploaded::File(payload, wire::disk_file_info(&id, name, size), None))
 }
 
 /// The Disk address of a try before to go on at, if any (see [`OldUrl`]): one quiet for long only
@@ -2111,6 +2353,8 @@ mod tests {
                 name: "test.txt".into(),
                 size: 8,
                 modified: None,
+                path: None,
+                identity: None,
                 _slot: None,
             },
         );
@@ -2218,6 +2462,8 @@ mod tests {
             name: "pasted.png".into(),
             source: DiskFile::Memory(data.into()),
             modified: None,
+            path: None,
+            identity: None,
             _slot: None,
         };
         assert_eq!(serve_thumbnail(pasted).await.unwrap(), picked);
@@ -2324,6 +2570,7 @@ mod tests {
             size,
             width: 0,
             height: 0,
+            video: None,
         }
     }
 
@@ -2361,10 +2608,14 @@ mod tests {
 
     #[test]
     fn only_files_from_messages_are_saved_under_their_names() {
-        let (me, other) = (UserId("me".into()), UserId("other".into()));
+        let (me, other) = (Owner::new(&UserId("u1".into()), 1), Owner::new(&UserId("u2".into()), 2));
         let limit = |known: &KnownFiles, id: &str, name: &str| known.rule(&me, id, name).map(|r| r.limit);
         let mut known = KnownFiles::default();
         assert_eq!(limit(&known, "f1", "a.pdf"), None);
+        // Before the connection of the account is made, nothing is noted for it.
+        known.note(&me, [&message(vec![file("f0", "early.pdf", 1)], vec![])]);
+        known.adopt(&me);
+        assert_eq!(limit(&known, "f0", "early.pdf"), None);
         known.note(
             &me,
             [&message(
@@ -2385,20 +2636,173 @@ mod tests {
         // A size past the general limit is held to it.
         known.note(&me, [&message(vec![file("f5", "big.iso", u64::MAX)], vec![])]);
         assert_eq!(limit(&known, "f5", "big.iso"), Some(SAVED_FILE_LIMIT));
-        // Another account's files are not this one's, and the first file of another account
-        // forgets the rest.
+        // Another account's files are not this one's; a late answer of it changes nothing.
         assert_eq!(known.rule(&other, "f1", "a.pdf"), None);
         known.note(&other, [&message(vec![file("f6", "d.txt", 1)], vec![])]);
+        assert!(limit(&known, "f1", "a.pdf").is_some());
+        assert_eq!(known.rule(&other, "f6", "d.txt"), None);
+        // Its connection made, the files of the one before go.
+        known.adopt(&other);
         assert_eq!(limit(&known, "f1", "a.pdf"), None);
+        known.note(&other, [&message(vec![file("f6", "d.txt", 1)], vec![])]);
         assert!(known.rule(&other, "f6", "d.txt").is_some());
         known.clear();
         assert_eq!(known.rule(&other, "f6", "d.txt"), None);
     }
 
     #[test]
-    fn a_saved_file_is_remembered_under_its_name() {
-        let me = UserId("me".into());
+    fn an_unnamed_account_owns_its_connection_alone() {
+        let unknown = UserId(super::super::connection::UNKNOWN_ME.into());
+        let named = UserId("00000000-0000-4000-8000-000000000001".into());
+        // A named account is the same over its reconnections; an unnamed one is another each time.
+        assert_eq!(Owner::new(&named, 1), Owner::new(&named, 2));
+        assert_ne!(Owner::new(&unknown, 1), Owner::new(&unknown, 2));
         let mut known = KnownFiles::default();
+        known.adopt(&Owner::new(&unknown, 1));
+        known.note(
+            &Owner::new(&unknown, 1),
+            [&message(vec![file("f1", "a.pdf", 1)], vec![])],
+        );
+        assert!(known.rule(&Owner::new(&unknown, 1), "f1", "a.pdf").is_some());
+        known.adopt(&Owner::new(&unknown, 2));
+        assert_eq!(known.rule(&Owner::new(&unknown, 2), "f1", "a.pdf"), None);
+        assert_eq!(known.rule(&Owner::new(&unknown, 1), "f1", "a.pdf"), None);
+    }
+
+    #[test]
+    fn an_account_not_named_for_sure_owns_its_connection_alone() {
+        // An empty or strange ID, as `whoami` may give, is no account's either.
+        for id in [
+            "",
+            "me",
+            "not-a-guid",
+            "0123",
+            "----------------",
+            "0000000000000000",
+            "00000000-0000-0000-0000-000000000000",
+            "0123456789abcdef0123456789abcdef0123",
+        ] {
+            let id = UserId(id.into());
+            assert_ne!(Owner::new(&id, 1), Owner::new(&id, 2), "{id:?}");
+        }
+        let guid = UserId("00000000-0000-4000-8000-000000000001".into());
+        assert_eq!(Owner::new(&guid, 1), Owner::new(&guid, 2));
+        // A push before the user is named is of the stand-in, over that connection.
+        let unknown = UserId(super::super::connection::UNKNOWN_ME.into());
+        assert_eq!(Owner::of_push(None, 3), Owner::new(&unknown, 3));
+        assert_eq!(Owner::of_push(Some(&guid), 3), Owner::new(&guid, 9));
+    }
+
+    #[test]
+    fn the_files_of_messages_pushed_while_connecting_are_taken_on() {
+        let owner = Owner::new(&UserId("00000000-0000-4000-8000-000000000001".into()), 1);
+        let pushed = message(vec![file("f9", "pushed.mp4", 10)], vec![file("f8", "fwd.pdf", 1)]);
+        // Not installed yet: kept in the connection, not lost.
+        let mut early = Some(Vec::new());
+        assert!(keep_early(&mut early, &pushed));
+        let mut known = KnownFiles::default();
+        known.take_over(
+            &owner,
+            &[message(vec![file("f1", "a.pdf", 1)], vec![])],
+            early.take().unwrap(),
+        );
+        for (id, name) in [("f1", "a.pdf"), ("f9", "pushed.mp4"), ("f8", "fwd.pdf")] {
+            assert!(known.rule(&owner, id, name).is_some(), "{id}");
+        }
+        // Installed: a push goes to the files known straight away.
+        assert!(!keep_early(&mut early, &pushed));
+        // No more are kept than allowed, however many a message has.
+        let one = file("f1", "a.pdf", 1);
+        let mut early = Some(vec![one.clone(); EARLY_FILES - 1]);
+        let many = message(vec![one; 10], vec![]);
+        assert!(keep_early(&mut early, &many));
+        assert_eq!(early.as_ref().map(Vec::len), Some(EARLY_FILES));
+        assert!(keep_early(&mut early, &many));
+        assert_eq!(early.map(|e| e.len()), Some(EARLY_FILES));
+    }
+
+    #[test]
+    fn a_push_as_the_connection_is_installed_is_not_lost() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let guid = UserId("00000000-0000-4000-8000-000000000001".into());
+        let owner = Owner::new(&guid, 1);
+        let connecting = || super::super::Shared {
+            connection: 1,
+            me: Some(guid.clone()),
+            early_files: Some(Vec::new()),
+            ..Default::default()
+        };
+        let known = Arc::new(Mutex::new(KnownFiles::default()));
+        let shared = Arc::new(Mutex::new(connecting()));
+        // The push comes just after the list is taken, while the files are not this connection's
+        // yet: it waits for them.
+        let (taken, pushed) = (
+            Arc::new(Barrier::new(2)),
+            message(vec![file("f9", "late.mp4", 1)], vec![]),
+        );
+        let install = {
+            let (known, shared, taken, owner) = (known.clone(), shared.clone(), taken.clone(), owner.clone());
+            std::thread::spawn(move || {
+                install_files_then(&known, &shared, &owner, &[], || {
+                    taken.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                });
+            })
+        };
+        taken.wait();
+        note_pushed_to(&known, &shared, || true, &pushed);
+        install.join().unwrap();
+        assert!(known.lock().unwrap().rule(&owner, "f9", "late.mp4").is_some());
+        // What was pushed before the list is taken goes along with the snapshot.
+        let known = Mutex::new(KnownFiles::default());
+        let shared = Mutex::new(connecting());
+        note_pushed_to(&known, &shared, || true, &pushed);
+        install_files(
+            &known,
+            &shared,
+            &owner,
+            &[message(vec![file("f1", "a.pdf", 1)], vec![])],
+        );
+        let known = known.lock().unwrap();
+        assert!(known.rule(&owner, "f9", "late.mp4").is_some() && known.rule(&owner, "f1", "a.pdf").is_some());
+    }
+
+    #[test]
+    fn a_push_read_before_the_user_was_named_is_of_the_account_named_since() {
+        // The handler of a push read no name yet; the connection named the user and was installed
+        // meanwhile: the files are of the account, as the connection is now.
+        let guid = UserId("00000000-0000-4000-8000-000000000001".into());
+        let owner = Owner::new(&guid, 1);
+        let known = std::sync::Mutex::new(KnownFiles::default());
+        let shared = std::sync::Mutex::new(super::super::Shared {
+            connection: 1,
+            me: Some(guid.clone()),
+            early_files: Some(Vec::new()),
+            ..Default::default()
+        });
+        install_files(&known, &shared, &owner, &[]);
+        note_pushed_to(
+            &known,
+            &shared,
+            || true,
+            &message(vec![file("f9", "late.mp4", 1)], vec![]),
+        );
+        assert!(known.lock().unwrap().rule(&owner, "f9", "late.mp4").is_some());
+        // Not of a session that ended.
+        note_pushed_to(
+            &known,
+            &shared,
+            || false,
+            &message(vec![file("f7", "old.mp4", 1)], vec![]),
+        );
+        assert!(known.lock().unwrap().rule(&owner, "f7", "old.mp4").is_none());
+    }
+
+    #[test]
+    fn a_saved_file_is_remembered_under_its_name() {
+        let me = Owner::new(&UserId("u1".into()), 1);
+        let mut known = KnownFiles::default();
+        known.adopt(&me);
         known.note(
             &me,
             [&message(vec![file("f1", "a.pdf", 10), file("f1", "b.pdf", 10)], vec![])],
@@ -2559,45 +2963,168 @@ mod tests {
         assert_eq!(sent.paths.into_iter().collect::<Vec<_>>(), ["/tmp/a.pdf"]);
     }
 
+    /// The hint of a video goes with its upload, whichever ends first; an image or an upload that
+    /// failed has none to take.
+    #[tokio::test]
+    async fn a_video_takes_its_hint_along_with_its_upload() {
+        let hint = || Some(json!({"VideoPreview": {"Width": 4, "Height": 3}}));
+        let file = || Uploaded::File("p".into(), wire::file_info("f", "v.mp4", 1), None);
+        // The two go at once: each waits here for the other to have begun.
+        let met = tokio::sync::Barrier::new(2);
+        let upload = async {
+            met.wait().await;
+            Ok(file())
+        };
+        let reading = async {
+            met.wait().await;
+            hint()
+        };
+        let both = tokio::time::timeout(std::time::Duration::from_secs(5), hinted(upload, reading));
+        assert!(matches!(both.await, Ok(Ok(Uploaded::File(_, _, Some(_))))));
+        // The headers read slower than the upload, or faster.
+        let slow_hint = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            hint()
+        };
+        match hinted(async { Ok(file()) }, slow_hint).await.unwrap() {
+            Uploaded::File(_, _, got) => assert_eq!(got, hint()),
+            _ => panic!("not a file"),
+        }
+        let slow_upload = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            Ok(file())
+        };
+        assert!(matches!(
+            hinted(slow_upload, async { hint() }).await,
+            Ok(Uploaded::File(_, _, Some(_)))
+        ));
+        // No hint: the file as any other.
+        assert!(matches!(
+            hinted(async { Ok(file()) }, async { None }).await,
+            Ok(Uploaded::File(_, _, None))
+        ));
+        assert!(matches!(
+            hinted(async { Ok(Uploaded::Image(json!({}))) }, async { hint() }).await,
+            Ok(Uploaded::Image(_))
+        ));
+        assert!(hinted(async { Err("failed".into()) }, async { hint() }).await.is_err());
+    }
+
+    /// An MP4 file: a video `width` by `height` of `duration` seconds, its media `media` bytes.
+    fn mp4(width: u32, height: u32, duration: u32, media: u64) -> Vec<u8> {
+        let boxed = |kind: &[u8; 4], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
+        let mut tkhd = vec![0u8; 84];
+        tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(width << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(height << 16).to_be_bytes());
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let trak = boxed(
+            b"trak",
+            &[boxed(b"tkhd", &tkhd), boxed(b"mdia", &boxed(b"hdlr", &hdlr))].concat(),
+        );
+        let moov = boxed(b"moov", &[boxed(b"mvhd", &mvhd), trak].concat());
+        // The media to the end of the file, its size not said.
+        let mdat = [&0u32.to_be_bytes()[..], b"mdat"].concat();
+        let mut file = [boxed(b"ftyp", b"isom\0\0\x02\0"), moov, mdat].concat();
+        file.resize(file.len() + media as usize, 0);
+        file
+    }
+
     /// A retry of a sending does not upload again a large file a try before has already put on
-    /// Yandex Disk and added to the chat: it goes as it is, with no request (#65).
+    /// Yandex Disk and added to the chat: it goes as it is, with no request (#65). A video takes
+    /// its hint all the same, from its headers.
     #[tokio::test]
     async fn a_file_added_by_a_try_before_is_not_uploaded_again() {
-        let mut web = WebClient::new(Default::default(), "Mostik/test".into()).unwrap();
-        let size = cmd::MAX_UPLOAD + 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        // Past the upload to the Messenger: the media is a hole in the file, taking no room.
+        std::fs::write(&path, mp4(540, 960, 30, 0)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(cmd::MAX_UPLOAD + 1)
+            .unwrap();
+        let (_, selected) = open_selection(&path).unwrap();
+        let size = selected.size;
         let done = DiskUpload {
             size,
-            stamp: None,
+            stamp: selected.modified,
             url: Some("https://uploader.invalid/x".into()),
-            location: Some("disk:/x.bin".into()),
+            location: Some("disk:/clip.mp4".into()),
             file_id: Some("disk/f1".into()),
             ..DiskUpload::default()
         };
         let steps = Arc::new(std::sync::Mutex::new(0));
         let counted = steps.clone();
-        let to = DiskTarget {
-            chat: "0/0/c",
-            name: "x.bin",
-            video: false,
-            payload: "payload".into(),
-            size,
-            stamp: None,
+        let upload = Upload {
+            web: WebClient::new(Default::default(), "Mostik/test".into()).unwrap(),
+            target: "0/0/c".into(),
+            gallery_id: "gallery".into(),
+            file_payload: "payload".into(),
+            path: "picked".into(),
+            selected,
+            disk: done,
+            disk_step: Arc::new(move |_| *counted.lock().unwrap() += 1),
         };
-        let got = upload_to_disk(
-            &mut web,
-            to,
-            &DiskFile::Memory(bytes::Bytes::new()),
-            done,
-            Arc::new(move |_| *counted.lock().unwrap() += 1),
-            Arc::new(|_, _| {}),
-        )
-        .await
-        .unwrap();
-        match got {
-            Uploaded::File(_, info) => assert_eq!(info, wire::disk_file_info("disk/f1", "x.bin", size)),
-            _ => panic!("not a file"),
-        }
+        let got = upload_one(upload, Arc::new(|_, _| {})).await.unwrap();
+        let hint = json!({"VideoPreview": {"Width": 540, "Height": 960, "DurationMs": 30_000}});
+        let Uploaded::File(payload, info, got_hint) = got else {
+            panic!("not a file")
+        };
+        assert_eq!(info, wire::disk_file_info("disk/f1", "clip.mp4", size));
+        assert_eq!(got_hint.as_ref(), Some(&hint));
+        let msg = wire::file_message("0/0/c", &payload, info, got_hint);
+        assert_eq!(msg["Plain"]["MiscFile"]["FileInfo"]["Source"], 1);
+        assert_eq!(msg["Plain"]["MiscFile"]["FileInfo"]["Id2"], "disk/f1");
+        assert_eq!(msg["Plain"]["MiscFile"]["PreviewHint"], hint);
         assert_eq!(*steps.lock().unwrap(), 0);
+    }
+
+    /// The hint is read from the file picked alone: one that has changed since goes without.
+    #[tokio::test]
+    async fn the_hint_is_of_the_file_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, mp4(640, 480, 2, 100)).unwrap();
+        let (_, selected) = open_selection(&path).unwrap();
+        let read = |selected: SelectedFile| async move {
+            let size = selected.size;
+            mostik_yandex::media::preview_hint(hint_source(&selected), size).await
+        };
+        assert_eq!(
+            read(selected.clone()).await,
+            Some(json!({"VideoPreview": {"Width": 640, "Height": 480, "DurationMs": 2000}}))
+        );
+        // Another file put in its place, of the same size and time: its headers are not this
+        // file's.
+        let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::rename(&path, dir.path().join("moved.mp4")).unwrap();
+        let other = mp4(320, 240, 2, 100);
+        assert_eq!(other.len() as u64, selected.size);
+        std::fs::write(&path, other).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.len(), meta.modified().unwrap()), (selected.size, then));
+        assert_eq!(read(selected.clone()).await, None);
+        // Changed in place to another size; or gone.
+        std::fs::rename(dir.path().join("moved.mp4"), &path).unwrap();
+        assert!(read(selected.clone()).await.is_some());
+        let mut grown = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut grown, b"more").unwrap();
+        assert_eq!(read(selected.clone()).await, None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read(selected).await, None);
     }
 
     /// A file changed between the tries, even to the same size, keeps nothing of the try before:

@@ -114,7 +114,7 @@ pub async fn history(
         });
     }
     prefetch_previews(live.clone(), &data.messages);
-    note_files(&state, &live.me, &data.messages);
+    note_files(&state, &live, &data.messages);
     note_calls(&state, session, &live.me, &data.messages, false);
     let peer_seen = match thread {
         None => data.chats.first().map_or(0, |c| c.peer_seen_ts),
