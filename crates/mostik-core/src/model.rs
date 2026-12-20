@@ -205,12 +205,15 @@ impl User {
         }
     }
 
-    /// Takes from `other` what this one lacks: a real name for a stand-in, a photo, a title.
+    /// Takes from `other` what this one lacks: a real name for a stand-in, a photo, a title, being a robot.
     /// Returns whether any field changed.
     pub fn fill_gaps(&mut self, other: User) -> bool {
         let name = !self.has_name() && other.has_name();
         let avatar = self.avatar.is_none() && other.avatar.is_some();
         let title = self.title.is_none() && other.title.is_some();
+        // A robot told so is one, also known first from where nothing said it (a member list).
+        let robot = !self.is_robot && other.is_robot;
+        self.is_robot |= robot;
         if name {
             self.display_name = other.display_name;
         }
@@ -220,7 +223,7 @@ impl User {
         if title {
             self.title = other.title;
         }
-        name || avatar || title
+        name || avatar || title || robot
     }
 
     /// Whether the name is a real one and not a stand-in: empty, the GUID or [`UNKNOWN_USER`].
@@ -2065,6 +2068,19 @@ mod tests {
             s.learn_author(came);
             assert_eq!(got(&s), want(by_author), "learn_author, row {i}");
         }
+    }
+
+    /// A robot first known from where nothing said it (a member list) becomes one once told so, and
+    /// one told so stays one.
+    #[test]
+    fn a_robot_told_so_later_is_one() {
+        let mut s = snapshot_with(vec![User::named(UserId("bot".into()), "Bot")]);
+        let mut told = User::named(UserId("bot".into()), "Bot");
+        told.is_robot = true;
+        assert!(s.learn_users(vec![told]));
+        assert!(s.users[0].is_robot);
+        assert!(!s.learn_users(vec![User::named(UserId("bot".into()), "Bot")]));
+        assert!(s.users[0].is_robot);
     }
 
     fn role(version: u64, rights: u64) -> MyRole {

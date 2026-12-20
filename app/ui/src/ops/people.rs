@@ -178,6 +178,13 @@ struct Polls {
     queued: std::collections::VecDeque<UserId>,
     /// Those asked about since the poll began: the request is on its way or has answered.
     asked: std::collections::HashSet<UserId>,
+    /// Of `asked`, those asked about at once ([`Self::now`]) whose request has not gone yet, with the
+    /// number of the asking that is to send it: one asking anew for them (an open profile, a new direct
+    /// chat, the details shown again) takes them over, and a poll begun anew takes them all.
+    /// Whether it was for the members the details show, who take over no one else's.
+    pending: std::collections::HashMap<UserId, (u64, bool)>,
+    /// The number of the last asking at once.
+    asking: u64,
 }
 
 impl Polls {
@@ -187,13 +194,18 @@ impl Polls {
         self.begun = true;
         self.number += 1;
         self.asked.clear();
+        self.pending.clear();
+        // Only those this poll asks about too: not the members of details closed meanwhile.
+        let wanted: std::collections::HashSet<&UserId> = ids.iter().collect();
+        self.queued.retain(|id| wanted.contains(id));
         let waiting: std::collections::HashSet<UserId> = self.queued.iter().cloned().collect();
         self.queued.extend(ids.into_iter().filter(|id| !waiting.contains(id)));
         self.number
     }
 
-    /// The next request of poll `number`, of those still to ask about; empty when it is done or begun anew.
-    fn next(&mut self, number: u64) -> Vec<UserId> {
+    /// The next request of poll `number`, of those still to ask about and `still` wanted (not the
+    /// members of details closed meanwhile); empty when it is done or begun anew.
+    fn next(&mut self, number: u64, still: &impl Fn(&UserId) -> bool) -> Vec<UserId> {
         if number != self.number {
             return vec![];
         }
@@ -201,7 +213,7 @@ impl Polls {
         while batch.len() < mostik_ipc::cmd::PRESENCE_MAX
             && let Some(id) = self.queued.pop_front()
         {
-            if self.asked.insert(id.clone()) {
+            if still(&id) && self.asked.insert(id.clone()) {
                 batch.push(id);
             }
         }
@@ -211,19 +223,77 @@ impl Polls {
     /// Those of `shown` the poll is not to ask about and no request has gone for, and the open
     /// `profile` if none has gone for it: asked about now, the profile before its turn. The profile keeps
     /// its turn too, should the request now be refused: the poll passes it once that one answers.
-    fn now(&mut self, shown: Vec<UserId>, profile: Option<UserId>) -> Vec<UserId> {
-        let mut new: Vec<UserId> = shown
-            .into_iter()
-            .filter(|id| !self.queued.contains(id) && !self.asked.contains(id))
-            .collect();
+    /// Returns the number of this asking, for [`Self::take_pending`]. One whose request has not gone
+    /// yet, behind others asked about at once, is taken over; the profile goes first.
+    fn now(&mut self, shown: Vec<UserId>, profile: Option<UserId>) -> (u64, Vec<UserId>) {
+        self.ask_at_once(shown, profile, false)
+    }
+
+    /// [`Self::now`] for the members the details show: those whose request has not gone yet for a
+    /// direct chat or the open profile stay with that one, which does not stop with the details.
+    fn now_members(&mut self, shown: Vec<UserId>) -> (u64, Vec<UserId>) {
+        self.ask_at_once(shown, None, true)
+    }
+
+    fn ask_at_once(&mut self, shown: Vec<UserId>, profile: Option<UserId>, members: bool) -> (u64, Vec<UserId>) {
+        self.asking += 1;
+        let not_gone = |p: &Self, id: &UserId| {
+            !p.asked.contains(id) || p.pending.get(id).is_some_and(|&(_, of_members)| !members || of_members)
+        };
+        let mut new: Vec<UserId> = vec![];
         if let Some(id) = profile
-            && !self.asked.contains(&id)
-            && !new.contains(&id)
+            && not_gone(self, &id)
         {
             new.push(id);
         }
-        self.asked.extend(new.iter().cloned());
-        new
+        for id in shown {
+            if !new.contains(&id) && !self.queued.contains(&id) && not_gone(self, &id) {
+                new.push(id);
+            }
+        }
+        for id in &new {
+            self.asked.insert(id.clone());
+            self.pending.insert(id.clone(), (self.asking, members));
+        }
+        (self.asking, new)
+    }
+
+    /// The next request of those asked about at once, from `rest` in turn: as many as one takes, of
+    /// those whose request has not gone meanwhile and who are `still` to ask about. One no longer to
+    /// ask about is asked about when shown again, or by the next poll.
+    fn take_pending(
+        &mut self,
+        asking: u64,
+        rest: &mut impl Iterator<Item = UserId>,
+        still: &impl Fn(&UserId) -> bool,
+    ) -> Vec<UserId> {
+        let mut batch = vec![];
+        while batch.len() < mostik_ipc::cmd::PRESENCE_MAX
+            && let Some(id) = rest.next()
+        {
+            // Taken over by another asking, or by a poll begun anew.
+            if self.pending.get(&id).map(|&(of, _)| of) != Some(asking) {
+                continue;
+            }
+            self.pending.remove(&id);
+            if still(&id) {
+                batch.push(id);
+            } else {
+                self.asked.remove(&id);
+            }
+        }
+        batch
+    }
+
+    /// Those of `rest` whose request is not to go (the one before failed): asked about when shown, or
+    /// by the next poll.
+    fn drop_pending(&mut self, asking: u64, rest: impl Iterator<Item = UserId>) {
+        for id in rest {
+            if self.pending.get(&id).map(|&(of, _)| of) == Some(asking) {
+                self.pending.remove(&id);
+                self.asked.remove(&id);
+            }
+        }
     }
 
     /// The requests for `ids` failed, were refused or were not sent: they are asked about again in their
@@ -231,6 +301,7 @@ impl Polls {
     fn failed(&mut self, ids: &[UserId]) {
         for id in ids {
             self.asked.remove(id);
+            self.pending.remove(id);
         }
     }
 
@@ -397,11 +468,27 @@ pub fn refresh_presence(c: Ctx) {
         return;
     }
     let profile = c.profile.get_untracked();
-    let ids = SHOWN_MEMBERS.with_borrow(|members| c.snap.with_untracked(|s| to_poll(s, profile, members)));
+    let (ids, only_members) = SHOWN_MEMBERS.with_borrow(|members| {
+        c.snap.with_untracked(|s| {
+            let ids = to_poll(s, profile.clone(), members);
+            let others: std::collections::HashSet<UserId> = to_poll(s, profile, &[]).into_iter().collect();
+            let only: std::collections::HashSet<UserId> =
+                ids.iter().filter(|id| !others.contains(id)).cloned().collect();
+            (ids, only)
+        })
+    });
     let number = POLLS.with_borrow_mut(|p| p.begin(ids));
+    // Those asked about only as members the details show: not once the details close, unless a direct
+    // chat or the open profile has brought them meanwhile.
+    let still = move |id: &UserId| {
+        !only_members.contains(id)
+            || SHOWN_MEMBERS.with_borrow(|shown| shown.contains(id))
+            || c.profile.get_untracked().as_ref() == Some(id)
+            || c.snap.with_untracked(|s| direct_peers(s).contains(id))
+    };
     spawn_local(async move {
         loop {
-            let batch = POLLS.with_borrow_mut(|p| p.next(number));
+            let batch = POLLS.with_borrow_mut(|p| p.next(number, &still));
             if batch.is_empty() {
                 return;
             }
@@ -423,16 +510,24 @@ fn refused(ids: &[UserId], list: &[PresenceInfo]) -> Vec<UserId> {
 /// failed, and those Telemost refused to tell about, are left to be asked about again.
 async fn ask_presence(c: Ctx, ids: &[UserId]) -> bool {
     let rev = next_status_rev();
+    // Of the poll asked about then: a poll begun meanwhile has its own count of who was asked.
+    let number = POLLS.with_borrow(|p| p.number);
+    let failed = move |ids: &[UserId]| {
+        POLLS.with_borrow_mut(|p| {
+            if p.number == number {
+                p.failed(ids);
+            }
+        })
+    };
     match bridge::presence(ids.iter().map(|id| id.0.clone()).collect()).await {
         Ok(list) => {
-            let refused = refused(ids, &list);
-            POLLS.with_borrow_mut(|p| p.failed(&refused));
+            failed(&refused(ids, &list));
             apply_told(c, list, rev, false);
             true
         }
         Err(e) => {
             leptos::logging::warn!("presence: {e}");
-            POLLS.with_borrow_mut(|p| p.failed(ids));
+            failed(ids);
             false
         }
     }
@@ -460,21 +555,26 @@ pub fn watch_new_people(c: Ctx) {
             c.snap
                 .try_maybe_update(|s| (recall_heartbeats(s, last, &shown, now), ()))
         });
-        ask_now(c, POLLS.with_borrow_mut(|p| p.now(peers, profile)));
+        ask_now(c, POLLS.with_borrow_mut(|p| p.now(peers, profile)), |_| true);
     });
 }
 
-/// Asks about `new` at once, request after request; those a failed request leaves are asked about
-/// when shown, or by the next poll.
-fn ask_now(c: Ctx, new: Vec<UserId>) {
+/// Asks about `new` at once, request after request, those `still` to ask about when their request
+/// goes ([`Polls::take_pending`]); those a failed request leaves are asked about when shown, or by the
+/// next poll.
+fn ask_now(c: Ctx, (asking, new): (u64, Vec<UserId>), still: impl Fn(&UserId) -> bool + 'static) {
     if new.is_empty() {
         return;
     }
     spawn_local(async move {
-        let max = mostik_ipc::cmd::PRESENCE_MAX;
-        for (i, batch) in new.chunks(max).enumerate() {
-            if !ask_presence(c, batch).await {
-                return POLLS.with_borrow_mut(|p| p.failed(&new[((i + 1) * max).min(new.len())..]));
+        let mut rest = new.into_iter();
+        loop {
+            let batch = POLLS.with_borrow_mut(|p| p.take_pending(asking, &mut rest, &still));
+            if batch.is_empty() {
+                return;
+            }
+            if !ask_presence(c, &batch).await {
+                return POLLS.with_borrow_mut(|p| p.drop_pending(asking, rest));
             }
         }
     });
@@ -496,7 +596,9 @@ pub fn show_members(c: Ctx, people: Vec<User>) {
     LAST_HEARTBEAT.with_borrow(|last| c.snap.try_maybe_update(|s| (recall_heartbeats(s, last, &ids, now), ())));
     // The first poll of a session asks about everyone in the snapshot.
     if c.live && POLLS.with_borrow(|p| p.begun) {
-        ask_now(c, POLLS.with_borrow_mut(|p| p.now(ids, None)));
+        // Not after the details have closed, or shown others.
+        let still = |id: &UserId| SHOWN_MEMBERS.with_borrow(|shown| shown.contains(id));
+        ask_now(c, POLLS.with_borrow_mut(|p| p.now_members(ids)), still);
     }
 }
 
@@ -1995,37 +2097,43 @@ mod tests {
     /// A poll asks one request after another. The open profile is asked about at once, before its turn,
     /// and a new direct chat peer the poll does not cover too, but not a peer waiting for their turn. A
     /// request that fails leaves its people, and those the poll did not get to, to be asked again.
+    /// Everyone is still wanted.
+    fn all(_: &UserId) -> bool {
+        true
+    }
+
     #[test]
     fn a_poll_asks_in_turn_and_an_open_profile_at_once() {
         let max = mostik_ipc::cmd::PRESENCE_MAX;
         let id = |i: usize| UserId(format!("u{i}"));
         let mut polls = Polls::default();
         let number = polls.begin((0..max + 50).map(id).collect());
-        let first = polls.next(number);
+        let first = polls.next(number, &all);
         assert_eq!(first, (0..max).map(id).collect::<Vec<_>>());
         // While the first request is on its way: peer max + 10 waits, the profile of max + 20 and a new
         // peer do not, a peer asked already is not asked again.
-        let new = polls.now(vec![id(max + 10), id(5), id(999)], Some(id(max + 20)));
-        assert_eq!(new, vec![id(999), id(max + 20)]);
-        assert!(polls.now(vec![id(999)], Some(id(max + 20))).is_empty());
-        let second = polls.next(number);
+        let (asking, new) = polls.now(vec![id(max + 10), id(5), id(999)], Some(id(max + 20)));
+        assert_eq!(new, vec![id(max + 20), id(999)]);
+        assert_eq!(polls.take_pending(asking, &mut new.into_iter(), &all).len(), 2);
+        assert!(polls.now(vec![id(999)], Some(id(max + 20))).1.is_empty());
+        let second = polls.next(number, &all);
         assert_eq!(second.len(), 49);
         assert!(second.contains(&id(max + 10)) && !second.contains(&id(max + 20)));
-        assert!(polls.next(number).is_empty());
+        assert!(polls.next(number, &all).is_empty());
         // The profile's request failed: it is asked about again when shown.
         polls.failed(&[id(max + 20)]);
-        assert_eq!(polls.now(vec![], Some(id(max + 20))), vec![id(max + 20)]);
+        assert_eq!(polls.now(vec![], Some(id(max + 20))).1, vec![id(max + 20)]);
         // A poll that stops on a failed request leaves the rest to be asked when shown.
         let number = polls.begin((0..max + 50).map(id).collect());
-        let first = polls.next(number);
+        let first = polls.next(number, &all);
         polls.failed(&first);
         polls.stopped(number);
-        assert!(polls.next(number).is_empty());
-        assert_eq!(polls.now(vec![id(3), id(max + 3)], None), vec![id(3), id(max + 3)]);
+        assert!(polls.next(number, &all).is_empty());
+        assert_eq!(polls.now(vec![id(3), id(max + 3)], None).1, vec![id(3), id(max + 3)]);
         // One begun anew stops the one before.
         let old = number;
         polls.begin(vec![id(1)]);
-        assert!(polls.next(old).is_empty());
+        assert!(polls.next(old, &all).is_empty());
     }
 
     /// A poll longer than [`PRESENCE_EVERY`] is not begun anew from the start: those it was still to ask
@@ -2037,13 +2145,81 @@ mod tests {
         let everyone: Vec<UserId> = (0..2 * max + 1).map(id).collect();
         let mut polls = Polls::default();
         let number = polls.begin(everyone.clone());
-        assert_eq!(polls.next(number), (0..max).map(id).collect::<Vec<_>>());
+        assert_eq!(polls.next(number, &all), (0..max).map(id).collect::<Vec<_>>());
         let number = polls.begin(everyone.clone());
-        assert_eq!(polls.next(number), (max..2 * max).map(id).collect::<Vec<_>>());
+        assert_eq!(polls.next(number, &all), (max..2 * max).map(id).collect::<Vec<_>>());
         let number = polls.begin(everyone);
-        let third = polls.next(number);
+        let third = polls.next(number, &all);
         assert_eq!(third[0], id(2 * max));
         assert_eq!(third[1..], (0..max - 1).map(id).collect::<Vec<_>>()[..]);
+    }
+
+    /// Members asked about at once go request after request: an open profile among those still to go
+    /// goes before them, members no longer shown do not go, and a poll begun anew takes over the rest.
+    #[test]
+    fn members_asked_at_once_give_way_to_an_open_profile_and_stop_when_gone() {
+        let max = mostik_ipc::cmd::PRESENCE_MAX;
+        let id = |i: usize| UserId(format!("m{i}"));
+        let mut polls = Polls::default();
+        polls.begin(vec![]);
+        let members: Vec<UserId> = (0..max + 50).map(id).collect();
+        let (members_asking, new) = polls.now_members(members.clone());
+        assert_eq!(new.len(), max + 50);
+        let mut rest = new.into_iter();
+        assert_eq!(polls.take_pending(members_asking, &mut rest, &all).len(), max);
+        // The profile of one still to go is asked about at once, and not again with the members; so
+        // is one of them a new direct chat brings, the profile first.
+        let profile = id(max + 30);
+        let peer = id(max + 20);
+        let (asking, new) = polls.now(vec![peer.clone()], Some(profile.clone()));
+        assert_eq!(new, vec![profile.clone(), peer.clone()]);
+        assert_eq!(
+            polls.take_pending(asking, &mut new.into_iter(), &all),
+            vec![profile.clone(), peer.clone()]
+        );
+        // The details show only the first half of the rest now.
+        let shown = |one: &UserId| members[..max + 25].contains(one);
+        let second = polls.take_pending(members_asking, &mut rest, &shown);
+        assert_eq!(second.len(), 24);
+        assert!(!second.contains(&profile) && !second.contains(&peer));
+        // One no longer shown is asked about when shown again.
+        assert_eq!(polls.now_members(vec![id(max + 40)]).1, vec![id(max + 40)]);
+        // The members shown again do not take over one whose request is to go for a direct chat.
+        let (for_peer, peer_new) = polls.now(vec![id(max + 42)], None);
+        assert!(polls.now_members(vec![id(max + 42)]).1.is_empty());
+        assert_eq!(
+            polls.take_pending(for_peer, &mut peer_new.into_iter(), &all),
+            vec![id(max + 42)]
+        );
+        // An asking before does not take or drop what a later one asks for.
+        let (late, again) = polls.now(vec![id(max + 41)], None);
+        polls.drop_pending(members_asking, vec![id(max + 41)].into_iter());
+        assert_eq!(
+            polls.take_pending(late, &mut again.into_iter(), &all),
+            vec![id(max + 41)]
+        );
+        // A poll begun anew takes over those whose request has not gone: none goes after it.
+        let (asking, new) = polls.now(vec![id(max + 45)], None);
+        let number = polls.begin(members.clone());
+        assert!(polls.take_pending(asking, &mut new.into_iter(), &all).is_empty());
+        assert!(!polls.next(number, &all).is_empty());
+    }
+
+    /// The queue of a poll begun anew keeps only those it asks about too: not the members of details
+    /// closed meanwhile.
+    #[test]
+    fn a_poll_begun_anew_drops_the_turn_of_those_no_longer_asked_about() {
+        let max = mostik_ipc::cmd::PRESENCE_MAX;
+        let id = |i: usize| UserId(format!("u{i}"));
+        let mut polls = Polls::default();
+        let number = polls.begin((0..max + 5).map(id).collect());
+        polls.next(number, &all);
+        let number = polls.begin(vec![id(1), id(max + 1)]);
+        assert_eq!(polls.next(number, &all), vec![id(max + 1), id(1)]);
+        // Nor, within a poll, those wanted only as members of details closed since.
+        let number = polls.begin((0..max + 5).map(id).collect());
+        polls.next(number, &all);
+        assert_eq!(polls.next(number, &|one: &UserId| *one != id(max + 2)).len(), 4);
     }
 
     /// An open profile asked about before its turn and refused keeps its turn: the poll asks about it
@@ -2054,15 +2230,21 @@ mod tests {
         let id = |i: usize| UserId(format!("u{i}"));
         let mut polls = Polls::default();
         let number = polls.begin((0..max + 10).map(id).collect());
-        polls.next(number);
+        polls.next(number, &all);
         let profile = id(max + 1);
-        assert_eq!(polls.now(vec![], Some(profile.clone())), vec![profile.clone()]);
+        let (asking, new) = polls.now(vec![], Some(profile.clone()));
+        assert_eq!(new, vec![profile.clone()]);
+        // Its request goes, and Telemost refuses to tell.
+        assert_eq!(
+            polls.take_pending(asking, &mut new.into_iter(), &all),
+            vec![profile.clone()]
+        );
         let refused = refused(std::slice::from_ref(&profile), &[]);
         assert_eq!(refused, vec![profile.clone()]);
         polls.failed(&refused);
-        assert!(polls.next(number).contains(&profile));
+        assert!(polls.next(number, &all).contains(&profile));
         polls.failed(std::slice::from_ref(&profile));
-        assert_eq!(polls.now(vec![], Some(profile.clone())), vec![profile]);
+        assert_eq!(polls.now(vec![], Some(profile.clone())).1, vec![profile]);
     }
 
     /// Of an answer, those whose heartbeat Telemost refused to tell, or of whom nothing came, are
