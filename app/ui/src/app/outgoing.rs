@@ -25,7 +25,8 @@ const PARENT_SHOWN: usize = 160;
 pub(super) fn settled(covered: impl Fn() -> bool + Send + Sync + 'static) -> RwSignal<bool> {
     let c = ctx();
     let ready = RwSignal::new(false);
-    let covered = Memo::new(move |_| covered() || c.ring.with(Option::is_some));
+    // Under a video full screen too, and till the views are back (see `screen_hold`).
+    let covered = Memo::new(move |_| covered() || c.ring.with(Option::is_some) || c.screen_held.get());
     let timer = StoredValue::new(None::<TimeoutHandle>);
     let stop = move || {
         if let Some(Some(timer)) = timer.try_update_value(Option::take) {
@@ -127,6 +128,11 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
     let seen = RwSignal::new(false);
     let text = NodeRef::<leptos::html::Div>::new();
     let look = move || {
+        // Nor under a video full screen, whose window is larger than the one the dialog is seen in,
+        // till the views are back to their size.
+        if c.screen_held.get_untracked() || document().fullscreen_element().is_some() {
+            return;
+        }
         // The frame may come after the dialog is gone.
         if let Some(el) = text.try_get_untracked().flatten() {
             let end = el.scroll_top() + el.client_height() >= el.scroll_height() - 4;
@@ -142,6 +148,12 @@ pub(super) fn OutgoingDialog(message: Outgoing) -> impl IntoView {
     });
     // In a larger window all of it may be in sight.
     scoped_window_listener(ev::resize, move |_| look());
+    // And once they are.
+    Effect::new(move |_| {
+        if !c.screen_held.get() {
+            request_animation_frame(look);
+        }
+    });
     view! {
         <Modal class="outgoing-modal message-preview-modal" backdrop_class="ring-backdrop" holds=true alert=tr().outgoing_title>
             <header><h2>{tr().outgoing_title}</h2></header>

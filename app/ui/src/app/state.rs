@@ -125,6 +125,9 @@ pub struct Ctx {
     pub chat_tab: RwSignal<ChatTab>,
     /// The window's width, in pixels.
     pub win_w: RwSignal<f64>,
+    /// The views keep their size while a video is full screen and a moment after (see `screen_hold`):
+    /// what they show then is not where the user is, nor in sight.
+    pub screen_held: RwSignal<bool>,
     /// The width of the thread or profile pane ([`pane_width`]); `None` when it takes the whole
     /// column in place of the chat.
     pub pane_w: Memo<Option<f64>>,

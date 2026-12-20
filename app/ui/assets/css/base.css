@@ -77,6 +77,9 @@ button:disabled { opacity: 0.4; cursor: default; }
   flex-direction: column;
   background: linear-gradient(160deg, var(--frame-a) 0%, var(--frame-b) 55%, var(--frame-c) 100%);
 }
+/* A video full screen, and a moment after it closes: the views keep the window's size (screen_hold.rs). */
+html.screen-held .window, html:has(:fullscreen) .window { width: var(--held-w); height: var(--held-h); }
+html.screen-held .composer .editor, html:has(:fullscreen) .composer .editor { max-height: calc(var(--held-h) * 0.4); }
 .truncate { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .fit-name { position: relative; min-width: 0; overflow: hidden; white-space: nowrap; }
 .fit-name-full { display: inline-block; }
