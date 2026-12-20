@@ -333,6 +333,9 @@ fn main() {
     // So does this, for the page's JavaScriptCore.
     #[cfg(target_os = "linux")]
     webview::calm_wasm_tiers();
+    // And this, for its compositor.
+    #[cfg(target_os = "linux")]
+    webview::steady_compositor();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
     let context = tauri::generate_context!();
