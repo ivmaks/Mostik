@@ -251,36 +251,14 @@ pub(super) fn MessageRow(
             })
         }
     };
+    // Built once the message has a thread: its parts follow the thread each on its own.
+    let has_thread = Memo::new(move |_| thread.with(Option::is_some));
     let thread_view = {
         let chat = chat_id.clone();
         move || {
-            thread.get().map(|t| {
-                let faces = c.snap.with_untracked(|s| {
-                    // Telemost does not say who replied: the ones seen replying, or the loaded replies.
-                    let ids = if t.participants.is_empty() {
-                        s.thread_participants(&chat, ts)
-                    } else {
-                        t.participants.clone()
-                    };
-                    ids.iter()
-                        .filter_map(|id| s.user(id).cloned())
-                        .take(MAX_THREAD_FACES)
-                        .collect::<Vec<_>>()
-                });
-                view! {
-                    <button class="thread-summary" disabled=detached on:click=open_thread>
-                        <span class="thread-faces">
-                            {faces.into_iter().map(|u| view! { <Avatar user=u size=24/> }).collect_view()}
-                        </span>
-                        <span class="thread-count">
-                            {tr().replies(t.reply_count)}
-                        </span>
-                        <span class="thread-last">{tr().last_reply(&time::relative(t.last_reply_ts))}</span>
-                        <span class="thread-open">{tr().open_thread}</span>
-                        <Icon icon=I::ChevronRight size=14/>
-                    </button>
-                }
-            })
+            has_thread
+                .get()
+                .then(|| view! { <ThreadLine chat=chat.clone() parent=ts thread=thread detached=detached/> })
         }
     };
     let reply_btn = (!in_thread && chat_id.has_threads()).then(|| {
@@ -399,6 +377,98 @@ pub(super) fn MessageRow(
                 <ReactionPicker msg=msg/>
             </Show>
         </div>
+    }
+}
+
+/// The line under a message with a thread, as in Slack: the faces of the latest people who
+/// replied, the count of replies and when the last one came. Telemost does not say who replied:
+/// the line in view has them asked for while its replies are not loaded (see `ops::want_faces`).
+#[component]
+fn ThreadLine(chat: ChatId, parent: Timestamp, thread: Memo<Option<ThreadSummary>>, detached: bool) -> impl IntoView {
+    let c = ctx();
+    // Who replied follows the replies, loaded or found by a page; their faces follow the people, a
+    // profile that comes later too. The loaded replies come from one index of the chat, not a pass
+    // over the snapshot for each line, and a change of presence only looks the people up again.
+    let ids = {
+        let key = (chat.clone(), parent);
+        Memo::new(move |_| {
+            thread.with(|t| {
+                let Some(t) = t else { return vec![] };
+                let whole = c
+                    .thread_pages
+                    .with(|all| all.get(&key).is_some_and(ops::ThreadPages::whole));
+                c.reply_index.with(|loaded| {
+                    let loaded = loaded.get(&parent).map_or(&[][..], Vec::as_slice);
+                    c.found_faces
+                        .with(|found| ops::faces(t, loaded, found.get(&key), whole))
+                })
+            })
+        })
+    };
+    let faces = Memo::new(move |_| {
+        ids.with(|ids| {
+            c.snap.with(|s| {
+                ids.iter()
+                    .filter_map(|id| s.user(id).map(super::avatar::face))
+                    .take(MAX_THREAD_FACES)
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let node = NodeRef::<html::Button>::new();
+    // Not for a copy outside the loaded history: what is asked for goes to the feed's message.
+    if !detached {
+        let shown = RwSignal::new(false);
+        let watched = StoredValue::new_local(None::<(web_sys::Element, u32)>);
+        node.on_load(move |el| {
+            let el: web_sys::Element = el.into();
+            if let Some(n) = super::sight::watch(&el, shown) {
+                watched.set_value(Some((el, n)));
+            }
+        });
+        // Whether the line is counted among those in view (`ops::line_shown`).
+        let counted = StoredValue::new(false);
+        let key = (chat.clone(), parent);
+        // Asked again as the connection comes back.
+        Effect::new(move |_| {
+            let now = shown.get();
+            if counted.get_value() != now {
+                counted.set_value(now);
+                ops::line_shown(&key, now);
+            }
+            if now
+                && c.online.get()
+                && let Some(t) = thread.get()
+            {
+                ops::want_faces(c, key.clone(), &t);
+            }
+        });
+        let key = (chat.clone(), parent);
+        on_cleanup(move || {
+            if let Some((el, n)) = watched.try_update_value(Option::take).flatten() {
+                super::sight::unwatch(&el, n);
+            }
+            if counted.try_get_value() == Some(true) {
+                ops::line_shown(&key, false);
+            }
+        });
+    }
+    let count = Memo::new(move |_| thread.with(|t| t.as_ref().map_or((0, 0), |t| (t.reply_count, t.last_reply_ts))));
+    view! {
+        <button class="thread-summary" node_ref=node disabled=detached on:click=move |_| ops::open_thread(c, parent)>
+            <span class="thread-faces">
+                // A face that comes does not build the others again: their photos would blink.
+                <For each=move || faces.get()
+                    key=|u| (u.id.clone(), u.display_name.clone(), u.avatar.clone())
+                    let:u>
+                    <Avatar user=u size=24/>
+                </For>
+            </span>
+            <span class="thread-count">{move || tr().replies(count.get().0)}</span>
+            <span class="thread-last">{move || tr().last_reply(&time::relative(count.get().1))}</span>
+            <span class="thread-open">{tr().open_thread}</span>
+            <Icon icon=I::ChevronRight size=14/>
+        </button>
     }
 }
 
@@ -715,12 +785,16 @@ pub(super) fn human_size(bytes: u64) -> String {
 }
 
 /// The attachments of a message `from` its author at its time: pictures in a gallery (or as
-/// links), files as cards. A picture opens in the viewer, which pages through the message's pictures.
+/// links), videos with a player, files as cards. A picture opens in the viewer, which pages through
+/// the message's pictures.
 #[component]
 fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoView {
     let c = ctx();
     (!list.is_empty()).then(|| {
         let inline = c.settings.with_untracked(|s| s.inline_media);
+        // Videos follow the setting as it changes: a player is not left in a message after it is
+        // turned off. A memo of its own, so that other settings do not make the players anew.
+        let inline_videos = Memo::new(move |_| c.settings.with(|s| s.inline_media));
         let pictures: std::sync::Arc<[Shown]> = list
             .iter()
             .filter(|a| a.kind == AttachmentKind::Image)
@@ -774,8 +848,9 @@ fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoVie
                         }
                     };
                     view! {
+                        // The press keeps the focus and caret where they are: the viewer gives them back.
                         <button class="image" style=format!("width:{w:.0}px;height:{h:.0}px") title=a.name.clone()
-                            on:click=move |_| open(n)>
+                            on:mousedown=|e: ev::MouseEvent| e.prevent_default() on:click=move |_| open(n)>
                             <img node_ref=img src=src alt=a.name.clone() loading="lazy" on:load=check_preview/>
                         </button>
                     }
@@ -786,25 +861,39 @@ fn Attachments(list: Vec<Attachment>, from: (UserId, Timestamp)) -> impl IntoVie
                     // Images outside the feed: a link with the name, they open in the viewer.
                     let (n, open) = (next_picture(), open.clone());
                     return view! {
-                        <button class="image-link" on:click=move |_| open(n)>
+                        <button class="image-link" on:mousedown=|e: ev::MouseEvent| e.prevent_default()
+                            on:click=move |_| open(n)>
                             {format!("🖼 {}", a.name)}
                         </button>
                     }.into_any();
                 }
-                let file = a.clone();
-                let download = move |_| super::downloads::save(c, &file);
-                view! {
-                    <button class="file-card" title=tr().download on:click=download>
-                        <FileIcon name=a.name.clone()/>
-                        <span class="file-meta">
-                            <span class="file-name">{a.name.clone()}</span>
-                            <span class="file-size">{human_size(a.size)}</span>
-                        </span>
-                    </button>
-                }.into_any()
+                // A video plays in the message, as in Slack; with pictures shown as links, it is a file.
+                if super::video::is_video(&a) {
+                    return (move || if inline_videos.get() {
+                        view! { <super::video::VideoCard file=a.clone()/> }.into_any()
+                    } else {
+                        file_card(c, a.clone()).into_any()
+                    }).into_any();
+                }
+                file_card(c, a).into_any()
             }).collect_view()}
         }
     })
+}
+
+/// An attachment as a file: its icon, name and size; a press saves it.
+fn file_card(c: super::state::Ctx, a: Attachment) -> impl IntoView {
+    let file = a.clone();
+    let download = move |_| super::downloads::save(c, &file);
+    view! {
+        <button class="file-card" title=tr().download on:click=download>
+            <FileIcon name=a.name.clone()/>
+            <span class="file-meta">
+                <span class="file-name">{a.name.clone()}</span>
+                <span class="file-size">{human_size(a.size)}</span>
+            </span>
+        </button>
+    }
 }
 
 /// Reaction picker: the full list of Telemost reactions with search, like the emoji picker in Slack.
@@ -888,7 +977,7 @@ pub(super) fn message_menu_items(
                 {menu_item(I::MarkUnread, tr().mark_unread)}
             </button>
         })}
-        <button class="menu-icon-item" on:click=move |_| { close_menus(c); copy(ops::message_link(&m_link)); c.notice.set(Some(tr().link_copied.into())); }>
+        <button class="menu-icon-item" on:click=move |_| { close_menus(c); super::menus::copy_link_text(c, &ops::message_link(&m_link)); }>
             {menu_item(I::Link, tr().copy_link)}
         </button>
         // With text of the message selected, the selection, as "Copy" does anywhere else.
@@ -1033,6 +1122,7 @@ mod tests {
             size: 1,
             width: 0,
             height: 0,
+            video: None,
         }
     }
 

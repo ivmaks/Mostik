@@ -30,9 +30,29 @@ fn top_holder() -> Option<HtmlElement> {
     all.item(last)?.dyn_into().ok()
 }
 
+/// Puts the focus on `el`, and the caret out of the field it was in: with it left there, what is typed goes
+/// there whatever has the focus.
+pub fn take_focus(el: &HtmlElement) {
+    if let Ok(Some(selection)) = window().get_selection() {
+        let _ = selection.remove_all_ranges();
+    }
+    let _ = el.focus();
+}
+
 /// Whether a dialog holds the focus (see [`Modal`]): no key is for what is under it.
 pub fn holds_focus() -> bool {
     top_holder().is_some()
+}
+
+/// Whether a dialog (any of [`Modal`]) or the image viewer is open over the window: what is under
+/// it does not open meanwhile. Not one kept in a `hidden` pane, as the details under a profile.
+pub fn shown() -> bool {
+    let Ok(all) = document().query_selector_all(".modal-backdrop, .viewer") else {
+        return false;
+    };
+    (0..all.length())
+        .filter_map(|i| all.item(i)?.dyn_into::<Element>().ok())
+        .any(|el| el.closest("[hidden]").ok().flatten().is_none())
 }
 
 /// Keeps the focus in `panel` while it is the topmost dialog of its kind, and gives it back after: the dialog
@@ -50,11 +70,7 @@ fn hold_focus(panel: NodeRef<html::Div>, pressed: Arc<AtomicBool>) {
     }
     Effect::new(move |_| {
         if let Some(el) = panel.get() {
-            // The caret too: with it left in a field, what is typed goes there whatever has the focus.
-            if let Ok(Some(selection)) = window().get_selection() {
-                let _ = selection.remove_all_ranges();
-            }
-            let _ = el.focus();
+            take_focus(&el);
         }
     });
     scoped_window_listener(ev::focusin, move |e| {
@@ -70,12 +86,7 @@ fn hold_focus(panel: NodeRef<html::Div>, pressed: Arc<AtomicBool>) {
         let inside = |t: &Element| mine.contains(Some(t)) || t.closest(".ring-modal").ok().flatten().is_some();
         if !target.is_some_and(|t| inside(&t)) {
             // Apart from this event: it comes of the focus moving.
-            queue_microtask(move || {
-                if let Ok(Some(selection)) = window().get_selection() {
-                    let _ = selection.remove_all_ranges();
-                }
-                let _ = el.focus();
-            });
+            queue_microtask(move || take_focus(&el));
         }
     });
     // Esc is for nothing under it, whatever listens there.

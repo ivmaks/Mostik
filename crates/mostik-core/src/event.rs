@@ -50,6 +50,10 @@ pub enum LiveEvent {
         /// How the sender wants the members told of it.
         #[serde(default)]
         alert: Alert,
+        /// A message sent before was changed (edited, marked important or not), so it is no new
+        /// one: [`Message::edited`] tells only of an edit of its text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changed: bool,
     },
     /// A message was deleted; `thread_parent` is set for a thread reply.
     Deleted {
@@ -185,6 +189,11 @@ pub enum LiveEvent {
     Paused {
         pause: Option<Pause>,
     },
+    /// The messages scheduled in the chat changed, on any device, or one was sent at its time
+    /// (`scheduled_messages_list_changed`): what shows them asks for them again.
+    ScheduledChanged {
+        chat_id: ChatId,
+    },
 }
 
 #[cfg(test)]
@@ -301,13 +310,24 @@ mod tests {
         let message = snapshot.messages[0].clone();
         let author = snapshot.users.first().cloned();
         let json = round_trip(LiveEvent::Upsert {
-            message: Box::new(message),
+            message: Box::new(message.clone()),
             payload_id: Some("payload".into()),
             author,
             mentioned: vec![],
             alert: Alert::Quiet,
+            changed: false,
         });
         assert_eq!(json["type"], "upsert");
+        assert!(json.get("changed").is_none());
+        let json = round_trip(LiveEvent::Upsert {
+            message: Box::new(message),
+            payload_id: None,
+            author: None,
+            mentioned: vec![],
+            alert: Alert::Default,
+            changed: true,
+        });
+        assert_eq!(json["changed"], true);
         round_trip(LiveEvent::Mutings {
             chats: vec![(chat("c1"), NotifyLevel::Mentions)],
         });
@@ -319,6 +339,7 @@ mod tests {
             status: None,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: None,
         }));
         // A newtype variant carries the tag among the fields of its content.
         assert_eq!(json["type"], "status");
@@ -348,6 +369,7 @@ mod tests {
                 }),
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: None,
             }),
             json!({
                 "type": "status", "user": "u1", "heartbeat_ago_ms": 1000, "availability": "DoNotDisturb",
@@ -399,6 +421,10 @@ mod tests {
                 ts: None,
             },
             json!({ "type": "pinned", "chat_id": "c1", "ts": null }),
+        );
+        pinned(
+            LiveEvent::ScheduledChanged { chat_id: chat("c1") },
+            json!({ "type": "scheduled_changed", "chat_id": "c1" }),
         );
     }
 }

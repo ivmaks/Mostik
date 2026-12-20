@@ -348,6 +348,7 @@ mod tests {
             size: 10,
             width: 0,
             height: 0,
+            video: None,
         }
     }
 

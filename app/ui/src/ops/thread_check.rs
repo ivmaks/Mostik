@@ -19,7 +19,7 @@ use crate::bridge::{self, Page};
 use super::threads::Thread;
 
 /// The largest count looked at: a thread with all its replies deleted is mostly one of one or two.
-const SMALL: u32 = 2;
+pub(super) const SMALL: u32 = 2;
 
 /// The records asked for: a small thread has fewer, deleted ones included, so the page is all of it.
 const LIMIT: u32 = 10;
@@ -86,16 +86,24 @@ async fn run(c: Ctx) {
                 .find(|t| t.parent.chat_id == thread.0 && t.parent.ts == thread.1)
                 .and_then(|t| t.parent.thread.as_ref().map(|s| s.reply_count))
         });
-        let page = bridge::history(&thread.0.0, Page::Latest, Some(thread.1), Some(LIMIT)).await;
+        let faces = super::thread_faces::Asked::new(&thread, feed.0, feed.1);
+        let page = bridge::history(&thread.0.0, Page::Latest, Some(thread.1), Some(LIMIT), false).await;
         GOING.with_borrow_mut(|g| g.remove(&thread));
-        // A failure is asked again when the message shows again.
-        let Ok(page) = page else { continue };
+        // A failure is asked again when the message shows again; the faces under it waited for it.
+        let Ok(page) = page else {
+            super::thread_faces::reconsider(c, &thread);
+            continue;
+        };
+        // A reply that came or went meanwhile: the page may not have it. Asked again, if still small.
+        let now = feed_thread(c, &thread);
+        // The page has who replied too: the faces under the message need no page of their own.
+        if now == Some(feed) {
+            super::thread_faces::checked(c, &faces, &page);
+        }
         if page.more {
             continue;
         }
         let live = page.messages.len() as u32;
-        // A reply that came or went meanwhile: the page may not have it. Asked again, if still small.
-        let now = feed_thread(c, &thread);
         if now != Some(feed) {
             if now.is_some_and(|(count, _)| (1..=SMALL).contains(&count))
                 && GOING.with_borrow_mut(|g| g.insert(thread.clone()))
@@ -111,6 +119,23 @@ async fn run(c: Ctx) {
         }
     }
     RUNNING.set(false);
+}
+
+/// Notes what thread `thread` turned out to have, as [`run`] does.
+#[cfg(test)]
+pub(super) fn set_found(thread: Thread, last: Timestamp, live: u32) {
+    FOUND.with_borrow_mut(|f| f.insert(thread, (last, live)));
+}
+
+/// Whether what thread `thread` turned out to have is known.
+#[cfg(test)]
+pub(super) fn is_found(thread: &Thread) -> bool {
+    FOUND.with_borrow(|f| f.contains_key(thread))
+}
+
+/// Whether thread `thread` is asked for or waiting to be.
+pub(super) fn going(thread: &Thread) -> bool {
+    GOING.with_borrow(|g| g.contains(thread))
 }
 
 /// A reply of the thread of message `parent` was deleted: what was found there no longer holds.

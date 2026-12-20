@@ -55,6 +55,8 @@ pub(super) fn ContextMenu(menu: CtxMenu) -> impl IntoView {
     // the menu of a day pill from the middle of the pill.
     let end = matches!(menu.target, CtxTarget::ChatHeader(_));
     let center = matches!(menu.target, CtxTarget::DayJump(_));
+    // "Send later" opens above the arrow at the bottom of the window, its right edge at the arrow's.
+    let above = matches!(menu.target, CtxTarget::SendLater(_));
     // Near the right edge of the window the submenus open to the left.
     let subs_left = RwSignal::new(false);
     Effect::new(move |_| {
@@ -65,12 +67,14 @@ pub(super) fn ContextMenu(menu: CtxMenu) -> impl IntoView {
         let vh = win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
         let x = if center {
             (menu.x - w / 2.0).min(vw - w - 4.0).max(4.0)
-        } else if end || menu.x + w > vw - 4.0 {
+        } else if end || above || menu.x + w > vw - 4.0 {
             (menu.x - w).max(4.0)
         } else {
             menu.x
         };
-        let y = if menu.y + h > vh - 4.0 {
+        let y = if above {
+            (menu.y - h).max(4.0)
+        } else if menu.y + h > vh - 4.0 {
             (vh - h - 4.0).max(4.0)
         } else {
             menu.y
@@ -100,6 +104,7 @@ pub(super) fn ContextMenu(menu: CtxMenu) -> impl IntoView {
             view! { <div class="menu-label">{tr().organizations}</div>{organization_menu_items(c)} }.into_any()
         }
         CtxTarget::DayJump(day) => day_menu_items(c, day).into_any(),
+        CtxTarget::SendLater(chat) => super::scheduled::send_later_items(c, chat).into_any(),
     };
     view! {
         <div class="popover menu ctx-menu" class:subs-left=subs_left class:header-menu=end class:day-menu=center node_ref=node
@@ -489,6 +494,7 @@ fn chat_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
         close_menus(c);
         let _ = window().navigator().clipboard().write_text(&title);
     };
+    let link_id = id.clone();
     let head = match kind.clone() {
         ChatKind::Group { .. } | ChatKind::Broadcast => view! {
             <button on:click=move |_| {
@@ -510,6 +516,7 @@ fn chat_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
     view! {
         {head}
         <button on:click=copy>{tr().copy_name}</button>
+        <button on:click=move |_| copy_link(c, &link_id)>{tr().copy_link}</button>
         <div class="menu-sep"></div>
         {unread.then(|| view! {
             <button on:click=move |_| { close_menus(c); ops::mark_chat_read(c, read_id.clone()); }>{tr().mark_as_read}</button>
@@ -543,6 +550,23 @@ fn chat_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
     .into_any()
 }
 
+/// "Copy link" of a chat menu: the link of chat `id` by its ID, which the web client and Mostik
+/// open for its members ([`mostik_core::links::chat_link`]).
+fn copy_link(c: Ctx, id: &ChatId) {
+    close_menus(c);
+    copy_link_text(c, &mostik_core::links::chat_link(id));
+}
+
+/// Copies link `link`, saying it is done once it is.
+pub(super) fn copy_link_text(c: Ctx, link: &str) {
+    let write = window().navigator().clipboard().write_text(link);
+    leptos::task::spawn_local(async move {
+        if wasm_bindgen_futures::JsFuture::from(write).await.is_ok() {
+            c.notice.set(Some(tr().link_copied.into()));
+        }
+    });
+}
+
 /// The "⋮" menu of a channel header, after Slack's: the channel details, copying, moving the
 /// channel to another section and leaving it. Slack's summaries, templates, workflows and split
 /// view Mostik does not have.
@@ -552,6 +576,7 @@ fn header_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
     };
     // While a call goes on in the channel, its link, like "Copy huddle link" in Slack.
     let call_link = c.active_calls.with_untracked(|a| a.get(&id).cloned());
+    let link_id = id.clone();
     let details = move || {
         let tab = move |tab, label| {
             view! { <button on:click=move |_| { close_menus(c); ops::open_details(c, tab); }>{label}</button> }
@@ -569,6 +594,10 @@ fn header_menu_items(c: Ctx, id: ChatId) -> impl IntoView {
         };
         view! {
             {item(tr().copy_name, title.clone())}
+            <button on:click={
+                let id = link_id.clone();
+                move |_| copy_link(c, &id)
+            }>{tr().copy_link}</button>
             {call_link.clone().map(|link| item(tr().copy_call_link, link))}
         }
         .into_any()

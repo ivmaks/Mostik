@@ -1,0 +1,43 @@
+/* "Send later": the arrow next to Send, the line above the field, "Scheduled" and its dialogs. */
+
+.send-later {
+  width: 24px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-left: 1px solid rgba(255, 255, 255, 0.35);
+}
+.send-group.empty .send-later { border-left-color: var(--border-soft); }
+.send-later:disabled { cursor: default; }
+.send-group:not(.empty) .send-later.open { background: var(--accent-green-hover); }
+
+.ctx-menu .menu-note { max-width: 260px; padding: 2px 20px 6px; font-size: 12px; color: var(--text-muted); }
+
+.scheduled-plate {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 20px 6px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.12);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.scheduled-plate .link { margin: 0 0 0 auto; }
+.scheduled-failed { color: var(--badge); }
+
+.scheduled-row .dm-time { display: inline-flex; align-items: center; gap: 4px; }
+.scheduled-mark { display: inline-flex; color: var(--text-muted); }
+.scheduled-actions { display: flex; gap: 2px; flex: none; }
+.scheduled-where { padding: 12px 20px; font-size: 12px; color: var(--text-muted); }
+.empty-state .scheduled-where { padding: 12px 0 0; }
+
+.modal.date-picker.schedule-picker { width: min(420px, calc(100vw - 32px)); }
+.schedule-time { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.schedule-time .text-input { width: 90px; }
+.schedule-problem { min-height: 18px; margin: 6px 0 0; font-size: 12px; color: var(--badge); }
+.scheduled-input { height: 140px; }
+.scheduled-problem { display: flex; align-items: center; gap: 12px; padding: 8px 20px; font-size: 12px; color: var(--badge); }
+.scheduled-problem span { flex: 1; min-width: 0; }

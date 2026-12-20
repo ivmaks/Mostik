@@ -217,6 +217,10 @@ pub fn FieldArea(
     on_paste: Option<Callback<ev::ClipboardEvent, bool>>,
     #[prop(optional, into)] on_blur: Option<Callback<()>>,
     #[prop(optional, into)] placeholder: MaybeProp<String>,
+    /// While true, no line break goes in, wherever the focus is: WebKit edits the field where its
+    /// caret stayed even with the focus on the page or in a dialog.
+    #[prop(optional, into)]
+    no_breaks: MaybeProp<bool>,
 ) -> impl IntoView {
     let c = expect_context::<Ctx>();
     let area = field.area;
@@ -246,6 +250,9 @@ pub fn FieldArea(
                 }
             }
             on:beforeinput=move |e: ev::InputEvent| {
+                if no_breaks.get_untracked().unwrap_or(false) && editor::breaks_line(&e) {
+                    return e.prevent_default();
+                }
                 if let Some(el) = area.get_untracked() {
                     // "Undo" in the context menu, and Ctrl+Z where the browser takes it first.
                     let kind = e.input_type();

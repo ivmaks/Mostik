@@ -163,7 +163,7 @@ pub fn plain_text(chat_id: &str, payload_id: &str, text: &str) -> Value {
 /// The people mentioned as `@<guid>` in `text` go into `MentionedUserIds` of `plain`, as the web
 /// client sends them: Telemost notifies them, counts the mention and returns their names in
 /// `MentionedUsers`. A list left from an earlier text goes when nobody is mentioned now.
-fn mention(plain: &mut Value, text: &str) {
+pub(crate) fn mention(plain: &mut Value, text: &str) {
     let mentioned = mostik_core::markup::mentioned_ids(text);
     match plain.as_object_mut() {
         Some(o) if mentioned.is_empty() => {
@@ -271,6 +271,16 @@ pub fn disk_file_info(file_id: &str, name: &str, size: u64) -> Value {
     json!({ "Id2": file_id, "Name": name, "Size": size, "Source": 1 })
 }
 
+/// A message of a file to chat `target` (`PayloadId` `payload`): its [`file_info`] (or
+/// [`disk_file_info`]), and the `PreviewHint` of a video when known, as the web client writes it.
+pub fn file_message(target: &str, payload: &str, info: Value, hint: Option<Value>) -> Value {
+    let mut file = json!({ "FileInfo": info });
+    if let Some(hint) = hint {
+        file["PreviewHint"] = hint;
+    }
+    json!({ "Plain": { "ChatId": target, "PayloadId": payload, "MiscFile": file } })
+}
+
 /// Gallery item: an uploaded image of `width` × `height` pixels with its [`file_info`].
 pub fn gallery_image(width: u64, height: u64, info: Value) -> Value {
     json!({ "Image": { "Width": width, "Height": height, "FileInfo": info } })
@@ -322,6 +332,34 @@ pub fn end_personal_meeting(meeting_id: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_message_says_where_the_file_is_and_what_a_video_is() {
+        let hint = json!({"VideoPreview": {"Width": 540, "Height": 960, "DurationMs": 30_000}});
+        // Any file: its info alone.
+        let plain = file_message("0/0/c", "p1", file_info("f1", "a.pdf", 10), None);
+        assert_eq!(
+            plain,
+            json!({"Plain": {"ChatId": "0/0/c", "PayloadId": "p1",
+                "MiscFile": {"FileInfo": {"Id2": "f1", "Name": "a.pdf", "Size": 10}}}})
+        );
+        // A video uploaded straight: the hint by its info.
+        let direct = file_message("0/0/c", "p2", file_info("f2", "v.mp4", 10), Some(hint.clone()));
+        assert_eq!(direct["Plain"]["MiscFile"]["PreviewHint"], hint);
+        assert_eq!(direct["Plain"]["MiscFile"]["FileInfo"]["Id2"], "f2");
+        assert!(direct["Plain"]["MiscFile"]["FileInfo"].get("Source").is_none());
+        // Through Yandex Disk, also when a try before put it there already: its Disk id, `Source` 1.
+        let disk = file_message(
+            "0/0/c",
+            "p3",
+            disk_file_info("disk/f3", "v.mp4", 60),
+            Some(hint.clone()),
+        );
+        assert_eq!(
+            disk["Plain"]["MiscFile"],
+            json!({"FileInfo": {"Id2": "disk/f3", "Name": "v.mp4", "Size": 60, "Source": 1}, "PreviewHint": hint})
+        );
+    }
+
     use super::*;
 
     #[test]

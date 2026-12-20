@@ -97,6 +97,12 @@ pub struct Tr {
     pub open_btn: &'static str,
     pub joined: &'static str,
     pub err_join: &'static str,
+    /// A link to a chat the user is not in: what "Join" does.
+    pub link_not_joined: &'static str,
+    /// A link to a chat the user cannot see, or that is gone.
+    pub link_unavailable: &'static str,
+    pub link_message_missing: &'static str,
+    pub err_open_link: &'static str,
     pub vis_public_hint: &'static str,
     pub vis_public: &'static str,
     pub vis_private_hint: &'static str,
@@ -161,11 +167,13 @@ pub struct Tr {
     pub call_show_window: &'static str,
     pub call_busy: &'static str,
     pub call_no_chat: &'static str,
-    pub call_link: &'static str,
-    pub call_link_copied: &'static str,
-    pub call_link_copied_not_admin: &'static str,
     pub call_link_not_copied: &'static str,
-    pub call_link_not_copied_not_admin: &'static str,
+    pub call_invite_title: &'static str,
+    pub call_invite_hint: &'static str,
+    pub call_invite_not_admin: &'static str,
+    pub call_invite_btn: &'static str,
+    pub err_not_their_chat: &'static str,
+    pub err_invite_too_long: &'static str,
     pub call_started: &'static str,
     pub call_incoming: &'static str,
     pub call_missed: &'static str,
@@ -250,6 +258,9 @@ pub struct Tr {
     pub mark_important: &'static str,
     pub unmark_important: &'static str,
     pub download: &'static str,
+    /// A video file in the feed: ▶ on its frame, and what it says when it cannot play.
+    pub play_video: &'static str,
+    pub video_not_played: &'static str,
     /// Image viewer: paging, zoom and rotation.
     pub prev_image: &'static str,
     pub next_image: &'static str,
@@ -539,6 +550,22 @@ pub struct Tr {
     pub clear_1h: &'static str,
     pub clear_4h: &'static str,
     pub clear_today: &'static str,
+    /// Until the end of Friday; on Saturday and Sunday until the end of Sunday.
+    pub clear_week: &'static str,
+    /// A date and time of the user's, chosen under the list.
+    pub clear_pick: &'static str,
+    /// The same next to a suggestion that asks for a date.
+    pub clear_pick_short: &'static str,
+    pub clear_day: &'static str,
+    pub clear_time: &'static str,
+    pub clear_in_past: &'static str,
+    /// A time the clock change skips.
+    pub clear_no_such_time: &'static str,
+    pub status_too_long: &'static str,
+    /// When a status clears, as its text ends: "(until 15:30)", "(through Dec 23)".
+    pub until_prefix: &'static str,
+    pub through_prefix: &'static str,
+    pub until_end_of_day: &'static str,
     pub clear_status: &'static str,
     pub err_status: &'static str,
     pub for_your_org: &'static str,
@@ -779,6 +806,53 @@ pub struct Tr {
     pub requests_title: &'static str,
     pub requests_hint: &'static str,
     pub command_copied: &'static str,
+    // "Send later" and the scheduled messages.
+    pub send_later: &'static str,
+    pub custom_time: &'static str,
+    pub schedule_no_files: &'static str,
+    pub schedule_no_commands: &'static str,
+    pub schedule_too_long: &'static str,
+    pub schedule_unconfirmed: &'static str,
+    pub schedule_uncertain: &'static str,
+    pub scheduling_now: &'static str,
+    pub scheduled_text_kept: &'static str,
+    pub schedule_changed: &'static str,
+    pub schedule_maybe_sent: &'static str,
+    pub schedule_other_account: &'static str,
+    pub scheduled_busy: &'static str,
+    pub pick_day: &'static str,
+    pub scheduling_off: &'static str,
+    pub scheduled_gone: &'static str,
+    pub err_schedule: &'static str,
+    pub err_reschedule: &'static str,
+    pub err_scheduled_text: &'static str,
+    pub err_send_now: &'static str,
+    pub err_delete_scheduled: &'static str,
+    pub scheduled_some_failed: &'static str,
+    pub see_all: &'static str,
+    pub scheduled_tab: &'static str,
+    pub no_scheduled: &'static str,
+    pub no_scheduled_hint: &'static str,
+    pub scheduled_where: &'static str,
+    pub scheduled_loading: &'static str,
+    pub scheduled_load_failed: &'static str,
+    pub edit_text: &'static str,
+    pub text_fixed: &'static str,
+    pub reschedule: &'static str,
+    pub send_now: &'static str,
+    pub not_sent_in_time: &'static str,
+    pub with_attachments: &'static str,
+    pub schedule_title: &'static str,
+    pub reschedule_title: &'static str,
+    pub schedule_btn: &'static str,
+    pub time_label: &'static str,
+    pub time_past: &'static str,
+    pub time_too_far: &'static str,
+    pub time_skipped: &'static str,
+    pub time_format: &'static str,
+    pub edit_scheduled_title: &'static str,
+    pub delete_scheduled_title: &'static str,
+    pub delete_scheduled_warning: &'static str,
 }
 
 /// Russian strings.
@@ -827,6 +901,10 @@ pub static RU: Tr = Tr {
     open_btn: "Открыть",
     joined: "Вы участник",
     err_join: "Не удалось присоединиться",
+    link_not_joined: "Вас нет в этом чате. Присоединитесь, чтобы читать и писать в нём.",
+    link_unavailable: "Чат по ссылке недоступен",
+    link_message_missing: "Сообщение по ссылке не найдено среди загруженных",
+    err_open_link: "Не удалось открыть ссылку",
     vis_public_hint: "его может найти и открыть любой в организации",
     vis_public: "Открытый",
     vis_private_hint: "только для приглашённых",
@@ -889,11 +967,13 @@ pub static RU: Tr = Tr {
     call_show_window: "Открыть окно созвона",
     call_busy: "Сначала выйдите из текущего созвона",
     call_no_chat: "У встречи по ссылке нет своего чата в Мостике",
-    call_link: "Ссылка на созвон",
-    call_link_copied: "Ссылка на созвон скопирована: отправьте её тем, кого хотите позвать",
-    call_link_copied_not_admin: "Добавлять людей в этот чат могут только его администраторы. Ссылка на созвон скопирована: отправьте её тем, кого хотите позвать",
     call_link_not_copied: "Скопировать ссылку не удалось: скопируйте её отсюда и отправьте тем, кого хотите позвать",
-    call_link_not_copied_not_admin: "Добавлять людей в этот чат могут только его администраторы. Скопировать ссылку не удалось: скопируйте её отсюда и отправьте тем, кого хотите позвать",
+    call_invite_title: "Пригласить в созвон",
+    call_invite_hint: "Каждому придёт личное сообщение со ссылкой на созвон.",
+    call_invite_not_admin: "Добавлять людей в этот чат могут только его администраторы. Пригласите их в созвон личным сообщением.",
+    call_invite_btn: "Пригласить",
+    err_not_their_chat: "Телемост открыл не личный чат с этим человеком",
+    err_invite_too_long: "Ссылка на созвон не помещается в одно сообщение: скопируйте её и отправьте сами",
     call_started: "Созвон начался",
     call_incoming: "Входящий звонок",
     call_missed: "Пропущенный звонок",
@@ -990,6 +1070,8 @@ pub static RU: Tr = Tr {
     mark_important: "Отметить как важное",
     unmark_important: "Снять отметку «Важное»",
     download: "Скачать",
+    play_video: "Воспроизвести видео",
+    video_not_played: "Не удалось воспроизвести видео: возможно, оборвалась связь или формат не поддерживается.",
     prev_image: "Предыдущая",
     next_image: "Следующая",
     zoom_in: "Увеличить",
@@ -1262,6 +1344,17 @@ pub static RU: Tr = Tr {
     clear_1h: "1 час",
     clear_4h: "4 часа",
     clear_today: "Сегодня",
+    clear_week: "На этой неделе",
+    clear_pick: "Выбрать дату и время…",
+    clear_pick_short: "Выбрать дату",
+    clear_day: "Дата",
+    clear_time: "Время",
+    clear_in_past: "Это время уже прошло",
+    clear_no_such_time: "Этого времени нет из-за перевода часов",
+    status_too_long: "Статус длиннее 100 знаков",
+    until_prefix: "до ",
+    through_prefix: "по ",
+    until_end_of_day: "до конца дня",
     clear_status: "Очистить статус",
     err_status: "Не удалось изменить статус",
     for_your_org: "Предложения",
@@ -1506,6 +1599,52 @@ pub static RU: Tr = Tr {
     requests_title: "Запросы плагинов к Телемосту",
     requests_hint: "Общий лимит для плагинов и агентов, чтобы Телемост не принял их за робота. Ваши собственные действия не считаются.",
     command_copied: "Скопировано",
+    send_later: "Отправить позже",
+    custom_time: "Своё время…",
+    schedule_no_files: "Файлы пока нельзя запланировать, их можно только отправить сразу",
+    schedule_no_commands: "Команду плагина нельзя запланировать",
+    schedule_too_long: "Текст слишком длинный, чтобы запланировать его одним сообщением",
+    schedule_unconfirmed: "Доставка этого текста не подтверждена: проверьте чат и отправьте его снова или измените текст",
+    schedule_uncertain: "Не удалось проверить, запланировано ли сообщение. Проверьте вкладку «Запланированные».",
+    scheduling_now: "Сообщение планируется…",
+    scheduled_text_kept: "Телемост оставил прежний текст",
+    schedule_changed: "Запланированное сообщение было изменено",
+    schedule_maybe_sent: "Сообщение могло уже уйти, проверьте чат",
+    schedule_other_account: "Соединение уже другого аккаунта",
+    scheduled_busy: "Предыдущее изменение этого сообщения ещё не завершилось",
+    pick_day: "Выберите день",
+    scheduling_off: "Отложенная отправка выключена в организации",
+    scheduled_gone: "сообщения уже нет: его отправили или удалили",
+    err_schedule: "Не удалось запланировать сообщение",
+    err_reschedule: "Не удалось перенести сообщение",
+    err_scheduled_text: "Не удалось изменить текст",
+    err_send_now: "Не удалось отправить сообщение",
+    err_delete_scheduled: "Не удалось удалить сообщение",
+    scheduled_some_failed: "есть не отправленные вовремя",
+    see_all: "Показать все",
+    scheduled_tab: "Запланированные",
+    no_scheduled: "Нет запланированных сообщений",
+    no_scheduled_hint: "Чтобы запланировать сообщение, нажмите стрелку рядом с кнопкой «Отправить».",
+    scheduled_where: "Сообщения, запланированные в других программах, Мостик ищет по чатам, пока не найдёт все, о которых говорит Телемост.",
+    scheduled_loading: "Загрузка запланированных сообщений…",
+    scheduled_load_failed: "Не удалось загрузить запланированные сообщения",
+    edit_text: "Изменить текст",
+    text_fixed: "Текст сообщения с вложениями меняется только в веб-клиенте",
+    reschedule: "Перенести",
+    send_now: "Отправить сейчас",
+    not_sent_in_time: "Не отправлено вовремя",
+    with_attachments: "с вложениями",
+    schedule_title: "Запланировать сообщение",
+    reschedule_title: "Перенести сообщение",
+    schedule_btn: "Запланировать",
+    time_label: "Время (24 часа)",
+    time_past: "Это время уже прошло",
+    time_too_far: "Можно не дальше чем на год вперёд",
+    time_skipped: "В этот день часы переводятся вперёд, и такого времени нет",
+    time_format: "Время в 24-часовом формате ЧЧ:ММ, например 09:30 или 18:45",
+    edit_scheduled_title: "Изменить запланированное сообщение",
+    delete_scheduled_title: "Удалить запланированное сообщение?",
+    delete_scheduled_warning: "Оно не будет отправлено.",
 };
 
 /// English strings.
@@ -1554,6 +1693,10 @@ pub static EN: Tr = Tr {
     open_btn: "View",
     joined: "Joined",
     err_join: "Couldn’t join the channel",
+    link_not_joined: "You’re not in this chat. Join it to read and write there.",
+    link_unavailable: "The chat of this link isn’t available",
+    link_message_missing: "The message of this link isn’t among those loaded",
+    err_open_link: "Couldn’t open the link",
     vis_public_hint: "anyone in your organization can find and join",
     vis_public: "Public",
     vis_private_hint: "only people who are invited",
@@ -1616,11 +1759,13 @@ pub static EN: Tr = Tr {
     call_show_window: "Open the call window",
     call_busy: "Leave the current call first",
     call_no_chat: "A meeting from a link has no chat of its own in Mostik",
-    call_link: "Call link",
-    call_link_copied: "Call link copied: send it to the people you want to invite",
-    call_link_copied_not_admin: "Only admins of this chat can add people to it. Call link copied: send it to the people you want to invite",
     call_link_not_copied: "The link could not be copied: copy it from here and send it to the people you want to invite",
-    call_link_not_copied_not_admin: "Only admins of this chat can add people to it. The link could not be copied: copy it from here and send it to the people you want to invite",
+    call_invite_title: "Invite to the call",
+    call_invite_hint: "Each of them gets a direct message with the call link.",
+    call_invite_not_admin: "Only admins of this chat can add people to it. Invite them to the call with a direct message.",
+    call_invite_btn: "Invite",
+    err_not_their_chat: "Telemost opened a chat that is not the direct chat with this person",
+    err_invite_too_long: "The call link does not fit in one message: copy it and send it yourself",
     call_started: "A call started",
     call_incoming: "Incoming call",
     call_missed: "Missed call",
@@ -1717,6 +1862,8 @@ pub static EN: Tr = Tr {
     mark_important: "Mark as important",
     unmark_important: "Remove “Important”",
     download: "Download",
+    play_video: "Play video",
+    video_not_played: "Couldn't play the video: the connection may have dropped, or its format isn't supported.",
     prev_image: "Previous",
     next_image: "Next",
     zoom_in: "Zoom in",
@@ -1989,6 +2136,17 @@ pub static EN: Tr = Tr {
     clear_1h: "1 hour",
     clear_4h: "4 hours",
     clear_today: "Today",
+    clear_week: "This week",
+    clear_pick: "Choose date and time…",
+    clear_pick_short: "Choose a date",
+    clear_day: "Date",
+    clear_time: "Time",
+    clear_in_past: "This time has already passed",
+    clear_no_such_time: "This time is skipped by the clock change",
+    status_too_long: "The status is longer than 100 characters",
+    until_prefix: "until ",
+    through_prefix: "through ",
+    until_end_of_day: "until end of day",
     clear_status: "Clear status",
     err_status: "Couldn't change the status",
     for_your_org: "For your organization",
@@ -2233,6 +2391,52 @@ pub static EN: Tr = Tr {
     requests_title: "Plugin requests to Telemost",
     requests_hint: "One limit for plugins and agents, so that Telemost does not take them for a bot. Your own actions do not count.",
     command_copied: "Copied",
+    send_later: "Schedule for later",
+    custom_time: "Custom time…",
+    schedule_no_files: "Files cannot be scheduled yet, only sent now",
+    schedule_no_commands: "A plugin command cannot be scheduled",
+    schedule_too_long: "The text is too long to schedule as one message",
+    schedule_unconfirmed: "Delivery of this text is not confirmed: check the chat and send it again, or change the text",
+    schedule_uncertain: "Couldn’t check whether the message was scheduled. See the Scheduled tab.",
+    scheduling_now: "Scheduling the message…",
+    scheduled_text_kept: "Telemost kept the text it had",
+    schedule_changed: "The scheduled message was changed",
+    schedule_maybe_sent: "The message may have been sent already, check the chat",
+    schedule_other_account: "The connection is of another account now",
+    scheduled_busy: "The previous change of this message is still on its way",
+    pick_day: "Pick a day",
+    scheduling_off: "Scheduled messages are off in the organization",
+    scheduled_gone: "the message is no longer there: it was sent or deleted",
+    err_schedule: "Couldn’t schedule the message",
+    err_reschedule: "Couldn’t reschedule the message",
+    err_scheduled_text: "Couldn’t change the text",
+    err_send_now: "Couldn’t send the message",
+    err_delete_scheduled: "Couldn’t delete the message",
+    scheduled_some_failed: "some were not sent on time",
+    see_all: "See all",
+    scheduled_tab: "Scheduled",
+    no_scheduled: "No scheduled messages",
+    no_scheduled_hint: "To schedule a message, use the arrow next to Send.",
+    scheduled_where: "Mostik looks through the chats for messages scheduled in other apps until it has found all Telemost counts.",
+    scheduled_loading: "Loading scheduled messages…",
+    scheduled_load_failed: "Couldn’t load the scheduled messages",
+    edit_text: "Edit text",
+    text_fixed: "The text of a message with attachments changes only in the web client",
+    reschedule: "Reschedule",
+    send_now: "Send now",
+    not_sent_in_time: "Not sent on time",
+    with_attachments: "with attachments",
+    schedule_title: "Schedule message",
+    reschedule_title: "Reschedule message",
+    schedule_btn: "Schedule",
+    time_label: "Time (24-hour)",
+    time_past: "That time has passed",
+    time_too_far: "No more than a year ahead",
+    time_skipped: "The clocks go forward that day, and there is no such time",
+    time_format: "Time in the 24-hour format HH:MM, such as 09:30 or 18:45",
+    edit_scheduled_title: "Edit scheduled message",
+    delete_scheduled_title: "Delete scheduled message?",
+    delete_scheduled_warning: "It will not be sent.",
 };
 
 thread_local! {
@@ -2386,6 +2590,36 @@ impl Tr {
         match self.lang {
             Lang::Ru => format!("на ваше сообщение в {chat}"),
             Lang::En => format!("on your message in {chat}"),
+        }
+    }
+
+    /// The direct message "Invite" in the call window sends each person picked.
+    pub fn call_invite_text(&self, url: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Присоединяйтесь к созвону: {url}"),
+            Lang::En => format!("Join the call: {url}"),
+        }
+    }
+
+    /// Whose invitations to the call are in the queue of their chats, by name.
+    pub fn call_invite_queued(&self, names: &[String]) -> String {
+        let names = names.join(", ");
+        match self.lang {
+            Lang::Ru => format!("Приглашения поставлены в очередь: {names}"),
+            Lang::En => format!("Invitations queued: {names}"),
+        }
+    }
+
+    /// Whom the invitation to the call has not reached, each with why.
+    pub fn call_invite_failed(&self, failed: &[(String, String)]) -> String {
+        let who = failed
+            .iter()
+            .map(|(name, why)| format!("{name} ({why})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.lang {
+            Lang::Ru => format!("Не удалось отправить приглашение: {who}"),
+            Lang::En => format!("Could not send the invitation: {who}"),
         }
     }
 
@@ -3552,6 +3786,89 @@ pub fn plugin_version(version: &str) -> String {
     }
 }
 
+impl Tr {
+    pub fn send_tomorrow(&self, time: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Завтра в {time}"),
+            Lang::En => format!("Tomorrow at {time}"),
+        }
+    }
+
+    pub fn send_monday(&self, time: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("В понедельник в {time}"),
+            Lang::En => format!("Monday at {time}"),
+        }
+    }
+
+    pub fn will_be_sent(&self, when: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Будет отправлено {when}"),
+            Lang::En => format!("Will be sent {when}"),
+        }
+    }
+
+    /// The chat has as many scheduled messages as Telemost allows; `limit` when it named it.
+    pub fn scheduled_chat_full(&self, limit: Option<&str>) -> String {
+        let text = match self.lang {
+            Lang::Ru => "Достигнут лимит запланированных сообщений в чате",
+            Lang::En => "The chat has reached the limit of scheduled messages",
+        };
+        limit.map_or_else(|| text.to_owned(), |n| format!("{text} ({n})"))
+    }
+
+    /// All the user's chats together have as many scheduled messages as Telemost allows.
+    pub fn scheduled_user_full(&self, limit: Option<&str>) -> String {
+        let text = match self.lang {
+            Lang::Ru => "Достигнут лимит запланированных сообщений во всех чатах",
+            Lang::En => "You have reached the limit of scheduled messages in all chats",
+        };
+        limit.map_or_else(|| text.to_owned(), |n| format!("{text} ({n})"))
+    }
+
+    pub fn scheduled_count(&self, n: u32) -> String {
+        match self.lang {
+            Lang::Ru => format!(
+                "{n} {}",
+                ru_plural(
+                    n,
+                    "запланированное сообщение",
+                    "запланированных сообщения",
+                    "запланированных сообщений"
+                )
+            ),
+            Lang::En => format!("{n} scheduled {}", if n == 1 { "message" } else { "messages" }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod scheduled_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_counts_agree_with_the_number() {
+        assert_eq!(RU.scheduled_count(1), "1 запланированное сообщение");
+        assert_eq!(RU.scheduled_count(3), "3 запланированных сообщения");
+        assert_eq!(RU.scheduled_count(11), "11 запланированных сообщений");
+        assert_eq!(EN.scheduled_count(1), "1 scheduled message");
+        assert_eq!(EN.scheduled_count(2), "2 scheduled messages");
+        assert_eq!(RU.will_be_sent("завтра в 09:00"), "Будет отправлено завтра в 09:00");
+        assert_eq!(
+            RU.scheduled_chat_full(Some("20")),
+            "Достигнут лимит запланированных сообщений в чате (20)"
+        );
+        assert_eq!(
+            RU.scheduled_chat_full(None),
+            "Достигнут лимит запланированных сообщений в чате"
+        );
+        assert_eq!(
+            EN.scheduled_user_full(None),
+            "You have reached the limit of scheduled messages in all chats"
+        );
+    }
+}
+
 /// The Russian word form for `n`: `one` for 1, 21, 101…, `few` for 2–4, 22–24…, `many` for the
 /// rest, 11–14 included.
 fn ru_plural(n: u32, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
@@ -3608,6 +3925,34 @@ mod tests {
         );
         assert_eq!(EN.members_count(1), "1 member");
         assert_eq!(EN.members_count(21), "21 members");
+    }
+
+    /// The bare link stays a link of its own in the message, opened as a meeting by Mostik and Telemost.
+    #[test]
+    fn call_invitation() {
+        let url = "https://telemost.yandex.ru/j/123";
+        assert_eq!(
+            RU.call_invite_text(url),
+            "Присоединяйтесь к созвону: https://telemost.yandex.ru/j/123"
+        );
+        assert_eq!(
+            EN.call_invite_text(url),
+            "Join the call: https://telemost.yandex.ru/j/123"
+        );
+        let names = ["Иван".to_owned(), "Мария".to_owned()];
+        assert_eq!(
+            RU.call_invite_queued(&names),
+            "Приглашения поставлены в очередь: Иван, Мария"
+        );
+        assert_eq!(EN.call_invite_queued(&names[..1]), "Invitations queued: Иван");
+        let failed = [
+            ("Иван".to_owned(), "нет связи".to_owned()),
+            ("Мария".to_owned(), "x".to_owned()),
+        ];
+        assert_eq!(
+            RU.call_invite_failed(&failed),
+            "Не удалось отправить приглашение: Иван (нет связи), Мария (x)"
+        );
     }
 
     #[test]

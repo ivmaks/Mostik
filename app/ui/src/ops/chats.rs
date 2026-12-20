@@ -10,7 +10,7 @@ use crate::bridge::{self, Page};
 use crate::i18n::tr;
 
 use super::failed;
-use super::snapshot::{document_visible, in_sight, keep_known, reading};
+use super::snapshot::{document_visible, in_sight, reading};
 use super::threads::{Thread, departed, departures, open_thread_at};
 
 /// Selects a chat, loads its fresh history and marks it as read.
@@ -92,7 +92,7 @@ fn read_revision(chat: &ChatId) -> (u64, u64) {
 /// History can carry older counters than a push that arrived during the request.
 pub(super) async fn history_with_reads(c: Ctx, id: &ChatId, request: Page) -> Result<bridge::HistoryPage, String> {
     let revision = read_revision(id);
-    let mut page = bridge::history(&id.0, request, None, None).await?;
+    let mut page = bridge::history(&id.0, request, None, None, false).await?;
     protect_reads(c, id, revision, &mut page);
     Ok(page)
 }
@@ -242,6 +242,7 @@ pub(super) fn is_deleted(deleted: &Deleted, m: &Message) -> bool {
 /// Adds the messages of a history page that are not there yet, and the people it names. Not those of
 /// a chat the user has left meanwhile.
 pub(super) fn add_page(c: Ctx, users: Vec<User>, mut messages: Vec<Message>) {
+    super::thread_faces::pages_came(&messages);
     c.snap.with_untracked(|s| messages.retain(|m| !departed(s, &m.chat_id)));
     c.deleted.with_untracked(|deleted| {
         c.snap
@@ -292,7 +293,7 @@ pub(super) fn switch_to(c: Ctx, id: ChatId, record: bool) {
         super::threads::drop_jump();
     }
     // A jump on its way to another chat is dropped by going here (`end_jump` below).
-    if JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|j| *j != id)) {
+    if JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|(j, _)| *j != id)) {
         JUMP_TO.with_borrow_mut(|j| *j = None);
     }
     // The chat opens at its latest messages, as in Slack, whatever date it was jumped to: the date
@@ -426,7 +427,7 @@ pub(super) async fn load_latest(c: Ctx, id: &ChatId) {
         let had = feed_now(c, id);
         let mark = reactions_mark();
         let revision = read_revision(id);
-        let page = bridge::history(&id.0, Page::Latest, None, None).await;
+        let page = bridge::history(&id.0, Page::Latest, None, None, false).await;
         let answer = LATEST_LOADS.with_borrow_mut(|l| match l.get_mut(id) {
             Some(load) if load.number == number => {
                 if load.connection == CONNECTION.get() {
@@ -479,7 +480,7 @@ pub(super) type Reactions = (ChatId, Timestamp, Vec<Reaction>);
 type Reacted = (u64, std::collections::VecDeque<(u64, Reactions)>);
 
 thread_local! {
-    /// Reaction updates as they came, numbered, loaded messages or not, for [`merge_page`]: a
+    /// Reaction updates as they came, numbered, loaded messages or not, for [`apply::merge_page`]: a
     /// message that came by push without reactions has those of the last one, even none, rather
     /// than the page's.
     static REACTED: std::cell::RefCell<Reacted> = Default::default();
@@ -507,83 +508,6 @@ pub(super) fn reactions_mark() -> u64 {
 /// The reactions pushes set after `mark`, the latest last.
 pub(super) fn reacted_since(mark: u64) -> Vec<Reactions> {
     REACTED.with_borrow(|(_, list)| list.iter().filter(|(n, _)| *n > mark).map(|(_, r)| r.clone()).collect())
-}
-
-/// A history page of messages (of a feed, or of one thread) in place of those there now, `now`,
-/// given those there when it was asked for, `had`; `newest` is the time of its newest record,
-/// deleted ones included. Each message is the page's copy, but what changed in the one there while
-/// the page was on its way (its text, reactions, the important mark, its thread: a push is newer)
-/// stays, and so
-/// does a message that came by push meanwhile, as it came; one deleted meanwhile stays out; one
-/// that came meanwhile and is newer than the page stays, or it would be gone until the next
-/// reconnection. `reacted` are the reactions pushes set meanwhile, the latest last.
-pub(super) fn merge_page(
-    page: Vec<Message>,
-    newest: Option<Timestamp>,
-    now: Vec<Message>,
-    had: &std::collections::HashMap<Timestamp, Message>,
-    deleted: &Deleted,
-    reacted: &[Reactions],
-) -> Vec<Message> {
-    let gone = |m: &Message| is_deleted(deleted, m);
-    let newest = newest.or_else(|| page.iter().map(|m| m.ts).max());
-    let mut out: Vec<Message> = page
-        .into_iter()
-        .filter(|m| !gone(m))
-        .map(|mut m| match (now.iter().find(|o| o.ts == m.ts), had.get(&m.ts)) {
-            // Came by push meanwhile: as it came, with what a push may lack (an edit comes without
-            // reactions or a sequence number) taken from the page, as `upsert` does; reactions a
-            // push set since, even to none, from that push.
-            (Some(known), None) => {
-                let mut known = known.clone();
-                if known.reactions.is_empty() {
-                    known.reactions = reacted
-                        .iter()
-                        .rev()
-                        .find(|(chat, ts, _)| *chat == known.chat_id && *ts == known.ts)
-                        .map_or_else(|| std::mem::take(&mut m.reactions), |(_, _, r)| r.clone());
-                }
-                if known.seq_no == 0 {
-                    known.seq_no = m.seq_no;
-                }
-                if known.thread.is_none() {
-                    known.thread = m.thread.take();
-                }
-                known.keep_reads(&m);
-                known
-            }
-            (Some(known), Some(before)) if before != known => {
-                let known = known.clone();
-                let mut m = keep_known(m, &now);
-                if known.text != before.text
-                    || known.edited != before.edited
-                    || known.personal_mention != before.personal_mention
-                {
-                    (m.text, m.edited) = (known.text, known.edited);
-                    m.personal_mention = known.personal_mention;
-                }
-                if known.reactions != before.reactions {
-                    m.reactions = known.reactions;
-                }
-                if known.important != before.important {
-                    m.important = known.important;
-                }
-                // A thread begun or grown meanwhile: its summary came with the reply.
-                if known.thread != before.thread {
-                    m.thread = known.thread;
-                }
-                m
-            }
-            _ => keep_known(m, &now),
-        })
-        .collect();
-    let came: Vec<Message> = now
-        .into_iter()
-        .filter(|m| !had.contains_key(&m.ts) && newest.is_none_or(|n| m.ts > n) && !gone(m))
-        .filter(|m| !out.iter().any(|p| p.ts == m.ts))
-        .collect();
-    out.extend(came);
-    out
 }
 
 /// The numbered feed messages loaded `before` a page that the feed after it, `feed`, no longer has
@@ -701,6 +625,7 @@ fn apply_latest(
             if read {
                 super::unread::keep(c, (id.clone(), None));
             }
+            super::thread_faces::pages_came(&page.messages);
             c.snap.update(|s| {
                 s.learn_users(page.users);
                 if let Some(ch) = s.chats.iter_mut().find(|ch| &ch.id == id) {
@@ -713,7 +638,7 @@ fn apply_latest(
                     .collect();
                 let mut parent = kept.and_then(|ts| old.iter().find(|m| m.ts == ts).cloned());
                 let before = old.clone();
-                let feed = merge_page(page.messages, page.newest, old, had, &deleted, &reacted_since(mark));
+                let feed = apply::merge_page(page.messages, page.newest, old, had, &deleted, &reacted_since(mark));
                 // Deleted while no push could tell (offline): the page has them no more. Each
                 // leaves the counts once, even where they cannot be counted afresh below.
                 let gone = vanished(&before, &feed, from);
@@ -817,11 +742,26 @@ pub fn navigate(c: Ctx, back: bool) {
 /// highlighting it. A message the feed does not have opens with a page of history from it on, as
 /// a date jumped to does.
 pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Option<Timestamp>) {
+    jump_or(c, chat, ts, thread_parent, || {});
+}
+
+/// [`jump_to_message`], calling `missing` when the chat has no message `ts`: the feed, or the
+/// thread of `thread_parent` (it is gone, or is a reply in a thread not named). The chat is open
+/// then, at its latest messages, or the thread.
+pub(super) fn jump_or(
+    c: Ctx,
+    chat: ChatId,
+    ts: Timestamp,
+    thread_parent: Option<Timestamp>,
+    missing: impl Fn() + Clone + 'static,
+) {
     // A reply is reached through its thread's parent, in the feed.
     let target = thread_parent.unwrap_or(ts);
     super::threads::drop_jump();
+    // Another message, in this chat too: what was on its way to the user is for nobody any more.
+    super::calls::moved_on();
     // On its way, it takes the place of where the user left the chat: that is not gone back to.
-    JUMP_TO.with_borrow_mut(|j| *j = Some(chat.clone()));
+    let jump = jump_begins(&chat);
     let same = c.current.get_untracked() == chat;
     // A date left open in another chat closes (a safeguard: a thread from "Threads" closes it
     // too): the jump here would take its place, and its stretch would stay glued to the latest
@@ -848,9 +788,9 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
         select_chat(c, chat.clone(), true)
     };
     let shown = chat.clone();
+    let not_there = missing.clone();
     let show = move || {
-        JUMP_TO.with_borrow_mut(|j| *j = None);
-        c.line_awaited.notify();
+        jump_over(c, jump);
         let Some(parent) = thread_parent else {
             if c.pane_full.get_untracked() {
                 // A pane over the whole chat (a narrow window) would hide the message.
@@ -860,16 +800,19 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
         };
         // The reply jumped to, not where the thread was left.
         super::nav::forget_thread_spot(&shown, parent);
-        open_thread_at(c, parent, ts, move || {
-            let thread = (shown.clone(), parent);
-            point_at(c, shown, ts, Some(thread));
-        });
+        open_thread_at(
+            c,
+            parent,
+            ts,
+            move || {
+                let thread = (shown.clone(), parent);
+                point_at(c, shown, ts, Some(thread));
+            },
+            not_there,
+        );
     };
     // The bar over the list looks again: nothing was seen while the jump was on its way.
-    let given_up = move || {
-        JUMP_TO.with_borrow_mut(|j| *j = None);
-        c.line_awaited.notify();
-    };
+    let given_up = move || jump_over(c, jump);
     // A message already there needs no request: offline it would only fail.
     if !load && (!c.live || in_feed(c, &chat, target)) {
         super::dates::drop_jump(c);
@@ -888,10 +831,13 @@ pub fn jump_to_message(c: Ctx, chat: ChatId, ts: Timestamp, thread_parent: Optio
                 return show();
             }
         }
-        if super::dates::open_message(c, &chat, target, token).await {
-            show();
-        } else {
-            given_up();
+        match super::dates::open_message(c, &chat, target, token).await {
+            Some(true) => show(),
+            Some(false) => {
+                given_up();
+                missing();
+            }
+            None => given_up(),
         }
     });
 }
@@ -910,8 +856,40 @@ thread_local! {
     /// The jumps to a message made, by number, and whether the last one shows its message in the
     /// thread pane (a reply, or the parent of the thread opened for it) rather than in the feed.
     static JUMP: std::cell::RefCell<(u64, Option<Thread>)> = const { std::cell::RefCell::new((0, None)) };
-    /// The chat a jump to a message is on its way to: where the user left it waits.
-    static JUMP_TO: std::cell::RefCell<Option<ChatId>> = const { std::cell::RefCell::new(None) };
+    /// The chat a jump to a message is on its way to, with the number of that jump: where the user left it
+    /// waits.
+    static JUMP_TO: std::cell::RefCell<Option<(ChatId, u64)>> = const { std::cell::RefCell::new(None) };
+    /// The jumps to a message asked for: the end of one dropped meanwhile is not that of the next.
+    static JUMPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A jump to a message of chat `chat` is on its way: returns its number, for its end to be told from that of
+/// another one ([`jump_over`]).
+fn jump_begins(chat: &ChatId) -> u64 {
+    let jump = JUMPS.get() + 1;
+    JUMPS.set(jump);
+    JUMP_TO.with_borrow_mut(|j| *j = Some((chat.clone(), jump)));
+    jump
+}
+
+/// Jump `jump` to a message is over, shown or given up: if it is still the one on its way, nothing waits for
+/// it any more, and the bar over the list looks again (nothing was seen while it was on its way).
+fn jump_over(c: Ctx, jump: u64) {
+    JUMP_TO.with_borrow_mut(|j| {
+        if j.as_ref().is_some_and(|(_, n)| *n == jump) {
+            *j = None;
+        }
+    });
+    c.line_awaited.notify();
+}
+
+/// A message is sent to the feed of chat `id`: a jump to a message on its way there is dropped (see
+/// `dates::to_recent_for`), and nothing waits for it any more.
+pub(super) fn drop_jump_to(c: Ctx, id: &ChatId) {
+    if jump_pending(id) {
+        JUMP_TO.with_borrow_mut(|j| *j = None);
+        c.line_awaited.notify();
+    }
 }
 
 /// The number of the last jump to a message ([`jump_to_message`]) and whether its message shows in
@@ -929,7 +907,7 @@ pub fn jump_thread() -> Option<Thread> {
 /// Whether a jump to a message of chat `id` is on its way: it takes the place of where the user left
 /// the chat.
 pub fn jump_pending(id: &ChatId) -> bool {
-    JUMP_TO.with_borrow(|j| j.as_ref() == Some(id))
+    JUMP_TO.with_borrow(|j| j.as_ref().is_some_and(|(chat, _)| chat == id))
 }
 
 /// Whether a latest page has taken the place of the history of chat `id` since this was last asked.
@@ -1223,7 +1201,7 @@ impl Front {
     }
 
     /// Whether the messages of chat `chat`, or of its thread `thread`, are on screen with nothing over them.
-    fn shows(&self, chat: &ChatId, thread: Option<Timestamp>) -> bool {
+    pub(super) fn shows(&self, chat: &ChatId, thread: Option<Timestamp>) -> bool {
         self.chat == *chat && thread.map_or_else(|| self.shown(), |parent| self.thread == Some(parent))
     }
 
@@ -1317,7 +1295,7 @@ pub async fn pinned_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option
 /// Message `ts` of chat `id` as Telemost has it, if it does.
 async fn ask_message(c: Ctx, id: &ChatId, ts: Timestamp) -> Result<Option<Message>, String> {
     // One record, the latest before one past its time: the message itself, if it is still there.
-    let page = bridge::history(&id.0, Page::Before(ts.saturating_add(1)), None, Some(1)).await?;
+    let page = bridge::history(&id.0, Page::Before(ts.saturating_add(1)), None, Some(1), false).await?;
     if !page.users.is_empty() {
         c.snap.try_maybe_update(|s| (s.learn_users(page.users), ()));
     }
@@ -1514,6 +1492,7 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
         load.done.finish();
     }
     crate::app::drafts::forget_chat(c, id);
+    super::scheduled::forget_chat(c, id);
     c.snap.try_maybe_update(|s| {
         let had = (s.chats.len(), s.messages.len());
         s.chats.retain(|ch| &ch.id != id);
@@ -1544,6 +1523,28 @@ pub(super) fn drop_chat(c: Ctx, id: &ChatId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message sent to the feed gives up the jump to a message on its way there at once: nothing waits for it
+    /// any more. The end of a jump given up, coming late, leaves the next one on its way.
+    #[test]
+    fn a_message_sent_gives_up_the_jump_to_a_message() {
+        let c = crate::ops::test_ctx();
+        let (a, b) = (ChatId("a".into()), ChatId("b".into()));
+        c.current.set(a.clone());
+        let first = jump_begins(&a);
+        super::super::dates::to_recent_for(c, &b, None);
+        super::super::dates::to_recent_for(c, &a, Some(5));
+        assert!(jump_pending(&a));
+        super::super::dates::to_recent_for(c, &a, None);
+        assert!(!jump_pending(&a));
+        // The next jump; the first one's end comes late.
+        let second = jump_begins(&a);
+        assert_ne!(first, second);
+        jump_over(c, first);
+        assert!(jump_pending(&a));
+        jump_over(c, second);
+        assert!(!jump_pending(&a));
+    }
 
     #[test]
     fn a_late_history_does_not_replace_a_live_receipt() {
@@ -1644,16 +1645,6 @@ mod tests {
         assert!(misses_unread(Some(10), &[reply, numbered(&[30])[0].clone()]));
     }
 
-    fn reacted_one() -> Vec<Reaction> {
-        vec![Reaction {
-            kind: 100102,
-            emoji: "👍".into(),
-            count: 1,
-            mine: true,
-            users: vec![],
-        }]
-    }
-
     #[test]
     fn a_duplicate_older_page_changes_nothing() {
         let mut s = mostik_core::mock::demo(0);
@@ -1688,112 +1679,11 @@ mod tests {
         assert!(!merge_older(&mut s, vec![], vec![m(10, "deleted")], &deleted));
     }
 
-    /// The page replaces what was there, but what came or changed while it was on its way stays,
-    /// and what was deleted meanwhile does not come back.
-    #[test]
-    fn a_page_keeps_what_came_or_changed_on_its_way() {
-        // Asked for with 10 and 20 there; meanwhile 20 is edited, 30 comes by push, 15 is deleted,
-        // and 5, older than the page, was never there.
-        let had: std::collections::HashMap<_, _> = [(10, m(10, "a")), (20, m(20, "b"))].into();
-        let now = vec![m(10, "a"), m(20, "b edited"), m(30, "new"), m(5, "stray")];
-        let page = vec![m(10, "a"), m(15, "gone"), m(20, "b")];
-        let deleted: std::collections::VecDeque<_> = [(ChatId("c".into()), 15)].into();
-        let out = merge_page(page, Some(25), now, &had, &deleted, &[]);
-        let got: Vec<(Timestamp, &str)> = out.iter().map(|m| (m.ts, m.text.as_str())).collect();
-        assert_eq!(got, [(10, "a"), (20, "b edited"), (30, "new")]);
-        // Pushed while the page was on its way, then edited: the pushed copy stays. A reaction
-        // added meanwhile stays, while the page brings the text edited elsewhere before.
-        let had: std::collections::HashMap<_, _> = [(20, m(20, "old"))].into();
-        let mut reacted = m(20, "old");
-        reacted.reactions = reacted_one();
-        let now = vec![m(30, "new, edited"), reacted];
-        let page = vec![m(20, "fresh"), m(30, "new")];
-        let out = merge_page(page, None, now, &had, &Default::default(), &[]);
-        let got: Vec<(Timestamp, &str, usize)> =
-            out.iter().map(|m| (m.ts, m.text.as_str(), m.reactions.len())).collect();
-        assert_eq!(got, [(20, "fresh", 1), (30, "new, edited", 0)]);
-        // An edit pushed while the first page was on its way comes without reactions or a sequence
-        // number: the edited text stays, they come from the page.
-        let mut paged = m(30, "new");
-        paged.reactions = reacted_one();
-        paged.seq_no = 7;
-        let out = merge_page(
-            vec![paged.clone()],
-            None,
-            vec![m(30, "new, edited")],
-            &Default::default(),
-            &Default::default(),
-            &[],
-        );
-        let got: Vec<(&str, usize, u64)> = out
-            .iter()
-            .map(|m| (m.text.as_str(), m.reactions.len(), m.seq_no))
-            .collect();
-        assert_eq!(got, [("new, edited", 1, 7)]);
-        // Its last reaction taken off by a push meanwhile: none, not the page's.
-        let out = merge_page(
-            vec![paged],
-            None,
-            vec![m(30, "new, edited")],
-            &Default::default(),
-            &Default::default(),
-            &[(ChatId("c".into()), 30, vec![])],
-        );
-        assert!(out[0].reactions.is_empty());
-        // Set by a push before the message itself came: those, not the page's (none here).
-        let out = merge_page(
-            vec![m(30, "new")],
-            None,
-            vec![m(30, "new, edited")],
-            &Default::default(),
-            &Default::default(),
-            &[(ChatId("c".into()), 30, reacted_one())],
-        );
-        assert_eq!(out[0].reactions.len(), 1);
-        // A deleted record newer than any message still bounds the page: an older stray stays out.
-        let out = merge_page(
-            vec![],
-            Some(40),
-            vec![m(30, "older")],
-            &Default::default(),
-            &Default::default(),
-            &[],
-        );
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn a_page_keeps_personal_mention_changes_from_edits_in_flight() {
-        let original = Message {
-            personal_mention: true,
-            edited: true,
-            ..m(20, "@Ivan")
-        };
-        let had = [(20, original.clone())].into();
-        // Even the same visible text can be changed to a manually typed name.
-        for text in ["removed", "@Ivan"] {
-            let edited = Message {
-                edited: true,
-                ..m(20, text)
-            };
-            let out = merge_page(
-                vec![original.clone()],
-                None,
-                vec![edited],
-                &had,
-                &Default::default(),
-                &[],
-            );
-            assert_eq!(out[0].text, text);
-            assert!(!out[0].personal_mention);
-        }
-    }
-
     /// The latest page in place of the feed keeps the parent of the thread open, older than the
     /// page: the thread would show nothing. Once.
     #[test]
     fn the_latest_page_keeps_the_parent_of_the_thread_open() {
-        let page = merge_page(
+        let page = apply::merge_page(
             vec![m(20, "new")],
             None,
             vec![m(5, "parent")],

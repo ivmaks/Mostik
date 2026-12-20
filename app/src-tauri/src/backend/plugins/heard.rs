@@ -276,13 +276,15 @@ impl Heard {
     }
 }
 
-/// A message came over the connection of session `generation`. Kept when a plugin may read its chat.
+/// A message came over the connection of session `generation`, or a change of one sent before
+/// (`changed`). Kept when a plugin may read its chat.
 pub(in crate::backend) fn note_message(
     app: &AppHandle,
     shared: &Arc<StdMutex<Shared>>,
     generation: u64,
     m: &Message,
     author: Option<&User>,
+    changed: bool,
 ) {
     if m.is_note() {
         return;
@@ -329,9 +331,9 @@ pub(in crate::backend) fn note_message(
             let o = &o.message;
             (&o.chat_id, o.ts, o.thread_parent) == (&m.chat_id, m.ts, m.thread_parent)
         };
-        // An edit of one that waits to be read.
+        // A change of one that waits to be read.
         let at = inner.list.iter().position(same);
-        if at.is_none() && m.edited {
+        if at.is_none() && changed {
             return;
         }
         match (one, at) {

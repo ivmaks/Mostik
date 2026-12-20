@@ -85,6 +85,19 @@ pub fn spellable(text: &str) -> bool {
     longest_line(text) <= SPELL_LINE_MAX
 }
 
+/// Whether `ev` is Enter's line break: a paragraph, a line break, or typed text that is only one.
+pub fn breaks_line(ev: &web_sys::InputEvent) -> bool {
+    is_line_break(&ev.input_type(), ev.data().as_deref())
+}
+
+fn is_line_break(kind: &str, data: Option<&str>) -> bool {
+    match kind {
+        "insertParagraph" | "insertLineBreak" => true,
+        "insertText" => data.is_some_and(|d| !d.is_empty() && d.chars().all(|ch| ch == '\n' || ch == '\r')),
+        _ => false,
+    }
+}
+
 /// Whether the field may still check spelling once `ev` has put its text in: the longest line of
 /// the field and of the text together are within [`SPELL_LINE_MAX`]. An upper bound, as the
 /// text need not go into that line.
@@ -616,6 +629,20 @@ pub fn before_input(el: &HtmlElement, ev: &web_sys::InputEvent, emoji: &dyn Fn(&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Enter's line break, however the browser puts it, is told from text typed or pasted.
+    #[test]
+    fn a_line_break_is_told_from_text() {
+        assert!(is_line_break("insertParagraph", None));
+        assert!(is_line_break("insertLineBreak", None));
+        assert!(is_line_break("insertText", Some("\n")));
+        assert!(is_line_break("insertText", Some("\r\n")));
+        assert!(!is_line_break("insertText", Some("a")));
+        assert!(!is_line_break("insertText", Some("a\nb")));
+        assert!(!is_line_break("insertText", Some("")));
+        assert!(!is_line_break("insertFromPaste", None));
+        assert!(!is_line_break("deleteContentBackward", None));
+    }
 
     /// A bare address has no markers: the shape of the field has no empty marker spans.
     #[test]

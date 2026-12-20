@@ -10,10 +10,12 @@ mod messages;
 mod nav;
 mod people;
 mod plugins;
+pub(crate) mod scheduled;
 mod session;
 mod sidebar;
 mod snapshot;
 mod thread_check;
+mod thread_faces;
 mod thread_pages;
 mod threads;
 mod unread;
@@ -25,18 +27,19 @@ use mostik_core::*;
 use crate::app::Ctx;
 use crate::bridge;
 
-pub use calls::{call_request, call_user, focus_call, leave_call, start_call};
+pub use calls::{call_request, call_user, focus_call, invite_to_call, leave_call, start_call};
 pub use chats::{
     Front, drop_resume, front, front_changed, history_loaded, history_start, in_view, jump_pending, jump_thread,
     jump_to_message, last_jump, leave_chat, load_older, mark_chat_read, navigate, open_chat, pinned_message, read_end,
     recount_soon, resume_feed, saw_first_new, stop_older, take_renewed, uncovered,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
-pub use links::{message_link, open_url};
+pub use links::{JoinOffer, join_offered, joining_link, message_link, open_url};
 pub use messages::{
-    EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete, detach_file,
-    drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, mark_unread, picked_error, pin_message,
-    remove_failed_file, retry_upload, send, start_reply, toggle_important, toggle_reaction, typing, upload_progress,
+    Aside, EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete,
+    detach_file, drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, mark_unread, on_their_way,
+    picked_error, pin_message, remove_failed_file, retry_upload, send, sent_aside, start_reply, toggle_important,
+    toggle_reaction, typing, upload_progress,
 };
 pub use nav::{
     Found, Search, Spot, close_details, close_profile, close_thread, feed_spot, keep_feed_spot, keep_members,
@@ -44,9 +47,12 @@ pub use nav::{
     unmeasured, visible_thread,
 };
 pub use people::{
-    PRESENCE_EVERY, StatusChange, expire_presence, message_user, open_profile, refresh_me, refresh_presence,
-    set_status, show_members, status_ended, watch_new_people,
+    Opened, PRESENCE_EVERY, STATUS_MAX_CHARS, StatusChange, end_pause, expire_presence, message_user, open_profile,
+    opened, refresh_me, refresh_presence, sent_status, set_status, set_status_then, show_members, status_ended,
+    watch_new_people,
 };
+#[cfg(test)]
+pub(crate) use people::{StatusQueue, confirm, prepare, restart, same_kind, send_now, send_now_with};
 pub use plugins::{
     Offer, OfferAnswer, Piece, Slash, drop_offer, load_plugins, run_action, set_plugins, slash, slash_escapes,
     take_outgoing, with_offer,
@@ -60,6 +66,7 @@ pub use sidebar::{
 pub use snapshot::add_channel;
 pub(crate) use snapshot::document_visible;
 pub use thread_check::check_thread;
+pub use thread_faces::{FoundFaces, Reply, faces, line_shown, reply_index, want_faces};
 pub use thread_pages::{End, ThreadPages, reply_total};
 // Only the demo (`app::show_demo`) loads the followed threads from outside.
 #[cfg(feature = "demo")]
@@ -189,9 +196,8 @@ pub fn play_sound(c: Ctx, id: String) {
 #[cfg(test)]
 mod tests {
     use super::chats::{older_page_before, page_start};
-    use super::links::{link_to, split_message_link, split_reply};
-    use super::snapshot::add_new;
     use super::*;
+    use mostik_core::apply::add_new;
 
     #[test]
     fn oversized_answers_keep_the_method_and_optional_file_name() {
@@ -689,6 +695,44 @@ mod tests {
         assert_eq!((ch(&s).seen_seq, ch(&s).uncounted.len()), (Some(10), 0));
     }
 
+    /// Deleting through `snapshot::remove`: an unread message leaves the counts once and its number
+    /// is kept for recounts; a reply's thread forgets what was found there.
+    #[test]
+    fn removing_a_message_keeps_what_the_session_needs() {
+        let c = test_ctx();
+        let general = ChatId("general".into());
+        let numbered = |ts, seq_no, text| Message {
+            seq_no,
+            ..message(ts, text)
+        };
+        let mut s = snapshot(vec![numbered(700, 7, "read")]);
+        s.read_chat(&general);
+        assert!(add_new(&mut s, &numbered(1000, 8, "@all news"), false, None));
+        assert!(add_new(&mut s, &numbered(1100, 9, "more"), false, None));
+        c.snap.set(s);
+        let counts = || c.snap.with_untracked(counters);
+        assert_eq!(counts(), (2, 1));
+        snapshot::remove(c, &general, 1000, None);
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(snapshot::deleted_of(&general), [8]);
+        // The same deletion again, as the push of the user's own: counted once.
+        snapshot::remove(c, &general, 1000, None);
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(snapshot::deleted_of(&general), [8]);
+        // A reply: its thread is checked afresh, and it is no deleted feed message.
+        let thread = (general.clone(), 700);
+        thread_check::set_found(thread.clone(), 1200, 1);
+        let reply = Message {
+            thread_parent: Some(700),
+            ..numbered(1200, 1, "reply")
+        };
+        c.snap.update(|s| s.messages.push(reply));
+        snapshot::remove(c, &general, 1200, Some(700));
+        assert!(!thread_check::is_found(&thread));
+        assert_eq!(snapshot::deleted_of(&general), [8]);
+        assert_eq!(counts(), (1, 0));
+    }
+
     /// A read marker that came before its message: the message is not unread when it comes.
     #[test]
     fn a_message_read_before_it_came_is_not_unread() {
@@ -756,37 +800,5 @@ mod tests {
         assert!(add_new(&mut s, &reply(780, false), false, None));
         assert_eq!(count(&s), Some(4));
         assert_eq!(counters(&s), (0, 0));
-    }
-
-    /// A link to a reply leads to it, and to its thread where only the route is read.
-    #[test]
-    fn a_link_to_a_reply_names_it_and_its_thread() {
-        let read = |url: &str| {
-            let (link, reply) = split_reply(url);
-            split_message_link(link).map(|(chat, ts)| (chat.to_owned(), ts, reply))
-        };
-        assert_eq!(read(&link_to("a_b", 9, Some(7))), Some(("a_b".into(), 7, Some(9))));
-        assert_eq!(read(&link_to("a_b", 7, None)), Some(("a_b".into(), 7, None)));
-        let other = "https://messenger.360.yandex.ru/chats/a_b/7?x=1&reply=no";
-        assert_eq!(read(other), Some(("a_b".into(), 7, None)));
-    }
-
-    #[test]
-    fn splits_message_links() {
-        let own = "https://messenger.360.yandex.ru/chats/0%2F0%2Fabc/123";
-        assert_eq!(split_message_link(own), Some(("0%2F0%2Fabc", 123)));
-        assert_eq!(
-            split_message_link("https://telemost.360.yandex.ru/chat/#/chats/a_b/7/"),
-            Some(("a_b", 7))
-        );
-        assert_eq!(
-            split_message_link("https://messenger.360.yandex.ru/#/chats/x/9"),
-            Some(("x", 9))
-        );
-        assert_eq!(
-            split_message_link("https://messenger.360.yandex.ru/chats/x/notanumber"),
-            None
-        );
-        assert_eq!(split_message_link("https://example.com/chats/x/1"), None);
     }
 }

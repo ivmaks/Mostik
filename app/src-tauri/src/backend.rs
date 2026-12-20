@@ -34,8 +34,10 @@ pub mod plugins;
 pub mod prefs;
 pub mod presence;
 pub mod report;
+pub mod scheduled;
 pub mod service;
 pub mod threads;
+pub mod video;
 pub mod voice;
 
 pub(crate) use calls::open_call;
@@ -74,10 +76,16 @@ struct Shared {
     /// The number of the connection.
     connection: u64,
     me: Option<UserId>,
+    /// The attachments of messages pushed before the connection is installed: the files known
+    /// (see [`files::KnownFiles`]) take them on with it. `None` once it is installed.
+    early_files: Option<Vec<mostik_core::Attachment>>,
     /// Notifications paused on every device ("Do not disturb"): none are shown meanwhile.
     paused: Option<mostik_core::Pause>,
     /// The last `(Timestamp, SeqNo)` per chat, for read markers.
     last: BTreeMap<String, (Timestamp, u64)>,
+    /// The time of the latest message per chat received so far, with a number or without (see
+    /// [`notify::missed`]).
+    received: BTreeMap<String, Timestamp>,
     /// The read marker last sent per chat: the same one is not sent again (an own message is
     /// marked both by the send reply and by its echo).
     seen_sent: BTreeMap<String, (Timestamp, u64)>,
@@ -138,6 +146,8 @@ impl Shared {
     /// way while a newer message came does not take it back. A record without a number does not move
     /// it: the marker would pair the time of one message with the number of another.
     fn advance_last(&mut self, chat: String, (ts, seq): (Timestamp, u64)) {
+        let received = self.received.entry(chat.clone()).or_default();
+        *received = (*received).max(ts);
         let entry = self.last.entry(chat).or_default();
         if ts > entry.0 && seq >= entry.1 && seq > 0 {
             *entry = (ts, seq);
@@ -150,6 +160,7 @@ impl Shared {
         *self.departures.entry(id.to_owned()).or_default() += 1;
         self.forget_title(id);
         self.last.remove(id);
+        self.received.remove(id);
         self.muted.remove(id);
         self.pending.remove(id);
     }
@@ -196,6 +207,16 @@ impl Shared {
         }
     }
 
+    /// A chat the user has joined, as [`Shared::note_chat`]: not if they have left it since they asked
+    /// to join it, `departures` times by then. Returns whether it is noted.
+    fn note_joined(&mut self, chat: &Chat, title: String, departures: u64) -> bool {
+        let still = self.departures(&chat.id.0) == departures;
+        if still {
+            self.note_chat(chat, title);
+        }
+        still
+    }
+
     /// Whether the user follows thread `key`: by the list, or by Telemost's word since it was fetched.
     fn follows(&self, key: &(String, Timestamp)) -> bool {
         self.followed.contains(key) || self.joined.contains(key)
@@ -219,9 +240,21 @@ pub struct Live {
     web: WebClient,
     xiva: XivaClient,
     me: UserId,
+    /// The session (see [`connection::Session`]) the connection was made for: once it has ended,
+    /// nothing is given out over it, also before the connection is taken down.
+    session: u64,
     user_agent: String,
     service_id: Option<String>,
+    /// The organization's flag for scheduled messages, as the page has it.
+    scheduling: Option<bool>,
     shared: Arc<StdMutex<Shared>>,
+}
+
+impl Live {
+    /// Whose the files of this connection are (see [`files::Owner`]).
+    fn owner(&self) -> files::Owner {
+        files::Owner::new(&self.me, self.shared.lock().map_or(0, |sh| sh.connection))
+    }
 }
 
 pub use mostik_ipc::cmd::{NotifyMode, TrayIcon};
@@ -312,8 +345,20 @@ pub struct AppState {
     gap: StdMutex<Option<notify::Gap>>,
     /// The people the snapshots fetched lately (see [`fill_profiles_cached`]).
     profiles: StdMutex<ProfileCache>,
+    /// Whether groups are open, as Telemost told (see [`chats::KnownVisibility`]).
+    visibility: StdMutex<chats::KnownVisibility>,
     /// Installed plugins, their grants and limits (see [`plugins`]).
     pub plugins: plugins::State,
+}
+
+/// Whom a call opened over `live` is of: its account or, for a user Telemost has not named, that
+/// connection alone (see [`crate::call::Owner`]).
+pub(crate) fn call_owner(live: &Arc<Live>) -> crate::call::Owner {
+    if live.me.0 == connection::UNKNOWN_ME {
+        let any: Arc<dyn std::any::Any + Send + Sync> = live.clone();
+        return crate::call::Owner::Connection(Arc::downgrade(&any));
+    }
+    crate::call::Owner::Account(live.me.clone())
 }
 
 /// The number of the session the backend works for (see [`connection::Session`]) is still `session`.
@@ -558,6 +603,19 @@ fn rpc_ok(v: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A message without a number does not move the read marker, but counts as received.
+    #[test]
+    fn a_message_without_a_number_is_received_all_the_same() {
+        let mut sh = Shared::default();
+        sh.advance_last("c".into(), (10, 1));
+        sh.advance_last("c".into(), (20, 0));
+        assert_eq!((sh.last["c"], sh.received["c"]), ((10, 1), 20));
+        sh.advance_last("c".into(), (15, 2));
+        assert_eq!((sh.last["c"], sh.received["c"]), ((15, 2), 20));
+        sh.forget_chat("c");
+        assert!(!sh.received.contains_key("c"));
+    }
+
     /// A chat left while it was being fetched does not come back; added again meanwhile, it comes with
     /// its own fetch and the events held for that one.
     #[test]
@@ -573,6 +631,19 @@ mod tests {
         assert_eq!(sh.take_pending("c", first), None);
         assert_eq!(sh.take_pending("c", second), Some(vec![online]));
         assert_eq!(sh.take_pending("c", second), None);
+    }
+
+    /// A chat joined is not noted when the user has left it while joining: the answer is old.
+    #[test]
+    fn a_chat_left_while_joining_is_not_noted() {
+        let mut sh = Shared::default();
+        let chat = Chat::new(ChatId("0/0/c".into()), ChatKind::Group { public: true });
+        let asked = sh.departures("0/0/c");
+        sh.forget_chat("0/0/c");
+        assert!(!sh.note_joined(&chat, "c".into(), asked));
+        assert!(!sh.titles.contains_key("0/0/c"));
+        assert!(sh.note_joined(&chat, "c".into(), sh.departures("0/0/c")));
+        assert_eq!(sh.titles.get("0/0/c").map(String::as_str), Some("c"));
     }
 
     /// A late history page does not take the read marker back from a message that came meanwhile,

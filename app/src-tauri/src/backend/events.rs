@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use mostik_core::{CallNote, Chat, ChatKind, Message, User, UserId};
+use mostik_core::event::Alert;
+use mostik_core::{CallNote, Chat, ChatId, ChatKind, Message, User, UserId};
 use mostik_yandex::convert::{self, LiveEvent};
 use mostik_yandex::diag::shape;
 use mostik_yandex::xiva_client::Incoming;
@@ -17,9 +18,9 @@ use tauri::{AppHandle, Manager};
 use super::calls::{note_calls, note_calls_missed, note_meeting};
 use super::chats::chat_info_raw;
 use super::connection::{probing, reconnect_loop};
-use super::notify::{Gap, may_ring, notify};
+use super::notify::{Gap, may_ring, note_last, notify};
 use super::threads::{refresh_threads, reply_notifies_now};
-use super::{AppState, Live, Shared, emit_live, fill_profiles, live, note_files, service};
+use super::{AppState, Live, Shared, emit_live, fill_profiles, live, service};
 
 /// Socket events written to `probe-events.jsonl` per run.
 const MAX_DIAG_EVENTS: usize = 300;
@@ -78,11 +79,15 @@ pub(super) fn handle_incoming(
             if service::swallows(app, shared, &ev) {
                 return;
             }
+            // Its files may be saved and played: also of a user not named yet, and of a message that
+            // comes while the connection is made.
+            if let LiveEvent::Upsert { message, .. } = &ev {
+                let state = app.state::<AppState>();
+                super::files::note_pushed(&state, shared, generation, message);
+            }
             let forward = match (&ev, &me) {
                 (LiveEvent::Upsert { message, .. }, Some(me)) => {
-                    let state = app.state::<AppState>();
-                    note_files(&state, me, [message.as_ref()]);
-                    note_calls(&state, generation, me, [message.as_ref()], true);
+                    note_calls(&app.state::<AppState>(), generation, me, [message.as_ref()], true);
                     true
                 }
                 (LiveEvent::Meeting(meeting), Some(me)) => {
@@ -96,8 +101,14 @@ pub(super) fn handle_incoming(
             if let LiveEvent::ChatRemoved { chat_id } = &ev {
                 super::plugins::forget_chat(app, &chat_id.0);
             }
-            if let LiveEvent::Upsert { message, author, .. } = &ev {
-                super::plugins::note_message(app, shared, generation, message, author.as_ref());
+            if let LiveEvent::Upsert {
+                message,
+                author,
+                changed,
+                ..
+            } = &ev
+            {
+                super::plugins::note_message(app, shared, generation, message, author.as_ref(), *changed);
             } else if let LiveEvent::Deleted {
                 chat_id,
                 ts,
@@ -156,12 +167,15 @@ pub(super) fn handle_incoming(
                 learn_mentions(app, shared, message, mentioned);
             }
             if let LiveEvent::Upsert {
-                message, author, alert, ..
+                message,
+                author,
+                alert,
+                changed,
+                ..
             } = &ev
                 && !message.is_ringing()
-                && reply_notifies_now(app, shared, message, author.as_ref(), *alert)
             {
-                notify(app, shared, message, author.as_ref(), *alert);
+                notify_pushed(app, shared, message, author.as_ref(), *alert, *changed);
             }
             emit_live(app, connection, ev);
         }
@@ -171,16 +185,19 @@ pub(super) fn handle_incoming(
             super::plugins::note_closed(app);
             note_calls_missed(&app.state::<AppState>(), generation);
             // What this connection saw, for the next one to notify of what came meanwhile. The
-            // first drop counts: the connections of a storm that never got ready saw nothing.
+            // first drop of the session and account counts: the connections of a storm that never
+            // got ready saw nothing.
             if let Ok(sh) = shared.lock()
                 && sh.ready
                 && let Ok(mut gap) = app.state::<AppState>().gap.lock()
-                && gap.as_ref().is_none_or(|g| g.generation != generation)
+                && gap.as_ref().is_none_or(|g| !g.carries_to(generation, sh.me.as_ref()))
             {
                 *gap = Some(Gap {
                     generation,
+                    me: sh.me.clone(),
                     since: mostik_yandex::clock::now_mcs(),
                     last: sh.last.clone(),
+                    received: sh.received.clone(),
                     followed: sh.followed.clone(),
                     not_followed: sh.not_followed.clone(),
                 });
@@ -200,8 +217,10 @@ fn sync_shared(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, ev: &LiveEvent) 
     match ev {
         LiveEvent::Joined { chat_id } => {
             if sh.ready {
+                // Counted now: a removal in the moment before the fetch makes its answer old.
+                let departures = sh.departures(&chat_id.0);
                 let (app, shared, chat) = (app.clone(), shared.clone(), chat_id.0.clone());
-                tauri::async_runtime::spawn(async move { join_later(app, shared, chat).await });
+                tauri::async_runtime::spawn(async move { join_later(app, shared, chat, departures).await });
             }
             false
         }
@@ -294,16 +313,19 @@ fn newer_reactions(
 
 /// A `StateSync` says the user is in a new chat. When the user created or joined it here, the
 /// command that did it records the chat a moment later: only a chat still unknown is fetched.
-async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String) {
+/// Not one the user has left since the push, `departures` times by then.
+async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String, departures: u64) {
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let departures = {
+    {
         let Ok(mut sh) = shared.lock() else { return };
-        if sh.titles.contains_key(&chat_id) || sh.pending.contains_key(&chat_id) {
+        if sh.titles.contains_key(&chat_id)
+            || sh.pending.contains_key(&chat_id)
+            || sh.departures(&chat_id) != departures
+        {
             return;
         }
         sh.pending.insert(chat_id.clone(), vec![]);
-        sh.departures(&chat_id)
-    };
+    }
     add_chat(app, shared, chat_id, departures).await;
 }
 
@@ -312,18 +334,22 @@ async fn join_later(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: Stri
 /// Not if the user has left it meanwhile: `departures` is how many times they had by the start.
 async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String, departures: u64) {
     let state = app.state::<AppState>();
+    // Of the session asked in: an answer that comes after it ended is not remembered.
+    let generation = state.session.current();
     let mut fetched = None;
+    let mut me = None;
     // Right after a (re)connection the new `Live` may not be stored yet.
     for _ in 0..10 {
         match live(&state).await {
             Ok(live) if Arc::ptr_eq(&live.shared, &shared) => {
                 fetched = fetch_chat(&live, &chat_id).await;
+                me = Some(live.me.clone());
                 break;
             }
             _ => tokio::time::sleep(Duration::from_millis(500)).await,
         }
     }
-    if let Some((chat, _)) = &fetched
+    if let Some((chat, ..)) = &fetched
         && service::is_service_chat(chat)
     {
         // Only a service chat the user made or the organization's alias leads to: a look-alike
@@ -347,11 +373,20 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
     }
     let held = {
         let Ok(mut sh) = shared.lock() else { return };
-        let Some(held) = sh.take_pending(&chat_id, departures) else {
+        let told = fetched.as_mut().and_then(|(.., told)| told.take());
+        let current = || in_place(&state, &shared);
+        let Some(held) = take_fetched(
+            &state,
+            &mut sh,
+            (generation, me.as_ref()),
+            (&chat_id, departures),
+            told,
+            current,
+        ) else {
             return;
         };
         match fetched {
-            Some((chat, users)) => {
+            Some((chat, users, _)) => {
                 let peer_name = match &chat.kind {
                     ChatKind::Direct { peer } => users
                         .iter()
@@ -385,14 +420,33 @@ async fn add_chat(app: AppHandle, shared: Arc<StdMutex<Shared>>, chat_id: String
             author,
             mentioned,
             alert,
+            changed,
             ..
         } = &ev
         {
             learn_mentions(&app, &shared, message, mentioned);
-            if reply_notifies_now(&app, &shared, message, author.as_ref(), *alert) {
-                notify(&app, &shared, message, author.as_ref(), *alert);
-            }
+            notify_pushed(&app, &shared, message, author.as_ref(), *alert, *changed);
         }
+    }
+}
+
+/// A pushed message may notify. A change of one sent before (`changed`: edited, marked important
+/// or not) is no new message: it notifies no one and subscribes no one to a thread, but it tells
+/// how far its chat goes, as a new one does.
+fn notify_pushed(
+    app: &AppHandle,
+    shared: &Arc<StdMutex<Shared>>,
+    m: &Message,
+    author: Option<&User>,
+    alert: Alert,
+    changed: bool,
+) {
+    if changed {
+        if let Ok(mut sh) = shared.lock() {
+            note_last(&mut sh, m);
+        }
+    } else if reply_notifies_now(app, shared, m, author, alert) {
+        notify(app, shared, m, author, alert);
     }
 }
 
@@ -446,32 +500,126 @@ fn learn_mentions(app: &AppHandle, shared: &Arc<StdMutex<Shared>>, m: &Message, 
     });
 }
 
-async fn fetch_chat(live: &Live, chat_id: &str) -> Option<(Chat, Vec<User>)> {
+/// A chat not in the list yet, with the profile of a direct chat's peer the app does not know,
+/// and whether Telemost told the group is open (see [`take_fetched`]).
+type Fetched = (Chat, Vec<User>, Option<(ChatId, bool)>);
+
+async fn fetch_chat(live: &Live, chat_id: &str) -> Option<Fetched> {
     let info = chat_info_raw(live, chat_id)
         .await
         .map_err(|e| eprintln!("new chat {chat_id}: {e}"))
         .ok()?;
     let chat = convert::chat_from_info(&info, Some(&live.me))?;
-    let mut users = vec![];
-    if let ChatKind::Direct { peer } = &chat.kind {
-        let known = live.shared.lock().is_ok_and(|sh| sh.names.contains_key(&peer.0));
-        if !known {
-            let mut peer = vec![stand_in(peer.clone())];
-            fill_profiles(&live.web, &mut peer).await;
-            for u in &mut peer {
-                if !u.has_name() {
-                    u.display_name = mostik_core::UNKNOWN_USER.into();
-                }
-            }
-            users.extend(peer);
+    let told = match (&chat.kind, convert::info_public(&info)) {
+        (ChatKind::Group { .. }, Some(open)) => Some((chat.id.clone(), open)),
+        _ => None,
+    };
+    let users = peer_of(live, &chat).await;
+    Some((chat, users, told))
+}
+
+/// The peer of direct chat `chat`, if the app does not know them yet: from the directory.
+pub(super) async fn peer_of(live: &Live, chat: &Chat) -> Vec<User> {
+    let ChatKind::Direct { peer } = &chat.kind else {
+        return vec![];
+    };
+    if live.shared.lock().is_ok_and(|sh| sh.names.contains_key(&peer.0)) {
+        return vec![];
+    }
+    let mut peer = vec![stand_in(peer.clone())];
+    fill_profiles(&live.web, &mut peer).await;
+    for u in &mut peer {
+        if !u.has_name() {
+            u.display_name = mostik_core::UNKNOWN_USER.into();
         }
     }
-    Some((chat, users))
+    peer
+}
+
+/// Chat `chat_id` is fetched by a fetch begun after `departures` departures, in session
+/// `generation` over a connection `sh` of account `me`: the events held for it, if it is still
+/// waited for (see [`Shared::take_pending`]). Only then, and only while that connection is the
+/// `current` one, is whether Telemost `told` it is open remembered for the chat lists of later
+/// connections, which may not tell it: a fetch from before the user left the chat, or from before
+/// a reconnection, may bring what is no longer so.
+fn take_fetched(
+    state: &AppState,
+    sh: &mut Shared,
+    (generation, me): (u64, Option<&UserId>),
+    (chat_id, departures): (&str, u64),
+    told: Option<(ChatId, bool)>,
+    current: impl FnOnce() -> bool,
+) -> Option<Vec<LiveEvent>> {
+    let held = sh.take_pending(chat_id, departures)?;
+    if let Some(me) = me
+        && current()
+    {
+        super::chats::remember_visibility(state, generation, me, told);
+    }
+    Some(held)
+}
+
+/// Whether `shared` is of the connection in place. Not when it is being replaced right now, so
+/// that the caller may hold the lock of `shared` meanwhile.
+fn in_place(state: &AppState, shared: &Arc<StdMutex<Shared>>) -> bool {
+    state
+        .live
+        .try_lock()
+        .is_ok_and(|live| live.as_ref().is_some_and(|l| Arc::ptr_eq(&l.shared, shared)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a new chat is open is remembered only from the fetch still waited for, over the
+    /// connection in place: one from before the user left the chat, or over a connection
+    /// replaced since, which may have been made closed meanwhile, changes nothing.
+    #[test]
+    fn a_fetch_from_before_the_user_left_does_not_tell_whether_the_chat_is_open() {
+        let state = AppState::default();
+        let me = UserId("me".into());
+        let generation = state.session.current();
+        super::super::chats::begin_visibility(&state, generation, &me);
+        let a = || ChatId("0/0/a".into());
+        let mut sh = Shared::default();
+        sh.pending.insert(a().0, vec![]);
+        let first = sh.departures(&a().0);
+        // Left and added again after the chat was made closed: fetched anew.
+        sh.forget_chat(&a().0);
+        sh.pending.insert(a().0, vec![]);
+        let second = sh.departures(&a().0);
+        let fetched = |sh: &mut Shared, departures, open, current| {
+            take_fetched(
+                &state,
+                sh,
+                (generation, Some(&me)),
+                (&a().0, departures),
+                Some((a(), open)),
+                || current,
+            )
+            .is_some()
+        };
+        assert!(fetched(&mut sh, second, false, true));
+        assert!(!fetched(&mut sh, first, true, true));
+        assert_eq!(
+            super::super::chats::known_visibility(&state, generation, &me, &a()),
+            Some(false)
+        );
+        // Asked over a connection that dropped before the answer came; the chat was made closed
+        // meanwhile and the new connection told so. The old one's events still come out (its UI
+        // drops them), what it was told is not remembered.
+        let mut old = Shared::default();
+        old.pending.insert(a().0, vec![]);
+        let departures = old.departures(&a().0);
+        assert!(fetched(&mut old, departures, true, false));
+        assert_eq!(
+            super::super::chats::known_visibility(&state, generation, &me, &a()),
+            Some(false)
+        );
+        // Without a connection in place no connection is the one in place.
+        assert!(!in_place(&state, &Arc::new(StdMutex::new(Shared::default()))));
+    }
 
     /// A late push with the reactions of an older version is skipped; the same one again, a
     /// newer one and one of another message are not.

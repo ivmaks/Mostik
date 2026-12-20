@@ -65,7 +65,74 @@ struct Item {
     key: String,
     glyph: Glyph,
     name: String,
+    /// What the search finds it by first: its `:code`s, or the name of a custom emoji.
+    codes: Vec<String>,
+    /// What else it is found by, after the codes: see [`words`].
+    names: Vec<String>,
     section: usize,
+}
+
+/// What the search finds an emoji by: all its `:code`s, as the composer's suggestions (or its
+/// Unicode name if it has none), then its Unicode name and the name of the Telemost reaction drawn with it, so that 👍 is found by `+1`,
+/// `thumbsup`, "thumbs up" and "like". Lower case, `_` as a space.
+fn words(glyph: &str) -> (Vec<String>, Vec<String>) {
+    let emoji = emojis::get(glyph);
+    let mut codes: Vec<String> = emoji
+        .into_iter()
+        .flat_map(emojis::Emoji::shortcodes)
+        .map(normalized)
+        .collect();
+    let mut name = emoji.map(emojis::Emoji::name);
+    // With no code, as 🫌, its name is what it is called: found as early as a code.
+    if codes.is_empty() {
+        codes.extend(name.take().map(normalized));
+    }
+    let reactions = reactions::all().filter(|(_, _, g)| *g == glyph).map(|(_, n, _)| n);
+    let mut names: Vec<String> = name.into_iter().chain(reactions).map(normalized).collect();
+    names.sort_unstable();
+    names.dedup();
+    (codes, names)
+}
+
+fn normalized(s: &str) -> String {
+    s.to_lowercase().replace('_', " ")
+}
+
+/// The search box as the search takes it: spaces around it dropped before `_` turns into a space,
+/// so that `_fl` looks for codes with `_fl` inside, as the composer's suggestions do.
+fn query_of(typed: &str) -> String {
+    normalized(typed.trim())
+}
+
+/// How many standard emoji a search shows at most; custom ones it shows all.
+const FOUND_MAX: usize = 300;
+
+/// Emoji found by `query` (see [`query_of`]): by a code or the name of a custom emoji before by
+/// another name, each by the start of a word before by its middle, as the composer's suggestions.
+fn found_by(all: &[Item], query: &str) -> Vec<Item> {
+    let tier = |words: &[String]| {
+        if words.iter().any(|w| w.starts_with(query)) {
+            Some(0)
+        } else {
+            words.iter().any(|w| w.contains(query)).then_some(1)
+        }
+    };
+    let mut found: Vec<(u8, &Item)> = all
+        .iter()
+        .filter_map(|i| tier(&i.codes).or_else(|| tier(&i.names).map(|t| t + 2)).map(|t| (t, i)))
+        .collect();
+    found.sort_by_key(|(t, _)| *t);
+    let mut standard = 0;
+    found
+        .into_iter()
+        .filter(|(_, i)| {
+            matches!(i.glyph, Glyph::Image(_)) || {
+                standard += 1;
+                standard <= FOUND_MAX
+            }
+        })
+        .map(|(_, i)| i.clone())
+        .collect()
 }
 
 /// Section tab icon. The sections are the same as in Slack.
@@ -82,19 +149,29 @@ fn custom_section(source: Source) -> usize {
 fn items(source: Source, custom: Option<&EmojiSet>) -> Vec<Item> {
     let mut items: Vec<Item> = match source {
         Source::Text => emojis::iter()
-            .map(|e| Item {
-                key: e.as_str().to_owned(),
-                glyph: Glyph::Char(e.as_str()),
-                name: e.shortcode().map_or_else(|| e.name().replace(' ', "_"), str::to_owned),
-                section: e.group() as usize,
+            .map(|e| {
+                let (codes, names) = words(e.as_str());
+                Item {
+                    key: e.as_str().to_owned(),
+                    glyph: Glyph::Char(e.as_str()),
+                    name: e.shortcode().map_or_else(|| e.name().replace(' ', "_"), str::to_owned),
+                    codes,
+                    names,
+                    section: e.group() as usize,
+                }
             })
             .collect(),
         Source::Reactions => reactions::all()
-            .map(|(kind, name, glyph)| Item {
-                key: kind.to_string(),
-                glyph: Glyph::Char(glyph),
-                name: name.to_lowercase(),
-                section: 0,
+            .map(|(kind, name, glyph)| {
+                let (codes, names) = words(glyph);
+                Item {
+                    key: kind.to_string(),
+                    glyph: Glyph::Char(glyph),
+                    name: name.to_lowercase(),
+                    codes,
+                    names,
+                    section: 0,
+                }
             })
             .collect(),
     };
@@ -106,6 +183,8 @@ fn items(source: Source, custom: Option<&EmojiSet>) -> Vec<Item> {
             },
             glyph: Glyph::Image(e.clone()),
             name: e.name.clone(),
+            codes: vec![normalized(&e.name)],
+            names: vec![],
             section: custom_section(source),
         });
     }
@@ -288,10 +367,9 @@ pub fn EmojiPicker(
     };
 
     let grid = move || {
-        let q = query.get().trim().to_lowercase();
+        let q = query_of(&query.get());
         if !q.is_empty() {
-            let found: Vec<Item> =
-                all.with_value(|all| all.iter().filter(|i| i.name.contains(&q)).take(300).cloned().collect());
+            let found = all.with_value(|all| found_by(all, &q));
             return if found.is_empty() {
                 view! { <div class="ep-empty">{tr().no_emoji_found}</div> }.into_any()
             } else {
@@ -384,6 +462,107 @@ mod tests {
         // There already: it stays.
         assert_eq!(section_top(300, 29.0, 29.0), 300);
         assert_eq!(section_top(7084, -7055.0, 29.0), 0);
+    }
+
+    /// What the picker shows for `typed` in its search box.
+    fn found(source: Source, custom: Option<&EmojiSet>, typed: &str) -> Vec<Item> {
+        found_by(&items(source, custom), &query_of(typed))
+    }
+
+    fn finds(source: Source, typed: &str, glyph: &str) -> bool {
+        found(source, None, typed)
+            .iter()
+            .any(|i| matches!(i.glyph, Glyph::Char(g) if g == glyph))
+    }
+
+    fn team_flag() -> EmojiSet {
+        EmojiSet {
+            chat_id: mostik_core::model::ChatId("service".into()),
+            organizations: vec![],
+            emoji: vec![ce::CustomEmoji {
+                name: "team_flag".into(),
+                kind: 1,
+                file_id: String::new(),
+                owner: mostik_core::model::UserId("me".into()),
+                ts: 1,
+            }],
+            taken: vec![],
+        }
+    }
+
+    #[test]
+    fn search_knows_all_names_of_an_emoji() {
+        for q in [
+            "+1",
+            "thumbsup",
+            "thumbs",
+            "like",
+            "thumbs up",
+            "THUMBS_UP",
+            " thumbsup ",
+        ] {
+            assert!(finds(Source::Text, q, "👍"), "{q}");
+        }
+        // Every `:code` the composer suggests, not just the first one of an emoji.
+        let all = items(Source::Text, None);
+        for e in emojis::iter().filter(|e| e.shortcodes().count() > 1) {
+            for code in e.shortcodes() {
+                let found = found_by(&all, &query_of(code));
+                assert!(found.iter().any(|i| i.key == e.as_str()), "{code}");
+            }
+        }
+        // Reactions: by their Telemost name and by the `:code`s of their emoji.
+        for q in ["like", "thumbsup", "+1"] {
+            assert!(finds(Source::Reactions, q, "👍"), "{q}");
+        }
+        assert!(finds(Source::Reactions, "heart", "❤️"));
+        assert!(found(Source::Text, None, "zzzzqq").is_empty());
+        assert!(found(Source::Reactions, None, "zzzzqq").is_empty());
+    }
+
+    #[test]
+    fn search_keeps_an_underscore_at_either_end() {
+        // `_fl` is inside :checkered_flag:, :triangular_flag_on_post: and :crossed_flags:, as in the
+        // composer's suggestions, not just "fl" anywhere.
+        for g in ["🏁", "🚩", "🎌"] {
+            assert!(finds(Source::Text, "_fl", g), "{g}");
+            assert!(finds(Source::Text, " _fl ", g), "{g}");
+        }
+        assert!(!finds(Source::Text, "_fl", "🇫🇷"));
+        // `a_` ends a word, as in :panda_face:, and is not just any "a", as in :apple:.
+        assert!(finds(Source::Text, "a_", "🐼"));
+        assert!(!finds(Source::Text, "a_", "🍎"));
+    }
+
+    #[test]
+    fn search_puts_codes_and_custom_emoji_first() {
+        let set = team_flag();
+        for q in ["fl", "a"] {
+            let found = found(Source::Text, Some(&set), q);
+            // A custom emoji is never cut off by the limit of the standard ones.
+            assert!(found.iter().any(|i| i.name == "team_flag"), "{q}");
+            // Found by a code or a custom name, then by another name only.
+            let q = query_of(q);
+            let by_code: Vec<bool> = found.iter().map(|i| i.codes.iter().any(|w| w.contains(&q))).collect();
+            assert!(by_code.windows(2).all(|w| w[0] >= w[1]), "{q}");
+        }
+        // The standard ones are cut at the limit, the only custom one is not.
+        assert_eq!(found(Source::Text, Some(&set), "a").len(), FOUND_MAX + 1);
+        // With no code, the name is what an emoji is found by first: not cut off by the limit.
+        for g in ["🫌", "🪾"] {
+            assert!(finds(Source::Text, "fl", g), "{g}");
+        }
+        let found = found(Source::Reactions, Some(&set), "fl");
+        assert!(found.iter().any(|i| i.name == "team_flag"));
+    }
+
+    #[test]
+    fn search_puts_a_word_start_first() {
+        // Both by a code: :ear: starts with "ear", :heart_eyes: only has it inside, though its 😍
+        // comes earlier in the list.
+        let found = found(Source::Text, None, "ear");
+        let at = |g: &str| found.iter().position(|i| i.key == g);
+        assert!(at("👂").is_some() && at("😍").is_some() && at("👂") < at("😍"));
     }
 
     #[test]

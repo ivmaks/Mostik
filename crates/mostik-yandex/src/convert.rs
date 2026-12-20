@@ -3,7 +3,7 @@
 //! Parsing tolerates missing fields: the protocol is undocumented.
 //! The `ChatId` patterns were confirmed on a live session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mostik_core::*;
 use serde_json::{Value, json};
@@ -45,21 +45,9 @@ pub fn thread_chat_id(chat_id: &str, ts: Timestamp) -> Option<String> {
 
 /// Inverse of [`thread_chat_id`]: `(parent chat, time of the parent message)`.
 fn thread_parent(thread_id: &str) -> Option<(String, Timestamp)> {
-    let (chat, ts) = if let Some(rest) = thread_id.strip_prefix("100/") {
-        let (ns, tail) = rest.split_once('/')?;
-        let (uuid, ts) = tail.rsplit_once('_')?;
-        (format!("0/{ns}/{uuid}"), ts)
-    } else {
-        let (chat, ts) = thread_id.strip_prefix("110/0/")?.rsplit_once('_')?;
-        let chat = ChatId(chat.to_owned());
-        if !chat.is_personal() {
-            return None;
-        }
-        (chat.0, ts)
-    };
+    let (chat, ts) = ChatId(thread_id.to_owned()).thread_of()?;
     // A time the UI could not hold exactly is not a time.
-    let ts = ts.parse().ok().filter(|ts| *ts <= MAX_SAFE_INTEGER)?;
-    Some((chat, ts))
+    (ts <= MAX_SAFE_INTEGER).then_some((chat.0, ts))
 }
 
 /// Chat kind by its ID: `<guid>_<guid>` is direct, `1/…` is a channel, everything else is a group.
@@ -263,6 +251,26 @@ fn attachment(kind: AttachmentKind, v: &Value) -> Option<Attachment> {
         size: n(info, &["Size"]).unwrap_or(0),
         width: count32(n(v, &["Width"]).unwrap_or(0)),
         height: count32(n(v, &["Height"]).unwrap_or(0)),
+        video: (kind == AttachmentKind::File).then(|| video_hint(v)).flatten(),
+    })
+}
+
+/// The longest video the hint of a file may say: a day.
+const MAX_VIDEO_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// `MiscFile.PreviewHint.VideoPreview` of a file, as the web client reads it: the size of the
+/// picture and the length. Its `BlurHash` (a ThumbHash in fact) is not used.
+fn video_hint(file: &Value) -> Option<VideoHint> {
+    // Only a hint that is one: `null` or anything else does not make a file a video.
+    let hint = file.pointer("/PreviewHint/VideoPreview").filter(|h| h.is_object())?;
+    Some(VideoHint {
+        width: count32(n(hint, &["Width"]).unwrap_or(0)),
+        height: count32(n(hint, &["Height"]).unwrap_or(0)),
+        // A 64-bit number may come as a string, as protobuf JSON writes one.
+        duration_ms: n(hint, &["DurationMs"])
+            .or_else(|| s(hint, &["DurationMs"])?.parse().ok())
+            .unwrap_or(0)
+            .min(MAX_VIDEO_MS),
     })
 }
 
@@ -350,6 +358,18 @@ const MAX_LEVELS: usize = 1200;
 fn waveform(text: &str) -> Vec<u8> {
     let bytes = base64(text).unwrap_or_else(|| text.chars().map(|c| u8::try_from(c).unwrap_or(u8::MAX)).collect());
     bytes.iter().flat_map(|b| [b >> 4, b & 0x0F]).take(MAX_LEVELS).collect()
+}
+
+/// Whether the text of a message was edited, by its `ServerMessageInfo`. As in the web client,
+/// by `Version`, which an edit raises: marking a message important or not sets
+/// `LastEditTimestamp` but leaves `Version` at 1. Without `Version`, by the time of the change.
+fn edited(info: &Value) -> bool {
+    n(info, &["Version"]).map_or_else(|| info.get("LastEditTimestamp").is_some(), |v| v > 1)
+}
+
+/// Whether a message was changed after it was sent: edited, marked important or not.
+fn changed(info: &Value) -> bool {
+    edited(info) || info.get("LastEditTimestamp").is_some()
 }
 
 /// Feed text of a `Plain`. For images and files it is the caption (may be empty).
@@ -459,7 +479,7 @@ fn parse_server_message(sm: &Value, chat_hint: Option<&str>, me: Option<&UserId>
                 .is_some_and(|users| users.iter().any(|u| s(u, &["Guid"]) == Some(me.0.as_str())))
         }),
         thread_parent: parent,
-        edited: info.get("LastEditTimestamp").is_some(),
+        edited: edited(info),
         important: plain.get("IsImportant").and_then(Value::as_bool).unwrap_or(false),
         reactions: reactions(sm, me),
         thread,
@@ -711,6 +731,9 @@ pub struct HistoryData {
     /// How the senders of these messages wanted the members told of them, by `(chat, time)`; only
     /// the ones other than [`Alert::Default`].
     pub alerts: BTreeMap<(String, Timestamp), Alert>,
+    /// The groups whose `ChatInfo` does not say whether they are open (`IsPublic`): taken for
+    /// closed, they are asked about with `get_chats_info`.
+    pub visibility_unknown: BTreeSet<ChatId>,
 }
 
 /// The times of the records of a `history` page. Deleted messages and service records count
@@ -809,7 +832,11 @@ pub fn from_history(v: &Value, me: Option<&UserId>) -> HistoryData {
         let unread = n(chat, &["LastSeqNo"])
             .unwrap_or(0)
             .saturating_sub(n(chat, &["LastSeenByMeSeqNo"]).unwrap_or(0));
-        let kind = chat_kind(id, me, info.get("IsPublic").and_then(Value::as_bool).unwrap_or(false));
+        let public = info.get("IsPublic").and_then(Value::as_bool);
+        let kind = chat_kind(id, me, public.unwrap_or(false));
+        if public.is_none() && matches!(kind, ChatKind::Group { .. }) && !chat_id.is_meeting() {
+            out.visibility_unknown.insert(chat_id.clone());
+        }
         let personal_mentions = mention_times(chat);
         out.chats.push(Chat {
             name: s(info, &["Name"]).unwrap_or_default().to_owned(),
@@ -864,6 +891,39 @@ pub fn info_role(info: &Value) -> Option<MyRole> {
     info.get("chat_member")
         .and_then(chat_member_role)
         .or_else(|| named_role(info, "role_version"))
+}
+
+/// Whether the user has the right Telemost names `name` in a chat that came over HTTP, as the web
+/// client reads it: such as `join`, which [`mostik_core::Right`] has no bit for. The rights of the
+/// chat's `chat_member` when there is one (none without its `rights`), else its own `rights`.
+pub fn info_has_right(info: &Value, name: &str) -> bool {
+    let rights = match info_member(info) {
+        Some(member) => member.get("rights"),
+        None => info.get("rights"),
+    };
+    rights
+        .and_then(Value::as_array)
+        .is_some_and(|rights| rights.iter().any(|r| r == name))
+}
+
+/// The `chat_member` of a chat that came over HTTP: the user's relation to it, which the web client
+/// reads before the chat's own `rights` and `role`.
+pub fn info_member(info: &Value) -> Option<&Value> {
+    info.get("chat_member").filter(|m| m.is_object())
+}
+
+/// Whether the user is in a group or channel that came over HTTP, by their role as the web client
+/// reads it: that of its `chat_member`, else its own `role`. A subscriber (of a channel), member,
+/// admin or owner is in it; one gone, or without a role, is not.
+pub fn info_in_chat(info: &Value) -> bool {
+    let role = match info_member(info) {
+        Some(member) => member.get("role"),
+        None => info.get("role"),
+    };
+    matches!(
+        role.and_then(Value::as_str),
+        Some("subscriber" | "member" | "admin" | "owner")
+    )
 }
 
 /// A role with its rights by name, its version under `version`.
@@ -999,6 +1059,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
             status,
             status_unknown: false,
             heartbeat_unknown: false,
+            status_at: n(sm, &["ServerMessageInfo", "Timestamp"]),
         }));
     }
     if let Some(r) = cm.get("Reaction") {
@@ -1050,9 +1111,11 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
             ts,
         });
     }
+    let changed = changed(&sm["ServerMessageInfo"]);
     match parse_server_message(sm, None, me) {
         Parsed::Message(message) => Some(LiveEvent::Upsert {
-            payload_id: if me == Some(&message.author) && !message.edited {
+            changed,
+            payload_id: if me == Some(&message.author) && !changed {
                 s(cm, &["Plain", "PayloadId"]).map(str::to_owned)
             } else {
                 None
@@ -1078,7 +1141,7 @@ pub fn from_push(body: &Value, me: Option<&UserId>) -> Option<LiveEvent> {
 /// A `StateSync` push: `Data` is base64 JSON `{"type": …, "data": {…}}`, a change of the
 /// user's chats, synced settings or calls. Types seen: `you_added`, `you_removed`,
 /// `chat_info_changed`, `members_changed_v2`, `user_bucket`, `meeting_updated`, `roles_changed`,
-/// `you_added_to_thread`, `you_removed_from_thread`.
+/// `you_added_to_thread`, `you_removed_from_thread`, `scheduled_messages_list_changed`.
 fn state_sync(sync: &Value) -> Option<LiveEvent> {
     let data: Value = serde_json::from_slice(&base64(s(sync, &["Data"])?)?).ok()?;
     let d = &data["data"];
@@ -1121,6 +1184,9 @@ fn state_sync(sync: &Value) -> Option<LiveEvent> {
                 parent,
             })
         }
+        // `{chat_id}`, as the web client reads it: a scheduled message was added, changed, sent or
+        // deleted, here or on another device.
+        crate::scheduled::LIST_CHANGED => Some(LiveEvent::ScheduledChanged { chat_id: chat_id()? }),
         "members_changed_v2" => Some(LiveEvent::ChatChanged {
             chat_id: chat_id()?,
             name: None,
@@ -1227,11 +1293,7 @@ fn chat_mutings(value: &Value) -> Vec<(ChatId, NotifyLevel)> {
 /// channel just created or one the user was added to, look private.
 pub fn chat_from_info(info: &Value, me: Option<&UserId>) -> Option<Chat> {
     let id = s(info, &["chat_id"])?;
-    let public = ["public", "is_public"]
-        .into_iter()
-        .find_map(|key| info.get(key).and_then(Value::as_bool))
-        .unwrap_or(false);
-    let kind = chat_kind(id, me, public);
+    let kind = chat_kind(id, me, info_public(info).unwrap_or(false));
     // Like the history, direct chats belong to no organization: they show in all of them.
     let organizations = match kind {
         ChatKind::Direct { .. } | ChatKind::Notes => vec![],
@@ -1251,6 +1313,38 @@ pub fn chat_from_info(info: &Value, me: Option<&UserId>) -> Option<Chat> {
         role: info_role(info),
         ..Chat::new(ChatId(id.to_owned()), kind)
     })
+}
+
+/// Whether a `get_chats_info` item is an open chat (a channel too, which [`ChatKind::Broadcast`]
+/// does not say), if it tells: by `public`, or `is_public` of older answers; without either, as
+/// the web client reads it, a chat with an invite hash is open. `None` when it does not tell.
+pub fn info_public(info: &Value) -> Option<bool> {
+    ["public", "is_public"]
+        .into_iter()
+        .find_map(|key| info.get(key).and_then(Value::as_bool))
+        .or_else(|| {
+            info.get("invite_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| !h.is_empty())
+                .then_some(true)
+        })
+}
+
+/// Whether the groups `asked` are open, by a `get_chats_info` answer (`{data: {chats: [...]}}`): only
+/// those it tells of. The history may leave `IsPublic` out of the `ChatInfo` of an open channel
+/// (seen 2026-12-16 on one made open after it was created), and it would show with a lock.
+pub fn visibility(answer: &Value, asked: &BTreeSet<ChatId>) -> Vec<(ChatId, bool)> {
+    answer
+        .pointer("/data/chats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|info| {
+            let id = ChatId(s(info, &["chat_id"])?.to_owned());
+            let open = info_public(info)?;
+            asked.contains(&id).then_some((id, open))
+        })
+        .collect()
 }
 
 /// Builds the UI snapshot: "Channels", "Direct messages" and "Meeting chats" sections.
@@ -1373,6 +1467,7 @@ pub fn statuses_from_subscribe(v: &Value) -> Vec<PresenceInfo> {
                 status,
                 status_unknown: false,
                 heartbeat_unknown: false,
+                status_at: n(m, &["ServerMessageInfo", "Timestamp"]),
             })
         })
         .collect()
@@ -1881,6 +1976,46 @@ mod tests {
         assert_eq!(role(json!({"chat_member": null})), None);
     }
 
+    /// A right without a bit, such as `join`, is read from the same place as the role: the
+    /// `chat_member` first. A channel's publicity is in the answer, not in its kind.
+    #[test]
+    fn rights_and_publicity_from_chats_info() {
+        let joinable = json!({"chat_id": "1/0/x", "public": true, "rights": ["join", "read"]});
+        assert!(info_has_right(&joinable, "join") && info_public(&joinable) == Some(true));
+        let member = json!({"rights": ["join"], "chat_member": {"rights": ["read"], "version": 2}});
+        assert!(!info_has_right(&member, "join"));
+        // A member's rights are its own, none without them, as in the web client.
+        let no_rights = json!({"rights": ["join"], "chat_member": {"version": 2}});
+        assert!(!info_has_right(&no_rights, "join"));
+        let not_member = json!({"rights": ["join"], "chat_member": null});
+        assert!(info_has_right(&not_member, "join") && info_member(&not_member).is_none());
+        assert!(!info_has_right(&json!({}), "join"));
+        assert_eq!(info_public(&json!({"is_public": true})), Some(true));
+        assert_eq!(info_public(&json!({})), None);
+        // Without the flag, as the web client: an invite hash makes it public, the flag wins.
+        assert_eq!(info_public(&json!({"invite_hash": "h"})), Some(true));
+        assert_eq!(info_public(&json!({"invite_hash": "h", "public": false})), Some(false));
+        assert_eq!(info_public(&json!({"invite_hash": ""})), None);
+    }
+
+    /// The user is in a chat by their role, the `chat_member`'s first, as the web client reads it.
+    #[test]
+    fn membership_from_chats_info() {
+        for role in ["subscriber", "member", "admin", "owner"] {
+            assert!(info_in_chat(&json!({"role": role})), "{role}");
+            assert!(
+                info_in_chat(&json!({"role": "gone", "chat_member": {"role": role}})),
+                "{role}"
+            );
+        }
+        assert!(!info_in_chat(&json!({"chat_member": {"role": "gone", "rights": []}})));
+        assert!(!info_in_chat(
+            &json!({"role": "member", "chat_member": {"rights": ["read"]}})
+        ));
+        assert!(!info_in_chat(&json!({"rights": ["join", "read"]})));
+        assert!(info_in_chat(&json!({"role": "member", "chat_member": null})));
+    }
+
     #[test]
     fn chat_from_chats_info() {
         let me = UserId("aa".into());
@@ -1916,6 +2051,102 @@ mod tests {
             chat_from_info(&group_call, Some(&me)).unwrap().home_section(),
             "meetings"
         );
+    }
+
+    #[test]
+    fn edited_by_version_not_by_importance() {
+        let me = UserId("me".into());
+        let push = |info: Value| {
+            let m = json!({"ClientMessage": {"Plain": {"ChatId": "c", "Text": {"MessageText": "x"},
+                "IsImportant": true, "PayloadId": "p"}}, "ServerMessageInfo": info});
+            match from_push(&m, Some(&me)) {
+                Some(LiveEvent::Upsert {
+                    message,
+                    changed,
+                    payload_id,
+                    ..
+                }) => (message.edited, changed, payload_id.is_some()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let from = json!({"Guid": "me"});
+        // Sent: neither edited nor changed, the echo carries its payload id.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 1, "From": from})),
+            (false, false, true)
+        );
+        // Marked important (or not): Telemost sets the time of the change, the version stays.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 1, "LastEditTimestamp": 9, "From": from})),
+            (false, true, false)
+        );
+        // The text edited.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 2, "LastEditTimestamp": 9, "From": from})),
+            (true, true, false)
+        );
+        assert_eq!(
+            push(json!({"Timestamp": 7, "Version": 2, "From": from})),
+            (true, true, false)
+        );
+        // Without a version, by the time of the change.
+        assert_eq!(
+            push(json!({"Timestamp": 7, "LastEditTimestamp": 9, "From": from})),
+            (true, true, false)
+        );
+        // The same in the history.
+        let history = json!({"Chats": [{"ChatId": "0/0/c", "ChatInfo": {"Name": "c"}, "Messages": [
+            {"ServerMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/c", "Text": {"MessageText": "a"}, "IsImportant": true}},
+                "ServerMessageInfo": {"Timestamp": 5, "Version": 1, "LastEditTimestamp": 6, "From": {"Guid": "u1"}}}},
+            {"ServerMessage": {"ClientMessage": {"Plain": {"ChatId": "0/0/c", "Text": {"MessageText": "b"}}},
+                "ServerMessageInfo": {"Timestamp": 7, "Version": 3, "LastEditTimestamp": 8, "From": {"Guid": "u1"}}}}]}]});
+        let data = from_history(&history, Some(&me));
+        let edited: Vec<(Timestamp, bool)> = data.messages.iter().map(|m| (m.ts, m.edited)).collect();
+        assert_eq!(edited, vec![(5, false), (7, true)]);
+    }
+
+    #[test]
+    fn visibility_of_groups_from_chats_info() {
+        let me = UserId("aa".into());
+        // An open channel without `IsPublic` in the history (as Telemost sent it 2026-12-16).
+        let history = json!({"Chats": [
+            {"ChatId": "0/0/open", "ChatInfo": {"Name": "open", "MemberCount": 15}},
+            {"ChatId": "0/0/closed", "ChatInfo": {"Name": "closed"}},
+            {"ChatId": "0/0/listed", "ChatInfo": {"Name": "listed", "IsPublic": true}},
+            {"ChatId": "0/0/shut", "ChatInfo": {"Name": "shut", "IsPublic": false}},
+            {"ChatId": "0/22/meet", "ChatInfo": {"Name": "meet"}},
+            {"ChatId": "0/58/call", "ChatInfo": {"Name": "call"}},
+            {"ChatId": "1/0/news", "ChatInfo": {"Name": "news"}},
+            {"ChatId": "bb_aa", "ChatInfo": {}}]});
+        let data = from_history(&history, Some(&me));
+        let ids = |list: &[&str]| list.iter().map(|id| ChatId((*id).into())).collect::<Vec<_>>();
+        // Only the groups the list does not tell of; not meetings, channels or direct chats.
+        assert_eq!(
+            data.visibility_unknown,
+            ids(&["0/0/open", "0/0/closed"]).into_iter().collect()
+        );
+        let kind = |id: &str| data.chats.iter().find(|c| c.id.0 == id).unwrap().kind.clone();
+        assert_eq!(kind("0/0/listed"), ChatKind::Group { public: true });
+        assert_eq!(kind("0/0/shut"), ChatKind::Group { public: false });
+        assert_eq!(kind("0/0/open"), ChatKind::Group { public: false });
+
+        let asked = ids(&["0/0/open", "0/0/closed", "0/0/gone"]).into_iter().collect();
+        let told = |answer: Value| visibility(&answer, &asked);
+        let answer = json!({"status": "ok", "data": {"chats": [
+            {"chat_id": "0/0/open", "public": true},
+            {"chat_id": "0/0/closed", "public": false},
+            // Not asked about: left alone.
+            {"chat_id": "0/22/meet", "public": true},
+            {"chat_id": "0/0/listed", "public": false}]}});
+        assert_eq!(
+            told(answer),
+            vec![(ChatId("0/0/open".into()), true), (ChatId("0/0/closed".into()), false)]
+        );
+        // An answer that says nothing of visibility, has no chats or only some, tells only what it says.
+        let partial = json!({"data": {"chats": [{"chat_id": "0/0/open", "name": "open"},
+            {"chat_id": "0/0/closed", "is_public": true}]}});
+        assert_eq!(told(partial), vec![(ChatId("0/0/closed".into()), true)]);
+        assert!(told(json!({"data": {"chats": []}})).is_empty());
     }
 
     #[test]
@@ -2586,6 +2817,43 @@ mod tests {
         }
     }
 
+    /// The hint of a video file, as the web client sends it, comes with the file; an image or a
+    /// file without one has none.
+    #[test]
+    fn a_video_file_keeps_its_hint() {
+        let message = |file: Value| {
+            let v = json!({"ClientMessage": {"Plain": {"ChatId": "c", "MiscFile": file}},
+                "ServerMessageInfo": {"Timestamp": 1, "From": {"Guid": "u"}}});
+            match from_push(&v, None) {
+                Some(LiveEvent::Upsert { message, .. }) => message.attachments.into_iter().next().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let video = message(json!({"FileInfo": {"Id2": "disk/v1", "Name": "clip.mp4", "Size": 5000},
+            "PreviewHint": {"VideoPreview": {"Width": 1920, "Height": 1080, "DurationMs": 61_500,
+                "BlurHash": "AAAA"}}}));
+        assert_eq!(
+            video.video,
+            Some(VideoHint {
+                width: 1920,
+                height: 1080,
+                duration_ms: 61_500
+            })
+        );
+        let as_string = message(json!({"FileInfo": {"Id2": "disk/v1", "Name": "clip.mp4"},
+            "PreviewHint": {"VideoPreview": {"Width": 4, "Height": 3, "DurationMs": "1000000000000"}}}));
+        assert_eq!(as_string.video.map(|v| v.duration_ms), Some(MAX_VIDEO_MS));
+        let plain = message(json!({"FileInfo": {"Id2": "disk/f1", "Name": "clip.mp4"}}));
+        assert_eq!(plain.video, None);
+        let other_hint = message(json!({"FileInfo": {"Id2": "disk/f1", "Name": "a.pdf"}, "PreviewHint": {}}));
+        assert_eq!(other_hint.video, None);
+        for not_one in [json!(null), json!("video"), json!(5), json!([])] {
+            let file = message(json!({"FileInfo": {"Id2": "disk/f1", "Name": "a.pdf"},
+                "PreviewHint": {"VideoPreview": not_one}}));
+            assert_eq!(file.video, None, "{not_one}");
+        }
+    }
+
     #[test]
     fn numbers_the_ui_cannot_hold_are_clamped() {
         assert_eq!(uint(&json!(u64::MAX)), Some(MAX_SAFE_INTEGER));
@@ -3155,6 +3423,12 @@ mod tests {
             panic!()
         };
         assert_eq!(p.status.unwrap().until, Some(160_000_000));
+        // When it was told goes with it, as with a poll.
+        assert_eq!(p.status_at, Some(100_000_000));
+        assert_eq!(
+            statuses_from_subscribe(&json!({"LastMessages": [&msg]}))[0].status_at,
+            Some(100_000_000)
+        );
         let deadline = |m: &Value| {
             statuses_from_subscribe(&json!({"LastMessages": [m]}))[0]
                 .status
@@ -3244,6 +3518,13 @@ mod tests {
             Some(LiveEvent::ThreadLeft {
                 chat_id: ChatId("0/0/a".into()),
                 parent: 42
+            })
+        );
+        let scheduled = sync_push(json!({"type": "scheduled_messages_list_changed", "data": {"chat_id": "0/0/a"}}));
+        assert_eq!(
+            from_push(&scheduled, Some(&me)),
+            Some(LiveEvent::ScheduledChanged {
+                chat_id: ChatId("0/0/a".into())
             })
         );
         let members = sync_push(json!({"type": "members_changed_v2",

@@ -21,17 +21,13 @@ use super::feed::{
 };
 use super::fit_name::FitName;
 use super::message::{MessageRow, Outbox, message_preview};
-use super::state::{CtxMenu, CtxTarget, ViewMode, ctx};
+use super::state::{CtxMenu, CtxTarget, DraftsTab, ViewMode, ctx};
 use super::text::render_text;
 use super::unread::{NewBar, NewMessages};
 
-/// What of the user's own is in the open thread: the thread, its last reply (and whether it is
-/// the user's) and the sendings on their way.
-type Mine = (Option<Timestamp>, Option<(Timestamp, bool)>, Vec<String>);
-
-/// How recent a reply of the user's is to count as just sent: the time of the server, which the
-/// clock here may be off from.
-const JUST_SENT_MCS: Timestamp = 60_000_000;
+/// What of the user's own is in the open thread: the thread and the sendings on their way from this
+/// window, and whether they have failed.
+type Mine = (Option<ops::Thread>, Vec<(String, bool)>);
 
 #[component]
 pub(super) fn ThreadPane() -> impl IntoView {
@@ -330,39 +326,30 @@ pub(super) fn ThreadPane() -> impl IntoView {
         }
     });
     on_cleanup(move || ops::unmeasured(measure));
-    // The user's own reply, sent or with files on the way, takes the pane to the bottom, as in
-    // the chat feed. Not the replies of a thread as it loads: a thread with no replies yet is
-    // short and follows anyway.
+    // The user's reply sent from this window takes the pane to the bottom, as in the chat feed: one from the
+    // field, with files or not, whose row shows at once and the reply that takes its place follows, and one sent
+    // from an agent's dialog, which shows once it has gone. Not a reply of the user's from another device: the
+    // pane stays where it is read, as for those of others.
     let mine = Memo::new(move |_| {
-        let me = c.snap.with_untracked(|s| s.me.clone());
-        let thread = open.get().map(|(_, ts)| ts);
-        let newest = replies.with(|r| r.last().map(|m| (m.ts, m.author == me)));
-        let sending = c.outbox.with(|o| {
-            o.iter()
-                .filter(|m| thread.is_some() && m.thread == thread)
-                .map(|m| m.id.clone())
-                .collect::<Vec<_>>()
-        });
-        (thread, newest, sending)
+        let thread = open.get();
+        let sending = thread
+            .as_ref()
+            .map(|(chat, ts)| {
+                c.outbox
+                    .with(|o| c.sent_aside.with(|a| ops::on_their_way(o, a.as_ref(), chat, Some(*ts))))
+            })
+            .unwrap_or_default();
+        (thread, sending)
     });
     Effect::new(move |seen: Option<Mine>| {
         let now = mine.get();
-        // A reply of the user's that has just gone, the first of the thread too; not an older one
-        // that a page of the thread brings.
-        let replied = |before: &Option<(Timestamp, bool)>| match now.1 {
-            Some((ts, true)) => {
-                before.is_none_or(|(before, _)| ts > before) && ops::now_mcs().saturating_sub(ts) < JUST_SENT_MCS
-            }
-            _ => false,
-        };
-        if let Some((thread, newest, sending)) = &seen
-            && *thread == now.0
-            && (replied(newest) || now.2.iter().any(|id| !sending.contains(id)))
-        {
+        if seen.is_some_and(|seen| super::feed::just_sent(&seen, &now)) {
             stick.set_value(true);
             hold.set_value(None);
-            let thread = now.0;
-            to_bottom(pane, move || mine.try_with_untracked(|m| m.0) == Some(thread));
+            let thread = now.0.clone();
+            to_bottom(pane, move || {
+                mine.try_with_untracked(|m| m.0 == thread).unwrap_or(false)
+            });
         }
         now
     });
@@ -819,12 +806,6 @@ pub(super) fn ActivityList() -> impl IntoView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum DraftsTab {
-    Drafts,
-    Sent,
-}
-
 /// Followed threads, like Slack's "Threads": the ones with new replies first, then by the last
 /// reply. A click opens the thread in the side pane.
 #[component]
@@ -903,7 +884,9 @@ pub(super) fn ThreadsView() -> impl IntoView {
 #[component]
 pub(super) fn DraftsView() -> impl IntoView {
     let c = ctx();
-    let tab = RwSignal::new(DraftsTab::Drafts);
+    let chosen = c.drafts_tab;
+    // Scheduling turned off with its tab open: the tab goes, and Drafts shows.
+    let tab = Memo::new(move |_| chosen.get().shown(ops::scheduled::offered(c)));
     let go = move |id: ChatId| {
         c.view.set(ViewMode::Home);
         ops::open_chat(c, id);
@@ -967,11 +950,17 @@ pub(super) fn DraftsView() -> impl IntoView {
         <header class="ch-header">
             <div class="ch-title-row"><div class="ch-title"><span class="ch-kind"><Icon icon=I::Send size=18/></span><span>{tr().drafts_and_sent}</span></div></div>
             <nav class="ch-tabs">
-                <button class="tab" class:active=move || tab.get() == DraftsTab::Drafts on:click=move |_| tab.set(DraftsTab::Drafts)>
+                <button class="tab" class:active=move || tab.get() == DraftsTab::Drafts on:click=move |_| chosen.set(DraftsTab::Drafts)>
                     <Icon icon=I::Compose size=14/><span>{tr().drafts}</span>
                     {move || { let n = drafts.with(Vec::len); (n > 0).then(|| view! { <span class="tab-count">{n}</span> }) }}
                 </button>
-                <button class="tab" class:active=move || tab.get() == DraftsTab::Sent on:click=move |_| tab.set(DraftsTab::Sent)>
+                <Show when=move || ops::scheduled::offered(c)>
+                    <button class="tab" class:active=move || tab.get() == DraftsTab::Scheduled on:click=move |_| chosen.set(DraftsTab::Scheduled)>
+                        <Icon icon=I::Clock size=14/><span>{tr().scheduled_tab}</span>
+                        {move || { let n = c.scheduled.with(|s| s.lists.values().map(Vec::len).sum::<usize>()); (n > 0).then(|| view! { <span class="tab-count">{n}</span> }) }}
+                    </button>
+                </Show>
+                <button class="tab" class:active=move || tab.get() == DraftsTab::Sent on:click=move |_| chosen.set(DraftsTab::Sent)>
                     <Icon icon=I::Send size=14/><span>{tr().sent}</span>
                 </button>
             </nav>
@@ -1015,6 +1004,7 @@ pub(super) fn DraftsView() -> impl IntoView {
                         }
                     }).collect_view().into_any()
                 }
+                DraftsTab::Scheduled => view! { <super::scheduled::ScheduledList/> }.into_any(),
                 DraftsTab::Sent => {
                     let list = sent.get();
                     if list.is_empty() {

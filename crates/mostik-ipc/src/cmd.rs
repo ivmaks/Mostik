@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use mostik_core::custom_emoji::EmojiSet;
+use mostik_core::scheduled::{ScheduledHint, ScheduledId, ScheduledMessage};
 use mostik_core::{
     Chat, ChatFolder, ChatId, ChatMember, Message, NotifyLevel, PresenceInfo, Timestamp, UnreadBadge, UserId,
 };
@@ -50,6 +51,12 @@ pub struct HistoryArgs {
     /// How many records at most; `None` for the page size the app picks. One message is looked
     /// for with `before` one past its time and a limit of 1.
     pub limit: Option<u32>,
+    /// A page that can wait (who replied in a thread): not asked for while Telemost wants fewer
+    /// requests ([`HELD_BACK`]), asked once over the connection there is, and only the directory
+    /// records of the authors of its messages are asked for with it, once, before it comes back:
+    /// two requests at most.
+    #[serde(default)]
+    pub spare: bool,
 }
 
 /// Just a chat: for `typing` and the other commands about a whole chat.
@@ -220,6 +227,86 @@ pub struct ForwardArgs {
     pub text: String,
 }
 
+// Scheduled messages ("Send later").
+
+/// A text Telemost is to send at `send_at` (microseconds), as [`SendArgs`] sends one now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleArgs {
+    /// The account the UI schedules as: nothing goes when the connection is of another.
+    pub owner: UserId,
+    /// Stable across attempts: a repeat after a lost answer is the same message.
+    pub send: Option<TextSend>,
+    pub chat_id: ChatId,
+    pub text: String,
+    pub send_at: Timestamp,
+    /// What it replies to, a message of the same chat.
+    pub reply: Option<ReplyRef>,
+    #[serde(default)]
+    pub options: SendOptions,
+    /// An earlier attempt with this `send`, for this time, may have been taken: the chat's
+    /// scheduled messages are looked in before it is asked for again. Not found there and that
+    /// time gone by, it may have been sent already, and it is not asked for again.
+    #[serde(default)]
+    pub taken_for: Option<Timestamp>,
+}
+
+/// One scheduled message of a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledArgs {
+    /// The account the UI acts as (see [`ScheduleArgs::owner`]).
+    pub owner: UserId,
+    pub chat_id: ChatId,
+    pub id: ScheduledId,
+}
+
+/// A scheduled message moved to `send_at` (microseconds), or with a new `text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScheduledArgs {
+    /// The account the UI acts as (see [`ScheduleArgs::owner`]).
+    pub owner: UserId,
+    pub chat_id: ChatId,
+    pub id: ScheduledId,
+    pub send_at: Option<Timestamp>,
+    pub text: Option<String>,
+}
+
+/// How scheduling fails when the organization has it off.
+pub const SCHEDULING_OFF: &str = "scheduling messages is off in the organization";
+
+/// How scheduling fails when the text would go as several messages. The UI says it in its own words.
+pub const SCHEDULE_TOO_LONG: &str = "the message is too long to schedule";
+
+/// How scheduling fails when the chat has as many scheduled as Telemost allows; the limit follows
+/// when Telemost named it.
+pub const SCHEDULED_CHAT_FULL: &str = "too many messages scheduled in the chat: ";
+
+/// How scheduling fails when all the user's chats have as many as Telemost allows; the limit
+/// follows when Telemost named it.
+pub const SCHEDULED_USER_FULL: &str = "too many messages scheduled in all chats: ";
+
+/// How scheduling fails when no answer came and the chat's list could not tell whether Telemost
+/// took the message; what went wrong follows. Asking again with `taken_for` looks first.
+pub const SCHEDULE_UNCERTAIN: &str = "it is not known whether the message was scheduled: ";
+
+/// How scheduling fails when an earlier attempt is not in the chat's list and its time has gone by:
+/// Telemost may have sent it already.
+pub const SCHEDULE_MAYBE_SENT: &str = "the message may have been sent already";
+
+/// How scheduling fails when an earlier attempt was found with another text: it was changed since.
+pub const SCHEDULE_CHANGED: &str = "the scheduled message was changed";
+
+/// How a scheduling command fails when the connection is of another account than the UI's.
+pub const SCHEDULE_OTHER_ACCOUNT: &str = "the connection is of another account";
+
+/// How a new text of a scheduled message fails when Telemost answers with the text it had.
+pub const SCHEDULED_TEXT_KEPT: &str = "Telemost kept the text it had";
+
+/// How a change of a scheduled message fails when Telemost has it no more: sent or deleted meanwhile.
+pub const SCHEDULED_GONE: &str = "the scheduled message is no longer there";
+
 // Files.
 
 /// Downloads attachment `file_id` to "Downloads" as `name` and shows it in its folder.
@@ -308,6 +395,10 @@ pub const NOT_RETURNED: &str = "Telemost did not return ";
 /// it gave any.
 pub const REQUEST_REJECTED: &str = "Telemost rejected the request";
 
+/// How the error of a spare page ([`HistoryArgs::spare`]) not asked for starts: Telemost wants fewer
+/// requests for a while; the seconds left follow.
+pub const HELD_BACK: &str = "held back while Telemost wants fewer requests, seconds left: ";
+
 /// A network failure or server outage during upload, optionally after the file name.
 pub const UPLOAD_BUSY: &str = "the upload is already running";
 pub const FILE_REATTACH: &str = "the selected file changed; attach it again";
@@ -374,6 +465,8 @@ pub const CALL_UNKNOWN: &str = "there is no such call in this chat now";
 
 /// A call refused in a chat the user is not in.
 pub const CALL_NOT_MEMBER: &str = "you are not in this chat";
+/// The call of a link to copy is not open, or not of the account the connection is of now.
+pub const CALL_NOT_OPEN: &str = "the call of this link is not open";
 
 /// A call refused in a channel: Telemost starts no meetings there, even for its admins
 /// (`create_meeting` answers `no_permissions_for_this_chat_operation`), and its own client has no
@@ -408,6 +501,28 @@ pub struct UploadFileArgs {
 }
 
 // People and chats.
+
+/// How a Telemost link names a chat: for `chat_by_link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatLinkArgs {
+    /// Its ID (`/chats/<chat>`).
+    Id(ChatId),
+    /// The invite hash, as in the web client's "Copy message link" (`/join/<hash>`).
+    InviteHash(String),
+    /// The alias of a public chat (`/c/<alias>`).
+    Alias(String),
+}
+
+/// The chat of a link to join, by its invite hash when Telemost gave one: for `join_linked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinLinkedArgs {
+    pub chat_id: ChatId,
+    pub invite_hash: Option<String>,
+    /// The connection the chat was found over ([`crate::LinkedChat::connection`]).
+    pub connection: u64,
+}
 
 /// Just a person: for `user_profile` and `open_dm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1018,6 +1133,18 @@ commands! {
     PinMessage = "pin_message", PinArgs => ();
     ForwardMessage = "forward_message", ForwardArgs => Sent;
 
+    // Scheduled messages.
+    /// Whether the organization has scheduled messages, as the page of this connection says.
+    SchedulingEnabled = "scheduling_enabled", () => bool;
+    ScheduleMessage = "schedule_message", ScheduleArgs => ScheduledMessage;
+    /// The messages scheduled in a chat, soonest first.
+    ScheduledList = "scheduled_list", ChatArgs => Vec<ScheduledMessage>;
+    /// How many are scheduled in a chat, without the list; whether scheduling is on at all.
+    ScheduledSummary = "scheduled_summary", ChatArgs => ScheduledHint;
+    UpdateScheduled = "update_scheduled", UpdateScheduledArgs => ScheduledMessage;
+    DeleteScheduled = "delete_scheduled", ScheduledArgs => ();
+    SendScheduledNow = "send_scheduled_now", ScheduledArgs => ();
+
     // Files.
     /// Downloads an attachment to "Downloads" and returns its path; how far it has got comes as
     /// `mostik://download`. A file saved before and still there is not downloaded again.
@@ -1038,6 +1165,8 @@ commands! {
     SendFiles = "send_files", SendFilesArgs => crate::SentFiles;
     /// Stops the upload of one file of a sending: the rest goes without it.
     CancelUpload = "cancel_upload", UploadFileArgs => ();
+    /// The address a video attachment plays from in the window (see `backend::video`).
+    VideoAddress = "video_address", FileArgs => String;
     /// Plays a voice message, stopping the one playing; returns its length in milliseconds.
     PlayVoice = "play_voice", VoiceArgs => u64;
     /// Stops the voice message playing; returns where it stopped, in milliseconds.
@@ -1051,9 +1180,18 @@ commands! {
     SearchDirectory = "search_directory", DirectorySearchArgs => crate::DirectoryHits;
     CreateChannel = "create_channel", CreateChannelArgs => Chat;
     ChatDetails = "chat_details", ChatArgs => crate::ChatDetails;
+    /// The chat a link names, with what the user may see of it without being in it, for opening
+    /// the link in Mostik.
+    ChatByLink = "chat_by_link", ChatLinkArgs => crate::LinkAnswer;
     ChatMembers = "chat_members", ChatArgs => Vec<ChatMember>;
     LeaveChat = "leave_chat", ChatArgs => ();
     JoinChat = "join_chat", ChatArgs => Chat;
+    /// Joins the chat of a link the user asked to join: by its invite hash (`invite`), as the web
+    /// client does, or else as a public chat (`activate_chat`). Another chat in the answer is an
+    /// error.
+    /// `None` when the connection is not the one the chat was found over any more: the next
+    /// snapshot says whether the user is in it.
+    JoinLinked = "join_linked", JoinLinkedArgs => Option<Chat>;
     RecommendedChats = "recommended_chats", () => Vec<Chat>;
     ChangeMembers = "change_members", MembersArgs => ();
     UpdateChat = "update_chat", UpdateChatArgs => crate::ChatDetails;
@@ -1249,6 +1387,7 @@ mod tests {
                 after: None,
                 thread: None,
                 limit: None,
+                spare: false,
             }
         );
         let edit: EditArgs =
@@ -1334,18 +1473,20 @@ mod tests {
                 after: None,
                 thread: None,
                 limit: Some(1),
+                spare: false,
             },
-            json!({ "chatId": "c1", "before": 10, "after": null, "thread": null, "limit": 1 }),
+            json!({ "chatId": "c1", "before": 10, "after": null, "thread": null, "limit": 1, "spare": false }),
         );
         pinned(
             HistoryArgs {
                 chat_id: chat(),
                 before: None,
                 after: Some(10),
-                thread: None,
+                thread: Some(5),
                 limit: None,
+                spare: true,
             },
-            json!({ "chatId": "c1", "before": null, "after": 10, "thread": null, "limit": null }),
+            json!({ "chatId": "c1", "before": null, "after": 10, "thread": 5, "limit": null, "spare": true }),
         );
         pinned(ChatArgs { chat_id: chat() }, json!({ "chatId": "c1" }));
         pinned(
