@@ -168,12 +168,48 @@ jobs:
 
       # The AppImage bundles the tray library found here: Ayatana, the one current distributions ship.
       # ALSA plays the notification sounds; the AppImage uses the system's libasound.
+      # WebKitGTK plays the videos of the feed through GStreamer: the plugins are for the next step.
       - name: Install system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-gl gstreamer1.0-alsa
+
+      # The AppImage carries GStreamer, and AppRun points it to the AppImage's plugins alone: without
+      # them it plays nothing. The bundler takes the plugins of GSTREAMER_PLUGINS_DIR, these, with
+      # their libraries: some 65 MB, most of it FFmpeg's for gst-libav. Only gst-libav decodes HEVC
+      # of 10 bits, the HDR video of iPhones, and the old formats of AVI, FLV, 3GP and WMV.
+      - name: Choose GStreamer plugins
+        if: runner.os == 'Linux'
+        run: |
+          system=/usr/lib/x86_64-linux-gnu/gstreamer-1.0
+          chosen=$RUNNER_TEMP/gstreamer-plugins
+          # GStreamer 1.22 made one plugin of videoconvert and videoscale; 22.04 has 1.20.
+          convert=(videoconvertscale)
+          [ -e "$system/libgstvideoconvertscale.so" ] || convert=(videoconvert videoscale)
+          plugins=(
+            coreelements playback typefindfunctions app pbtypes     # playbin and what it is made of
+            audioconvert audioresample volume "${convert[@]}"       # conversions
+            audiofx videofilter deinterlace                         # speed, colours, interlacing
+            opengl                                                  # frames on to WebKit's GL sink
+            autodetect pulseaudio alsa                              # sound out
+            isomp4 matroska avi flv ogg asf                         # MP4, MOV, 3GP; MKV, WebM; AVI; FLV; Ogg; WMV
+            audioparsers videoparsersbad                            # parsers before the decoders
+            libav                                                   # H.264, HEVC, AAC and the old formats
+            vpx aom jpeg opus vorbis mpg123                         # VP8 and VP9, AV1, MJPEG, Opus, Vorbis, MP3
+          )
+          mkdir -p "$chosen"
+          for name in "${plugins[@]}"; do
+            if [ ! -e "$system/libgst$name.so" ]; then
+              echo "::error::GStreamer plugin $name is not in $system"
+              exit 1
+            fi
+            ln -s "$system/libgst$name.so" "$chosen/"
+          done
+          echo "GSTREAMER_PLUGINS_DIR=$chosen" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
         with:
@@ -208,6 +244,8 @@ jobs:
 
       # The UI is already built: on Windows the hook's `bash` could resolve to WSL instead of Git Bash.
       # The signing key gives the bundles .sig files for the updater.
+      # bundleMediaFramework puts GStreamer's plugins into the AppImage. It is set here, not in
+      # tauri.conf.json: a local `cargo tauri build` would take every plugin of its system.
       - name: Build bundles
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -218,7 +256,25 @@ jobs:
             exit 1
           fi
           cargo tauri build --ci ${{ matrix.build-args }} \
-            --config '{"build":{"beforeBuildCommand":null},"bundle":{"createUpdaterArtifacts":true}}'
+            --config '{"build":{"beforeBuildCommand":null},"bundle":{"createUpdaterArtifacts":true,"linux":{"appimage":{"bundleMediaFramework":true}}}}'
+
+      # Without its plugins the AppImage still builds and starts, and plays no video at all, as 0.11.0
+      # did: it must carry the chosen ones and no others.
+      - name: Check the GStreamer plugins of the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          appimage=$(realpath target/release/bundle/appimage/*.AppImage)
+          cd "$RUNNER_TEMP"
+          "$appimage" --appimage-extract 'usr/lib/gstreamer-1.0/*' > /dev/null
+          "$appimage" --appimage-extract apprun-hooks/linuxdeploy-plugin-gstreamer.sh > /dev/null
+          if ! diff <(ls "$GSTREAMER_PLUGINS_DIR") <(ls squashfs-root/usr/lib/gstreamer-1.0); then
+            echo "::error::The AppImage does not carry the chosen GStreamer plugins (< chosen, > in the AppImage)"
+            exit 1
+          fi
+          if [ ! -f squashfs-root/apprun-hooks/linuxdeploy-plugin-gstreamer.sh ]; then
+            echo "::error::The AppImage has no hook that gives its GStreamer the plugin scanner it carries"
+            exit 1
+          fi
 
       # Without them the hardened runtime gives the call window neither the camera nor the microphone,
       # and nothing else would tell. The .app is the one the DMG and the update are made of.
