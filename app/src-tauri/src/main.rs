@@ -335,6 +335,9 @@ fn main() {
     // And this, for its compositor.
     #[cfg(target_os = "linux")]
     webview::steady_compositor();
+    // And this, for its GStreamer, in an AppImage.
+    #[cfg(target_os = "linux")]
+    appimage::own_media_registry();
     #[cfg(target_os = "macos")]
     webview::allow_spell_checking();
     let context = tauri::generate_context!();
