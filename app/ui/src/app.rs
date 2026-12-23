@@ -436,7 +436,11 @@ pub fn App() -> impl IntoView {
                     opts.set_block(web_sys::ScrollLogicalPosition::Center);
                     el.scroll_into_view_with_scroll_into_view_options(&opts);
                     // The list takes its new place from the scroll event, which comes before that.
-                    request_animation_frame(move || ops::jump_placed(c));
+                    request_animation_frame(move || {
+                        if ops::last_jump().0 == jump {
+                            ops::jump_placed(c);
+                        }
+                    });
                 }
                 None if tries < 25 => set_timeout(
                     move || scroll_to(c, jump, list, ts, tries + 1),
