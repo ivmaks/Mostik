@@ -253,7 +253,7 @@ pub struct Chat {
     pub description: Option<String>,
     pub member_count: u32,
     pub unread: u32,
-    /// Unread feed messages mentioning the user, including group mentions and `@all`.
+    /// Unread feed messages mentioning the user, including `@all`.
     pub mentions: u32,
     /// Unread personal mentions from Telemost (MentionTsMcs), including messages outside the loaded feed.
     #[serde(default)]
@@ -1203,7 +1203,7 @@ impl Snapshot {
         }
     }
 
-    /// Whether `text` mentions the user: by id, by name, through a public chat or with `@all`.
+    /// Whether `text` mentions the user: by id, by name or with `@all`.
     pub fn mentions_me(&self, text: &str) -> bool {
         if !text.contains('@') {
             return false;
@@ -2357,7 +2357,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_mentions_respect_both_mutes_and_the_reply_read_position() {
+    fn thread_mentions_respect_its_mute_and_the_reply_read_position() {
         use NotifyLevel::{All, Mentions, Nothing};
         let mut t = FollowedThread {
             parent: crate::mock::msg("0/0/c", 10, "anna", "question"),

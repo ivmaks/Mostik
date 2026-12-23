@@ -25,7 +25,7 @@ pub(super) fn with_names<R>(sh: &Shared, f: impl FnOnce(&mostik_core::markup::Me
     })
 }
 
-/// Whether message `m` mentions the user: by id, by name, through a public chat or `@all`.
+/// Whether message `m` mentions the user: by id, by name or with `@all`.
 pub(super) fn mentions_me(sh: &Shared, m: &Message) -> bool {
     sh.me.as_ref().is_some_and(|me| {
         let me = mostik_core::markup::Me {

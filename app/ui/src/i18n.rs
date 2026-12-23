@@ -1057,7 +1057,7 @@ pub static RU: Tr = Tr {
     pick_emoji: "Выберите эмодзи",
     emoji_btn: "Эмодзи",
     mention_all_hint: "Уведомить всех в этом чате",
-    mention_channel_hint: "Участники канала",
+    mention_channel_hint: "Название канала",
     emoji_groups: [
         "Смайлики и эмоции",
         "Люди и тело",
@@ -1854,7 +1854,7 @@ pub static EN: Tr = Tr {
     pick_emoji: "Pick an emoji",
     emoji_btn: "Emoji",
     mention_all_hint: "Notify everyone in this chat",
-    mention_channel_hint: "Channel members",
+    mention_channel_hint: "Channel name",
     emoji_groups: [
         "Smileys & Emotion",
         "People & Body",

@@ -435,7 +435,7 @@ mod tests {
             ..numbered(4, "@Ivan Petrov")
         };
         assert!(add_new(&mut s, &reply, false, None));
-        assert_eq!(counters(&s), (3, 3));
+        assert_eq!(counters(&s), (3, 2));
         assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
         s.chats[0].personal_mentions.clear();
         snapshot::recount_chat(&mut s, &id, &[]);
@@ -448,11 +448,11 @@ mod tests {
         assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
         s.messages.retain(|m| m.ts != personal.ts);
         snapshot::deleted_unseen(&mut s, &personal);
-        assert_eq!(counters(&s), (4, 2));
+        assert_eq!(counters(&s), (4, 1));
         assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
         assert!(s.chats[0].unread_muted());
         s.chats[0].set_notify_level(NotifyLevel::All);
-        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 2));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
     }
 
     #[test]
