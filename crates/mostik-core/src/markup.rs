@@ -186,6 +186,21 @@ fn map_mentions(text: &str, mut f: impl FnMut(&str) -> Option<(String, usize)>) 
     out
 }
 
+/// Where `text` mentions someone of `who` or everyone, with the `@`. Code is not told apart.
+pub(crate) fn mention_ranges(text: &str, who: &Mentionable) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let word_start = text[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        if word_start
+            && out.last().is_none_or(|r| r.end <= at)
+            && let Some((_, len)) = who.find(&text[at + 1..])
+        {
+            out.push(at..at + 1 + len);
+        }
+    }
+    out
+}
+
 /// Ids of the people mentioned as `@<guid>` outside code, each once: Telemost's `MentionedUserIds`.
 pub fn mentioned_ids(text: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();

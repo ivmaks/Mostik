@@ -682,6 +682,13 @@ pub fn App() -> impl IntoView {
     });
     scoped_window_listener(ev::resize, move |_| c.ctx_menu.set(None));
     screen_hold::follow_window_size(c);
+    crate::spelling::set_names(move || {
+        let mut names = c.snap.with_untracked(|s| s.mention_names());
+        // Also those picked from the directory, not known otherwise.
+        c.drafts
+            .with_untracked(|d| names.people.extend(d.values().flat_map(|d| d.picked.keys().cloned())));
+        names
+    });
 
     if live {
         ops::subscribe(c);
