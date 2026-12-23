@@ -35,6 +35,7 @@ mod sight;
 mod state;
 mod text;
 mod timers;
+mod titlebar;
 mod topbar;
 mod typing;
 mod unread;
@@ -88,6 +89,7 @@ use state::{
     DraftsTab, Drag, MAIN_MIN, RAIL_W, SIDEBAR_RANGE, THREAD_MIN, apply_settings, close_menus, ctx, empty_snapshot,
     pane_layout, set_locale, store_width, stored_width,
 };
+use titlebar::{TitleBarStrip, is_custom};
 use topbar::TopBar;
 use views::{DraftsView, ThreadPane, ThreadsView};
 
@@ -813,8 +815,12 @@ pub fn App() -> impl IntoView {
 
 #[component]
 fn Splash(text: &'static str) -> impl IntoView {
+    let c = ctx();
     view! {
         <div class="window center">
+            <Show when=move || is_custom(c)>
+                <TitleBarStrip/>
+            </Show>
             <div class="splash">
                 <div class="spinner"></div>
                 <p>{text}</p>
@@ -834,6 +840,9 @@ fn LoginScreen(reason: Option<String>, can_retry: bool) -> impl IntoView {
     };
     view! {
         <div class="window center">
+            <Show when=move || is_custom(c)>
+                <TitleBarStrip/>
+            </Show>
             <div class="login-card">
                 <img class="login-logo" src="app-icon.png" alt=""/>
                 <h1>{tr().app_name}</h1>
