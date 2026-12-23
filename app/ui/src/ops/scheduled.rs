@@ -137,8 +137,9 @@ impl Scheduled {
 
     /// An action on message `id` starts, unless one is on its way: one change of a message at a
     /// time, or a later one could be undone by an earlier still going.
-    fn begin(&mut self, id: &ScheduledId) -> bool {
-        self.busy.insert(id.clone())
+    fn begin(&mut self, m: &ScheduledMessage) -> bool {
+        // Nor while the field of its chat, which it may be of, is being sent.
+        !self.checking.contains(&m.chat_id) && self.busy.insert(m.id.clone())
     }
 
     /// The message `id` of `chat`, as the lists have it now.
@@ -601,12 +602,6 @@ fn field_args(
         return Err(tr().time_past.to_owned());
     }
     let text = field_text(c, chat, &draft)?;
-    // Permissions may have changed since the switches were set.
-    let mut options = draft.options;
-    c.snap.with_untracked(|s| {
-        options.silent &= s.can_send_silent(chat);
-        options.important &= s.chat(chat).is_some_and(|ch| ch.can_mark_important());
-    });
     let args = cmd::ScheduleArgs {
         owner: me(c),
         send: draft.schedule_retry.clone(),
@@ -617,11 +612,20 @@ fn field_args(
             ts: r.msg.ts,
             quote: r.quote.clone(),
         }),
-        options,
+        options: allowed(c, chat, draft.options),
         // A draft of before the time was kept: as if it had gone by.
         taken_for: draft.schedule_retry.as_ref().map(|_| draft.schedule_at.unwrap_or(0)),
     };
     Ok(Some((args, draft)))
+}
+
+/// `options` as the user may still use them in `chat`: permissions may have changed since they were set.
+fn allowed(c: Ctx, chat: &ChatId, mut options: bridge::SendOptions) -> bridge::SendOptions {
+    c.snap.with_untracked(|s| {
+        options.silent &= s.can_send_silent(chat);
+        options.important &= s.chat(chat).is_some_and(|ch| ch.can_mark_important());
+    });
+    options
 }
 
 /// Whether the field still has what was scheduled from it (`asked`): its text, reply, switches
@@ -672,6 +676,7 @@ pub fn send_field(c: Ctx, chat: ChatId, send: impl FnOnce(bool) + 'static) {
         chat_id: chat.clone(),
         payload_id,
         text: sent_text(c, &asked),
+        options: allowed(c, &chat, asked.options),
         // An attempt kept without its time: as if it had gone by.
         first_at: asked.schedule_at.unwrap_or(0),
     };
@@ -683,6 +688,8 @@ pub fn send_field(c: Ctx, chat: ChatId, send: impl FnOnce(bool) + 'static) {
     drafts::put(c, &key, asked.clone());
     let files = files_of(c, &chat);
     let session = session(c);
+    // It may be Telemost that sends it.
+    super::messages::sent_aside(c, &chat, None);
     c.scheduled.update(|s| {
         s.pending.insert(chat.clone());
         s.checking.insert(chat.clone());
@@ -759,6 +766,17 @@ fn attempt_told(
             forget_attempt(c, &key, draft);
             // Changed meanwhile, it is not what the user has sent.
             if same {
+                // Under the id of the attempt: sent early from another device with no echo here, it is
+                // the same message to Telemost.
+                let now = drafts::get(c, &key);
+                let retry = now.retry.clone().or_else(|| {
+                    let send = draft.schedule_retry.clone()?;
+                    Some(drafts::TextRetry {
+                        send,
+                        parts: Default::default(),
+                    })
+                });
+                drafts::put(c, &key, Draft { retry, ..now });
                 send(true)
             } else {
                 report(c, tr().changed_not_sent.to_owned())
@@ -831,8 +849,9 @@ pub fn schedule_field(c: Ctx, chat: ChatId, at: Timestamp) {
                 changed(c, chat);
             }
             (Err(why), None) => {
-                // The attempt is not to be found again: the text is a new message to schedule.
-                if why == cmd::SCHEDULE_CHANGED || why == cmd::SCHEDULE_MAYBE_SENT {
+                // The attempt is not to be found again, or was refused: the text is a new message.
+                let refused = why.starts_with(cmd::SCHEDULED_CHAT_FULL) || why.starts_with(cmd::SCHEDULED_USER_FULL);
+                if refused || why == cmd::SCHEDULE_CHANGED || why == cmd::SCHEDULE_MAYBE_SENT {
                     forget_attempt(c, &key, &asked);
                 }
                 failed(c, tr().err_schedule, &why);
@@ -917,7 +936,10 @@ enum Change {
 }
 
 fn act(c: Ctx, m: ScheduledMessage, change: Change) {
-    if !on(c) || !c.scheduled.try_update(|s| s.begin(&m.id)).unwrap_or(false) {
+    if c.scheduled.with_untracked(|s| s.checking.contains(&m.chat_id)) {
+        return report(c, tr().scheduled_busy.to_owned());
+    }
+    if !on(c) || !c.scheduled.try_update(|s| s.begin(&m)).unwrap_or(false) {
         return;
     }
     let session = session(c);
@@ -994,7 +1016,7 @@ pub async fn change_text(c: Ctx, m: ScheduledMessage, edited: String) -> Result<
         return Ok(());
     }
     // One change of a message at a time: an earlier save still going could write its text over this one.
-    if !c.scheduled.try_update(|s| s.begin(&m.id)).unwrap_or(false) {
+    if !c.scheduled.try_update(|s| s.begin(&m)).unwrap_or(false) {
         return Err(tr().scheduled_busy.to_owned());
     }
     let session = session(c);
@@ -1405,7 +1427,15 @@ mod tests {
         };
         // Telemost never had it: it goes as any text.
         let missing = || Ok(cmd::AttemptNow::Missing);
-        assert_eq!(tell(&asked, None, missing()), (Some(true), plain.clone(), false));
+        // It goes as any text, but as the same message.
+        let again = Draft {
+            retry: Some(drafts::TextRetry {
+                send: attempt.clone(),
+                parts: Default::default(),
+            }),
+            ..plain.clone()
+        };
+        assert_eq!(tell(&asked, None, missing()), (Some(true), again, false));
         // Changed meanwhile, it does not go unsaid.
         let typed = Draft {
             text: "something else".into(),
@@ -1488,7 +1518,7 @@ mod tests {
         let mut m = message("a", "a1", 5);
         m.payload_id = schedule_retry.as_ref().map(|a| a.payload(0));
         c.scheduled.update(|s| {
-            s.begin(&m.id);
+            s.begin(&m);
             s.lists.insert(id.clone(), vec![m]);
         });
         let draft = Draft {
@@ -1585,12 +1615,16 @@ mod tests {
     #[test]
     fn a_message_changes_one_change_at_a_time() {
         let mut s = Scheduled::default();
-        let (a, b) = (ScheduledId("\"a\"".into()), ScheduledId("\"b\"".into()));
+        let (a, b) = (message("a", "a1", 1), message("a", "a2", 2));
         assert!(s.begin(&a));
         assert!(!s.begin(&a));
         assert!(s.begin(&b));
-        s.busy.remove(&a);
+        s.busy.remove(&a.id);
         assert!(s.begin(&a));
+        // Nor while the field of its chat is being sent, which may be the same message.
+        s.busy.clear();
+        s.checking.insert(chat("a"));
+        assert!(!s.begin(&a) && s.begin(&message("b", "b1", 1)));
     }
 
     /// A row finds its message by chat and id, whatever else the lists have.

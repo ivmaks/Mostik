@@ -286,6 +286,8 @@ pub struct AttemptArgs {
     /// The payload id the attempt went with.
     pub payload_id: String,
     pub text: String,
+    /// The switches of the field: one kept with others was changed since.
+    pub options: SendOptions,
     /// The earliest time it was for.
     pub first_at: Timestamp,
 }

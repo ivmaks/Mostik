@@ -353,6 +353,7 @@ pub async fn send_attempt_now(
         chat_id: ChatId(chat_id),
         payload_id,
         text,
+        options,
         first_at,
     } = args;
     let live = live(&state).await?;
@@ -362,6 +363,9 @@ pub async fn send_attempt_now(
         .await
         .map_err(|e| format!("{}{e}", cmd::SCHEDULE_UNCERTAIN))?;
     match earlier(found, &text, first_at, mostik_yandex::clock::now_mcs()) {
+        Earlier::Found(m) if (m.silent, m.important) != (options.silent, options.important) => {
+            Err(cmd::SCHEDULE_CHANGED.to_owned())
+        }
         Earlier::Found(m) => Ok(match call(&live, sched::SEND_NOW, by_id(&m.id)?).await {
             Ok(_) => AttemptNow::Sent(Box::new(m)),
             Err(why) => AttemptNow::Unsure(why),
