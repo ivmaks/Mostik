@@ -418,8 +418,11 @@ pub fn App() -> impl IntoView {
         let Some((_, ts)) = c.highlight.get() else { return };
         let (jump, in_thread) = ops::last_jump();
         fn scroll_to(c: Ctx, jump: u64, list: &'static str, ts: Timestamp, tries: u32) {
-            if ops::last_jump().0 != jump || c.highlight.with_untracked(Option::is_none) {
+            if ops::last_jump().0 != jump {
                 return;
+            }
+            if c.highlight.with_untracked(Option::is_none) {
+                return ops::jump_placed(c);
             }
             let shown = document()
                 .query_selector(list)
@@ -432,12 +435,14 @@ pub fn App() -> impl IntoView {
                     let opts = web_sys::ScrollIntoViewOptions::new();
                     opts.set_block(web_sys::ScrollLogicalPosition::Center);
                     el.scroll_into_view_with_scroll_into_view_options(&opts);
+                    // The list takes its new place from the scroll event, which comes before that.
+                    request_animation_frame(move || ops::jump_placed(c));
                 }
                 None if tries < 25 => set_timeout(
                     move || scroll_to(c, jump, list, ts, tries + 1),
                     Duration::from_millis(200),
                 ),
-                None => {}
+                None => ops::jump_placed(c),
             }
         }
         let list = if in_thread {
