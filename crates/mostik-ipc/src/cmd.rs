@@ -225,6 +225,9 @@ pub struct ForwardArgs {
     pub thread: Option<Timestamp>,
     pub to_chat: ChatId,
     pub text: String,
+    /// The payload id it goes with: the same for a retry, which Telemost then takes for the one
+    /// it has, if the first got through.
+    pub payload_id: String,
 }
 
 // Scheduled messages ("Send later").
@@ -1457,8 +1460,9 @@ mod tests {
                 thread: Some(5),
                 to_chat: ChatId("c2".into()),
                 text: "look".into(),
+                payload_id: "up-1".into(),
             },
-            json!({ "fromChat": "c1", "ts": 10, "thread": 5, "toChat": "c2", "text": "look" }),
+            json!({ "fromChat": "c1", "ts": 10, "thread": 5, "toChat": "c2", "text": "look", "payloadId": "up-1" }),
         );
         pinned(
             FileArgs {

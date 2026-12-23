@@ -654,13 +654,14 @@ pub async fn pin_message(chat_id: &str, ts: Option<Timestamp>) -> Result<(), Str
     call::<cmd::PinMessage>(args).await
 }
 
-pub async fn forward_message(m: &Message, to_chat: &str, text: &str) -> Result<Sent, String> {
+pub async fn forward_message(m: &Message, to_chat: &str, text: &str, payload_id: String) -> Result<Sent, String> {
     let args = cmd::ForwardArgs {
         from_chat: m.chat_id.clone(),
         ts: m.ts,
         thread: m.thread_parent,
         to_chat: ChatId(to_chat.into()),
         text: text.into(),
+        payload_id,
     };
     call::<cmd::ForwardMessage>(args).await
 }
