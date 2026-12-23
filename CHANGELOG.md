@@ -1,4 +1,4 @@
-## 0.11.1 - 2026.12.21
+## 0.12.0 - 2026.12.24
 
 ### Added
 * Пакеты для Linux: deb для Debian и Ubuntu, rpm для Fedora и openSUSE.
