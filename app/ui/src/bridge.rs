@@ -713,6 +713,10 @@ pub async fn delete_scheduled(owner: &UserId, m: &ScheduledMessage) -> Result<()
     call::<cmd::DeleteScheduled>(scheduled_args(owner, m)).await
 }
 
+pub async fn send_attempt_now(args: cmd::AttemptArgs) -> Result<cmd::AttemptNow, String> {
+    call::<cmd::SendAttemptNow>(args).await
+}
+
 pub async fn send_scheduled_now(owner: &UserId, m: &ScheduledMessage) -> Result<(), String> {
     call::<cmd::SendScheduledNow>(scheduled_args(owner, m)).await
 }

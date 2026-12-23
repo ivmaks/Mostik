@@ -273,6 +273,32 @@ pub struct UpdateScheduledArgs {
     pub text: Option<String>,
 }
 
+/// The text of a field asked to be scheduled before with no word of what became of it, to go now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptArgs {
+    /// The account the UI acts as (see [`ScheduleArgs::owner`]).
+    pub owner: UserId,
+    pub chat_id: ChatId,
+    /// The payload id the attempt went with.
+    pub payload_id: String,
+    pub text: String,
+    /// The earliest time it was for.
+    pub first_at: Timestamp,
+}
+
+/// What became of such an attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttemptNow {
+    /// Telemost had it scheduled and has sent it now.
+    Sent(Box<ScheduledMessage>),
+    /// Telemost had it, but it is not known whether it has sent it: why.
+    Unsure(String),
+    /// Telemost never had it: the text is to be sent as any other.
+    Missing,
+}
+
 /// How scheduling fails when the organization has it off.
 pub const SCHEDULING_OFF: &str = "scheduling messages is off in the organization";
 
@@ -1160,6 +1186,7 @@ commands! {
     UpdateScheduled = "update_scheduled", UpdateScheduledArgs => ScheduledMessage;
     DeleteScheduled = "delete_scheduled", ScheduledArgs => ();
     SendScheduledNow = "send_scheduled_now", ScheduledArgs => ();
+    SendAttemptNow = "send_attempt_now", AttemptArgs => AttemptNow;
 
     // Files.
     /// Downloads an attachment to "Downloads" and returns its path; how far it has got comes as

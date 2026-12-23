@@ -551,6 +551,7 @@ fn main() {
             backend::scheduled::scheduled_summary,
             backend::scheduled::update_scheduled,
             backend::scheduled::delete_scheduled,
+            backend::scheduled::send_attempt_now,
             backend::scheduled::send_scheduled_now,
             backend::calls::start_call,
             backend::calls::focus_call,
