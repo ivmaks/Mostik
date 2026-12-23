@@ -210,13 +210,13 @@ pub async fn send_message(
     call::<cmd::SendMessage>(args).await
 }
 
-pub async fn edit_message(m: &Message, text: &str) -> Result<(), String> {
+pub async fn edit_message(m: &Message, text: &str, whole: bool) -> Result<(), String> {
     let args = cmd::EditArgs {
         chat_id: m.chat_id.clone(),
         ts: m.ts,
         text: text.into(),
         thread: m.thread_parent,
-        whole: !m.attachments.is_empty() || !m.forwarded.is_empty() || m.important,
+        whole,
     };
     call::<cmd::EditMessage>(args).await
 }

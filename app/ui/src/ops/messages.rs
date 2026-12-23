@@ -1,7 +1,10 @@
 //! Actions on messages: sending with mentions and replies, editing, deleting, reactions,
 //! marks, typing, "Mark unread", pins and forwarding.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::poll_fn;
+use std::task::{Poll, Waker};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -913,6 +916,43 @@ pub fn has_attachments(c: Ctx, chat: &ChatId, thread: Option<Timestamp>) -> bool
         .with_untracked(|all| all.get(&(chat.clone(), thread)).is_some_and(|files| !files.is_empty()))
 }
 
+/// A message, for the changes of it going one at a time.
+type MessageKey = (ChatId, Timestamp);
+
+thread_local! {
+    /// The messages a change is on its way for, with who waits for it to end ([`turn`]).
+    static CHANGING: RefCell<HashMap<MessageKey, Vec<Waker>>> = RefCell::new(HashMap::new());
+}
+
+/// The one change of message `.0` on its way; the next one goes once this is dropped.
+struct Turn(MessageKey);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let waiting = CHANGING.with_borrow_mut(|all| all.remove(&self.0)).unwrap_or_default();
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
+
+/// Waits till no other change of message `key` is on its way: an edit sends the message whole, as
+/// Telemost has it, and one going together with "Important" would take the mark off (#143).
+async fn turn(key: MessageKey) -> Turn {
+    poll_fn(|cx| {
+        CHANGING.with_borrow_mut(|all| match all.get_mut(&key) {
+            Some(waiting) => {
+                waiting.push(cx.waker().clone());
+                Poll::Pending
+            }
+            None => {
+                all.insert(key.clone(), vec![]);
+                Poll::Ready(())
+            }
+        })
+    })
+    .await;
+    Turn(key)
+}
+
 /// Replaces the text of `m`. The new text goes over the message as it is now: `m` is the copy
 /// taken when the editor opened, and its reactions and marks may have changed since.
 pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
@@ -920,11 +960,13 @@ pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
     let text = with_mention_ids(c, &text, &named_text(c, &m.text).1);
     let key = (m.chat_id.clone(), m.ts);
     c.saving_edits.update(|s| _ = s.insert(key.clone()));
+    let turn = turn(key.clone()).await;
     let sent = if c.live {
-        bridge::edit_message(&m, &text).await
+        bridge::edit_message(&m, &text, edited_whole(as_it_is(c, &m).as_ref())).await
     } else {
         Ok(())
     };
+    drop(turn);
     c.saving_edits.update(|s| _ = s.remove(&key));
     sent?;
     let now = as_it_is(c, &m);
@@ -941,6 +983,12 @@ pub async fn edit(c: Ctx, m: Message, text: String) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Whether an edit of message `now` is to send all it has, not its text alone, which would drop its files
+/// and marks; also for one not in the snapshot any more, whose marks are not known.
+fn edited_whole(now: Option<&Message>) -> bool {
+    now.is_none_or(|m| !m.attachments.is_empty() || !m.forwarded.is_empty() || m.important)
 }
 
 /// Message `m` as the snapshot has it now, if it is still there.
@@ -1051,6 +1099,7 @@ pub fn toggle_important(c: Ctx, m: &Message) {
     let m = m.clone();
     let flag = !m.important;
     spawn_local(async move {
+        let _turn = turn((m.chat_id.clone(), m.ts)).await;
         if c.live
             && let Err(e) = bridge::set_important(&m, flag).await
         {
@@ -2191,5 +2240,39 @@ mod tests {
                 file("/tmp/c.png", 40, 1)
             ]
         );
+    }
+
+    /// Changes of one message go one at a time, each to its end; those of another do not wait (#143).
+    #[test]
+    fn a_change_of_a_message_waits_for_the_one_before() {
+        use std::pin::pin;
+        use std::task::Context;
+        let key = |ts| (ChatId("turns".into()), ts);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let Poll::Ready(first) = pin!(turn(key(1))).poll(cx) else {
+            panic!("nothing to wait for")
+        };
+        let mut second = pin!(turn(key(1)));
+        let mut third = pin!(turn(key(1)));
+        assert!(second.as_mut().poll(cx).is_pending() && third.as_mut().poll(cx).is_pending());
+        assert!(pin!(turn(key(2))).poll(cx).is_ready());
+        drop(first);
+        let Poll::Ready(turn) = second.poll(cx) else {
+            panic!("its turn")
+        };
+        assert!(third.as_mut().poll(cx).is_pending());
+        drop(turn);
+        assert!(third.poll(cx).is_ready());
+        assert!(CHANGING.with_borrow(HashMap::is_empty));
+    }
+
+    /// "Important" set since the editor opened keeps with the edit (#143).
+    #[test]
+    fn an_edit_sends_whole_what_has_more_than_text() {
+        let mut m = mostik_core::mock::demo(0).messages.remove(0);
+        (m.attachments, m.forwarded, m.important) = (vec![], vec![], false);
+        assert!(!edited_whole(Some(&m)));
+        m.important = true;
+        assert!(edited_whole(Some(&m)) && edited_whole(None));
     }
 }
