@@ -732,10 +732,10 @@ pub struct FollowedThread {
 }
 
 impl FollowedThread {
-    /// A muted thread or parent only contributes a personal mention to the Threads total.
-    pub fn counts_as_unread(&self, parent: NotifyLevel) -> bool {
-        let personal = !self.personal_mentions.is_empty();
-        self.unread > 0 && self.has_replies() && self.level.allows(personal) && parent.allows(personal)
+    /// Whether "Threads" counts it: by the thread's own notifications. Those of its chat are about the
+    /// chat: a followed thread there has new replies all the same, as its row in "Threads" says.
+    pub fn counts_as_unread(&self) -> bool {
+        self.unread > 0 && self.has_replies() && self.level.allows(!self.personal_mentions.is_empty())
     }
 
     pub fn id(&self) -> Option<ChatId> {
@@ -2369,10 +2369,9 @@ mod tests {
             seen_seq: Some(1),
             seen_ts: 0,
         };
-        assert!(t.counts_as_unread(All));
-        assert!(!t.counts_as_unread(Mentions));
+        assert!(t.counts_as_unread());
         t.level = Mentions;
-        assert!(!t.counts_as_unread(All));
+        assert!(!t.counts_as_unread());
         let m = Message {
             personal_mention: true,
             thread_parent: Some(10),
@@ -2382,20 +2381,19 @@ mod tests {
         t.receive_reply(&m, false);
         assert_eq!(t.unread, 3);
         assert_eq!(t.personal_mentions, [400].into());
-        assert!(t.counts_as_unread(All) && t.counts_as_unread(Mentions));
-        assert!(!t.counts_as_unread(Nothing));
+        assert!(t.counts_as_unread());
         t.level = Nothing;
-        assert!(!t.counts_as_unread(All));
+        assert!(!t.counts_as_unread());
         t.level = Mentions;
         t.edit_mention(400, 4, false);
-        assert!(!t.counts_as_unread(All));
+        assert!(!t.counts_as_unread());
         t.edit_mention(400, 4, true);
         t.receive_reply(&numbered(500, 5, "anna", "plain"), false);
         t.read_to(3, 300);
-        assert!(t.counts_as_unread(All));
+        assert!(t.counts_as_unread());
         t.read_to(4, 400);
         assert_eq!(t.unread, 1);
-        assert!(!t.counts_as_unread(All));
+        assert!(!t.counts_as_unread());
         t.receive_reply(&m, false);
         assert!(t.personal_mentions.is_empty());
         t.edit_mention(500, 5, true);
@@ -2410,7 +2408,7 @@ mod tests {
             },
             false,
         );
-        assert!(t.counts_as_unread(Mentions));
+        assert!(t.counts_as_unread());
         t.read();
         assert!(t.personal_mentions.is_empty());
     }
