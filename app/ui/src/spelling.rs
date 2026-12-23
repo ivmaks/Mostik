@@ -85,8 +85,8 @@ thread_local! {
 enum Unknown {
     /// Misspelled: on Linux there is the dictionary of the system's language too.
     Wrong,
-    /// Maybe of a language without a dictionary: that of the system (`latin`: one in Latin letters),
-    /// or the one the text tells of ([`other_language`]).
+    /// Maybe of a language without a dictionary, if the text tells of it ([`other_language`]); `latin`:
+    /// the system is in one in Latin letters.
     MaybeOther { latin: bool },
 }
 
@@ -97,8 +97,8 @@ impl Unknown {
         let skipped = match self {
             Unknown::Wrong => None,
             Unknown::MaybeOther { latin } => Some((
-                other_language(Script::Cyrillic, told()),
-                latin || other_language(Script::Latin, told()),
+                other_language(Script::Cyrillic, false, told()),
+                other_language(Script::Latin, latin, told()),
             )),
         };
         let skip = |word| match (skipped, script(word)) {
@@ -485,6 +485,14 @@ mod tests {
         assert_eq!(other(false).wrong(&ukrainian), [false, false, false, true]);
         assert_eq!(other(false).wrong(&german), [true, true, true, false]);
         assert_eq!(other(true).wrong(&german), [false, false, true, false]);
+        // A slip in English with the system in German.
+        let english = [
+            ("This", Some(true)),
+            ("is", Some(true)),
+            ("simple", Some(true)),
+            ("tset", Some(false)),
+        ];
+        assert_eq!(other(true).wrong(&english), [false, false, false, true]);
         assert_eq!(Unknown::Wrong.wrong(&greek), [true]);
         assert_eq!(other(false).wrong(&greek), [false]);
     }

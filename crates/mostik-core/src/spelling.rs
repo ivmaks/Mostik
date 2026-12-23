@@ -63,9 +63,10 @@ fn foreign(word: &str) -> bool {
 }
 
 /// Whether the words of `script` in a text, each with whether a dictionary has it, are of a
-/// language without one: some not found have letters of another language, and at least a third are
-/// not found. A foreign name among English or Russian words is no such text.
-pub fn other_language<'a>(script: Script, words: impl Iterator<Item = (&'a str, bool)>) -> bool {
+/// language without one: at least a third are not found, and some of those have letters of another
+/// language, or the system is in one of this script (`likely`). A foreign name or a slip among English or
+/// Russian words is no such text.
+pub fn other_language<'a>(script: Script, likely: bool, words: impl Iterator<Item = (&'a str, bool)>) -> bool {
     let (mut all, mut unknown, mut of_other) = (0usize, 0usize, false);
     for (word, right) in words.filter(|(w, _)| self::script(w) == Some(script)) {
         all += 1;
@@ -74,7 +75,7 @@ pub fn other_language<'a>(script: Script, words: impl Iterator<Item = (&'a str, 
             of_other |= foreign(word);
         }
     }
-    of_other && unknown * 3 >= all
+    unknown > 0 && (of_other || likely) && unknown * 3 >= all
 }
 
 /// Whether the system's language `locale` (`de-DE`) is one in Latin letters without a dictionary:
@@ -174,7 +175,7 @@ mod tests {
 
     #[test]
     fn a_text_in_another_language_is_told_by_its_letters() {
-        let of = |script, words: &[(&str, bool)]| other_language(script, words.iter().copied());
+        let of = |script, words: &[(&str, bool)]| other_language(script, false, words.iter().copied());
         let ukrainian = [("Привіт", false), ("як", true), ("справи", false), ("буду", true)];
         assert!(of(Script::Cyrillic, &ukrainian));
         assert!(of(Script::Latin, &[("schön", false), ("dass", false), ("in", true)]));
