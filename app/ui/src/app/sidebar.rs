@@ -1203,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_chats_need_a_personal_mention_to_pass_unread_filters() {
+    fn muted_chats_need_a_mention_to_pass_unread_filters() {
         let mut ch = Chat {
             unread: 4,
             mentions: 2,
@@ -1212,9 +1212,9 @@ mod tests {
         for filter in [SidebarFilter::Unreads, SidebarFilter::Mentions] {
             let shown = |ch: &Chat| shown_in_sidebar(ch, filter, true, 0, false, false);
             ch.set_notify_level(NotifyLevel::Mentions);
-            ch.personal_mentions.clear();
+            ch.mentions = 0;
             assert!(!shown(&ch));
-            ch.personal_mentions.insert(1);
+            ch.mentions = 2;
             assert!(shown(&ch));
             ch.set_notify_level(NotifyLevel::Nothing);
             assert!(!shown(&ch));

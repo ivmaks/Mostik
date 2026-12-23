@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_feed_counts_personal_mentions_across_pushes_and_recounts() {
+    fn muted_feed_counts_mentions_across_pushes_and_recounts() {
         let id = ChatId("general".into());
         let mut s = snapshot(vec![]);
         s.chats.retain(|ch| ch.id == id);
@@ -436,21 +436,21 @@ mod tests {
         };
         assert!(add_new(&mut s, &reply, false, None));
         assert_eq!(counters(&s), (3, 2));
-        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 2));
         s.chats[0].personal_mentions.clear();
         snapshot::recount_chat(&mut s, &id, &[]);
-        assert_eq!(s.chats[0].counted_mentions(), 1);
+        assert_eq!(s.chats[0].counted_mentions(), 2);
         // Startup or reconnect with a gap in history: the loaded message supplies the mention here.
         s.chats[0].last_seq = 5;
         s.chats[0].unread = 5;
         s.chats[0].personal_mentions.clear();
         snapshot::recount_loaded(&mut s);
-        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 2));
         s.messages.retain(|m| m.ts != personal.ts);
         snapshot::deleted_unseen(&mut s, &personal);
         assert_eq!(counters(&s), (4, 1));
-        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
-        assert!(s.chats[0].unread_muted());
+        // `@all` alone.
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
         s.chats[0].set_notify_level(NotifyLevel::All);
         assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
     }
@@ -467,7 +467,7 @@ mod tests {
             ..message(100, "@Ivan Petrov")
         };
         assert!(add_new(&mut s, &typed, false, None));
-        assert_eq!(s.unread_badge(), (UnreadBadge::None, 0));
+        assert_eq!(s.unread_badge(), (UnreadBadge::Mention, 1));
         let edit = |s: &mut Snapshot, text, personal_mention| {
             let m = Message {
                 edited: true,
@@ -487,7 +487,7 @@ mod tests {
         assert!(s.chats[0].unread_muted());
         edit(&mut s, "@all", false);
         assert_eq!(counters(&s), (1, 1));
-        assert_eq!(s.chats[0].counted_mentions(), 0);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
         edit(&mut s, "@all and @Ivan Petrov", true);
         assert_eq!(s.chats[0].counted_mentions(), 1);
         s.read_chat(&id);
@@ -513,9 +513,9 @@ mod tests {
         s.chats[0].set_notify_level(NotifyLevel::Mentions);
         let mut kept = KeptUnread::new();
         messages::mark_unread_in(&mut s, &mut kept, &first, 1);
-        assert_eq!(s.chats[0].counted_mentions(), 1);
+        assert_eq!(s.chats[0].counted_mentions(), 2);
         messages::mark_unread_in(&mut s, &mut kept, &second, 2);
-        assert_eq!(s.chats[0].counted_mentions(), 0);
+        assert_eq!(s.chats[0].counted_mentions(), 1);
         let new = Message {
             seq_no: 3,
             personal_mention: true,
@@ -524,7 +524,7 @@ mod tests {
         assert!(add_new(&mut s, &new, false, None));
         assert!(messages::unread_refused(&mut s, &mut kept, id, 2, &[]));
         assert_eq!(counters(&s), (3, 3));
-        assert_eq!(s.chats[0].counted_mentions(), 2);
+        assert_eq!(s.chats[0].counted_mentions(), 3);
     }
 
     /// In an open chat or thread scrolled up, what comes is unread until the user is at its end.

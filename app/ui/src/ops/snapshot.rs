@@ -222,7 +222,7 @@ pub(super) fn deleted_of(chat: &ChatId) -> Vec<u64> {
     DELETED_SEQ.with_borrow(|d| d.iter().filter(|(id, _)| id == chat).map(|(_, n)| *n).collect())
 }
 
-/// A partial page can miss group mentions already counted from older messages.
+/// A partial page can miss mentions (`@all`) already counted from older messages.
 /// Only a complete unread feed can replace both counts outright.
 pub(super) fn recount_chat(s: &mut Snapshot, chat: &ChatId, gone: &[u64]) {
     if let Some(n) = s.count_unread(chat, gone)
