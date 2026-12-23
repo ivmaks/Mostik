@@ -1,6 +1,6 @@
 # dev and pull requests: build and tests on Linux.
-# main: the same, then bundles in parallel (two AppImages for Linux, NSIS setup for Windows, an Apple
-# Silicon .app and DMG for macOS), each after the tests on its platform, and a GitHub release
+# main: the same, then bundles in parallel (two AppImages and a deb for Linux, NSIS setup for Windows,
+# an Apple Silicon .app and DMG for macOS), each after the tests on its platform, and a GitHub release
 # tagged vX.Y.Z with the bundles attached.
 #
 # macOS bundles are signed ad hoc (signingIdentity "-" in tauri.conf.json), without an Apple
@@ -147,8 +147,10 @@ jobs:
           # Two AppImages (#60). The 24.04 one needs glibc 2.39 or newer. The 22.04 one starts on older
           # systems, but its WebKit, built with FreeType headers older than 2.13, crashes on COLRv1
           # emoji under FreeType 2.13+ (#57), as on Fedora 43. The updater picks one by glibc.
+          # The deb is built only for the 24.04 job (amd64); only AppImages are listed in latest.json.
           - platform: linux
             os: ubuntu-24.04
+            build-args: --bundles appimage,deb
           - platform: linux-legacy
             os: ubuntu-22.04
           - platform: windows
@@ -246,7 +248,7 @@ jobs:
         run: |
           shopt -s nullglob
           mkdir -p dist
-          for file in target/{,*/}release/bundle/*/*.{AppImage,exe,app.tar.gz}{,.sig} target/{,*/}release/bundle/*/*.dmg; do
+          for file in target/{,*/}release/bundle/*/*.{AppImage,exe,app.tar.gz,deb}{,.sig} target/{,*/}release/bundle/*/*.dmg; do
             name=${file##*/}
             rest=${name/_${VERSION}_/_}
             rest=${rest#Mostik}
@@ -333,7 +335,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           shopt -s nullglob
-          files=(dist/*.AppImage dist/*.exe dist/*.dmg dist/*.app.tar.gz)
+          files=(dist/*.AppImage dist/*.deb dist/*.exe dist/*.dmg dist/*.app.tar.gz)
           if ! gh release view "v$VERSION" > /dev/null 2>&1; then
             gh release create "v$VERSION" "${files[@]}" latest.json \
               --target "$GITHUB_SHA" --title "Mostik v$VERSION" --generate-notes
