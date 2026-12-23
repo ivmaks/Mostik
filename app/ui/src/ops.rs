@@ -34,7 +34,7 @@ pub use chats::{
     pinned_message, read_end, recount_soon, resume_feed, saw_first_new, stop_older, take_renewed, uncovered,
 };
 pub use dates::{jump_to_date, jump_to_recent, load_newer};
-pub use links::{JoinOffer, join_offered, joining_link, message_link, open_url};
+pub use links::{JoinOffer, join_offered, joining_link, message_link, open_release, open_url};
 pub use messages::{
     Aside, EditBase, KeptUnread, Outgoing, Picks, ReplyTarget, attach_files, attach_picked, cancel_file, delete,
     detach_file, drop_upload, edit, edit_saving, forget_outgoing, forward, has_attachments, mark_unread, on_their_way,
