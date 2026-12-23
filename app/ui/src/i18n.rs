@@ -317,6 +317,7 @@ pub struct Tr {
     pub about_title: &'static str,
     pub update_failed: &'static str,
     pub update_button: &'static str,
+    pub update_download: &'static str,
     pub p_updates: &'static str,
     pub custom_emoji: &'static str,
     pub custom_emoji_hint: &'static str,
@@ -1128,6 +1129,7 @@ pub static RU: Tr = Tr {
     about_title: "О Мостике",
     update_failed: "Не удалось обновить Мостик",
     update_button: "Обновить",
+    update_download: "Скачать",
     p_updates: "Обновления",
     custom_emoji: "Кастомные emoji",
     custom_emoji_hint: "Свои emoji видят все в организации, кто пользуется Mostik: в тексте и в реакциях. В официальном Телемосте вместо них будет текст :имя:, а реакция окажется пустой.",
@@ -1155,7 +1157,7 @@ pub static RU: Tr = Tr {
     unknown_custom_emoji: "Удалённый emoji",
     p_auto_update: "Проверять обновления автоматически",
     p_auto_update_hint: "Мостик проверяет релизы на GitHub при запуске и раз в 4 часа и показывает кнопку «Обновить» в верхней панели. Если установлены плагины, он проверяет и каталог плагинов, а их обновления появляются в «Настройки» > «Плагины». Без вашего клика ничего не устанавливается.",
-    update_unsupported: "Обновлять себя умеют только AppImage, версия из установщика для Windows и приложение для macOS.",
+    update_unsupported: "Эта сборка не проверяет обновления. Если Мостик установлен из AUR, он обновляется вместе с системой.",
     up_to_date: "У вас последняя версия.",
     check_updates: "Проверить обновления",
     checking_updates: "Проверяем…",
@@ -1925,6 +1927,7 @@ pub static EN: Tr = Tr {
     about_title: "About Mostik",
     update_failed: "Could not update Mostik",
     update_button: "Update",
+    update_download: "Download",
     p_updates: "Updates",
     custom_emoji: "Custom emoji",
     custom_emoji_hint: "Everyone in the organization who uses Mostik sees these emoji, in texts and reactions. The official Telemost shows the text :name: instead and an empty reaction.",
@@ -1952,7 +1955,7 @@ pub static EN: Tr = Tr {
     unknown_custom_emoji: "Deleted emoji",
     p_auto_update: "Check for updates automatically",
     p_auto_update_hint: "Mostik checks GitHub releases at startup and every 4 hours and shows an Update button in the top bar. With plugins installed, it also checks the plugin catalog, and plugin updates appear in Preferences > Plugins. Nothing is installed until you click.",
-    update_unsupported: "Only the AppImage, the version installed with the Windows setup and the macOS app can update themselves.",
+    update_unsupported: "This build does not check for updates. If you installed Mostik from the AUR, it updates with your system.",
     up_to_date: "You are on the latest version.",
     check_updates: "Check for updates",
     checking_updates: "Checking…",
@@ -3012,6 +3015,14 @@ impl Tr {
         match self.lang {
             Lang::Ru => format!("Доступна новая версия {v}. Мостик установит её и перезапустится."),
             Lang::En => format!("Version {v} is available. Mostik will install it and restart."),
+        }
+    }
+
+    /// The same for a deb or rpm the system did not install: the "Download" button.
+    pub fn update_released(&self, v: &str) -> String {
+        match self.lang {
+            Lang::Ru => format!("Доступна новая версия {v}. Скачайте пакет со страницы релиза и установите его."),
+            Lang::En => format!("Version {v} is available. Download the package from the release page and install it."),
         }
     }
 

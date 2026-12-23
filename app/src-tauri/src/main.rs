@@ -14,6 +14,7 @@ mod downloads;
 mod instance;
 mod login;
 mod mcp;
+mod package;
 mod ring;
 mod sound;
 mod spelling;
