@@ -1346,6 +1346,11 @@ async fn forward_message(c: Ctx, m: Message, to: ChatId, text: String) -> Result
         let sent = bridge::forward_message(&m, &to.0, &text, payload_id).await;
         forward_answered(&key, now_mcs(), sent.is_ok());
         let sent = sent?;
+        // Telemost had it from the attempt before: what has come of it is newer than what is made here.
+        let known = |s: &Snapshot| s.messages.iter().any(|x| x.chat_id == to && x.ts == sent.ts);
+        if c.snap.with_untracked(known) {
+            return Ok(());
+        }
         (sent.ts, sent.seq_no)
     } else {
         (now_mcs(), 0)
