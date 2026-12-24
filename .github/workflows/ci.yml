@@ -251,7 +251,9 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test --workspace --all-features
 
-      # The packages carry the repositories' addresses and the public key, and the rpm is signed.
+      # The packages carry the repositories' addresses, and the deb the public key too. The rpm itself is
+      # not signed: zypper refuses a file signed with a key it does not know yet. The signed index
+      # vouches for the packages, as in apt.
       - name: Connect the packages to the repositories
         if: matrix.platform == 'linux-legacy'
         env:
@@ -280,14 +282,11 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          RPM_KEY: ${{ matrix.platform == 'linux-legacy' && secrets.REPO_GPG_KEY || '' }}
         run: |
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set: a release without signed bundles breaks auto-update"
             exit 1
           fi
-          # Set but empty, Tauri takes it for a broken key.
-          if [ -n "$RPM_KEY" ]; then export TAURI_SIGNING_RPM_KEY=$RPM_KEY; fi
           cargo tauri build --ci ${{ matrix.build-args }} ${REPO_CONFIG:-} \
             --config '{"build":{"beforeBuildCommand":null},"bundle":{"createUpdaterArtifacts":true,"linux":{"appimage":{"bundleMediaFramework":true}}}}'
 
