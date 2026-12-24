@@ -11,7 +11,50 @@ use mostik_yandex::clock;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
-use super::{AppState, NotifyMode, Shared, text};
+use super::{AppState, NotifyMode, Prefs, Shared, text};
+
+/// The freedesktop sound event name for a new message; the desktop notification server plays it
+/// from the active sound theme.
+const SYSTEM_SOUND: &str = "message-new-instant";
+
+/// Whether notification sounds are delegated to the Linux notification server.
+fn system_sound_enabled(prefs: &Prefs) -> bool {
+    cfg!(target_os = "linux") && prefs.system_sound
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_desktop(desktop: Option<&str>) -> bool {
+    desktop.is_some_and(|d| d.split(':').any(|name| name.eq_ignore_ascii_case("GNOME")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gnome_desktop(_desktop: Option<&str>) -> bool {
+    false
+}
+
+/// GNOME's Do Not Disturb switch is `org.gnome.desktop.notifications show-banners = false`.
+/// Missing schema or a non-GNOME session means false, without spawning any settings tool.
+#[cfg(target_os = "linux")]
+fn gnome_dnd() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    if !gnome_desktop(desktop.as_deref()) {
+        return false;
+    }
+    use gtk::prelude::SettingsExt;
+
+    let Some(schema) = gtk::gio::SettingsSchemaSource::default()
+        .and_then(|source| source.lookup("org.gnome.desktop.notifications", true))
+    else {
+        return false;
+    };
+    let settings = gtk::gio::Settings::new_full(&schema, None::<&gtk::gio::SettingsBackend>, None);
+    !settings.boolean("show-banners")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gnome_dnd() -> bool {
+    false
+}
 
 /// Runs `f` with the people, public chats and ids `@` can point at.
 pub(super) fn with_names<R>(sh: &Shared, f: impl FnOnce(&mostik_core::markup::Mentionable) -> R) -> R {
@@ -246,10 +289,14 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
     if let Some(parent) = m.thread_parent {
         builder = builder.extra("thread", parent);
     }
+    let system_sound = system_sound_enabled(&prefs);
+    if system_sound && alert != Alert::Quiet && !gnome_dnd() {
+        builder = builder.sound(SYSTEM_SOUND);
+    }
     if let Err(e) = builder.show() {
         eprintln!("notification not shown: {e}");
     }
-    if alert != Alert::Quiet {
+    if alert != Alert::Quiet && !system_sound {
         crate::sound::play(&prefs.sound);
     }
 }
@@ -298,12 +345,18 @@ pub(super) fn notify_plugin<Held>(
     if let Some(icon) = notification_icon(app) {
         builder = builder.icon(icon);
     }
+    let system_sound = system_sound_enabled(&prefs);
+    if system_sound && !gnome_dnd() {
+        builder = builder.sound(SYSTEM_SOUND);
+    }
     let Some(held) = still() else { return };
     if let Err(e) = builder.show() {
         eprintln!("notification not shown: {e}");
     }
     drop(held);
-    crate::sound::play(&prefs.sound);
+    if !system_sound {
+        crate::sound::play(&prefs.sound);
+    }
 }
 
 /// `body` shown as written. A Linux notification server reads a body as markup: KDE draws `<a href>` in a message as
@@ -364,6 +417,14 @@ pub fn test_notification(app: AppHandle) -> Result<Out<cmd::TestNotification>, S
     if let Some(icon) = notification_icon(&app) {
         builder = builder.icon(icon);
     }
+    let system_sound = app
+        .state::<AppState>()
+        .prefs
+        .lock()
+        .is_ok_and(|p| system_sound_enabled(&p));
+    if system_sound && !gnome_dnd() {
+        builder = builder.sound(SYSTEM_SOUND);
+    }
     builder.show().map_err(|e| {
         format!(
             "{}: {e}",
@@ -390,6 +451,22 @@ pub(crate) mod tests {
             as_text("<a href=\"https://x\">a & b</a>".into()),
             "&lt;a href=\"https://x\"&gt;a &amp; b&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn gnome_desktop_is_recognised() {
+        assert!(gnome_desktop(Some("ubuntu:GNOME")));
+        assert!(gnome_desktop(Some("GNOME")));
+        assert!(!gnome_desktop(Some("KDE")));
+        assert!(!gnome_desktop(None));
+    }
+
+    #[test]
+    fn system_sound_is_linux_only() {
+        let mut prefs = Prefs::default();
+        assert!(!system_sound_enabled(&prefs));
+        prefs.system_sound = true;
+        assert_eq!(system_sound_enabled(&prefs), cfg!(target_os = "linux"));
     }
 
     fn chat(id: &str, unread: u32) -> Chat {
