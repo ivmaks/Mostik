@@ -31,6 +31,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # Pasted files are shared, not copied, between the memory they are kept in and the upload.
 bytes = "1"
+# Local wall-clock time for the scheduled status: the user's time zone and daylight saving.
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
 # The request heads of the server that video attachments play from (see backend/video.rs). Already
 # in the tree through hyper.
