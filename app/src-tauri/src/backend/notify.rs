@@ -28,6 +28,8 @@ struct PendingNotice {
     sound: String,
     /// Data delivered back on notification activation (`chat`, `ts`, `thread`, `plugin`).
     extra: serde_json::Map<String, serde_json::Value>,
+    /// Grouping key of the conversation on Linux (`chat:…`, `thread:…`, `plugin:…`, `test`).
+    key: String,
 }
 
 /// The sound of a new message in the system, by the name its notifications know it by.
@@ -151,7 +153,9 @@ fn send_notice(app: &AppHandle, notice: PendingNotice, image_path: Option<String
         avatar: _,
         sound,
         extra,
+        key,
     } = notice;
+    let _ = &key;
     let app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("mostik-notification".into())
@@ -483,6 +487,10 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
     } else {
         prefs.sound.clone()
     };
+    let key = match m.thread_parent {
+        Some(parent) => format!("thread:{}:{parent}", m.chat_id.0),
+        None => format!("chat:{}", m.chat_id.0),
+    };
     let notice = PendingNotice {
         title,
         body: as_text(body),
@@ -490,6 +498,7 @@ pub(super) fn notify(app: &AppHandle, shared: &StdMutex<Shared>, m: &Message, au
         avatar,
         sound,
         extra,
+        key,
     };
     drop(sh);
     if let Err(e) = show_notice(app, notice) {
@@ -541,6 +550,7 @@ pub(super) fn notify_plugin<Held>(
         avatar: None,
         sound: prefs.sound.clone(),
         extra,
+        key: format!("plugin:{plugin}"),
     };
     let Some(held) = still() else { return };
     if let Err(e) = show_notice(app, notice) {
@@ -605,6 +615,7 @@ pub fn test_notification(
         avatar: None,
         sound: id,
         extra: serde_json::Map::new(),
+        key: "test".to_owned(),
     };
     show_notice(&app, notice).map_err(|e| {
         format!(
